@@ -1,0 +1,477 @@
+//! Arquitectura modular basada en proveedores.
+//!
+//! Cada plataforma implementa [PlatformProvider] y se registra en
+//! [ProviderRegistry]. El registro enruta una URL al primer proveedor cuyo
+//! can_handle devuelva true.
+
+use std::path::{Path, PathBuf};
+
+use async_trait::async_trait;
+use tauri::AppHandle;
+
+use crate::models::{DownloadTask, PostProcess, XSession};
+use crate::providers::direct::DirectHttpProvider;
+use crate::providers::hosters::{
+    DropboxProvider, GDriveProvider, GofileProvider, MediaFireProvider, PixeldrainProvider,
+};
+use crate::providers::pixiv::PixivProvider;
+use crate::providers::x::XProvider;
+use crate::providers::ytdlp::YtDlpProvider;
+
+pub mod direct;
+pub mod hosters;
+pub mod pixiv;
+pub mod x;
+pub mod ytdlp;
+
+/// Nombre de la carpeta raíz de cada plataforma cuando organize_by_platform está activo.
+pub fn platform_folder_name(provider: &str) -> Option<&'static str> {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "pixiv" => Some("Pixiv"),
+        "x" | "twitter" => Some("X"),
+        "mediafire" => Some("MediaFire"),
+        "pixeldrain" => Some("Pixeldrain"),
+        "gofile" => Some("Gofile"),
+        "google drive" | "googledrive" | "gdrive" => Some("Google Drive"),
+        "dropbox" => Some("Dropbox"),
+        "directo" | "direct" => Some("Directo"),
+        other => crate::providers::ytdlp::canonical_platform(other),
+    }
+}
+
+fn relocate_platform_path(
+    path: &str,
+    base: &Path,
+    platform: &str,
+    organize: bool,
+) -> Option<String> {
+    let original = PathBuf::from(path);
+    let relative = original.strip_prefix(base).ok()?;
+    let components: Vec<_> = relative.components().collect();
+    let first = components
+        .first()
+        .map(|component| component.as_os_str().to_string_lossy().to_string());
+    let has_platform = first
+        .as_deref()
+        .is_some_and(|name| name.eq_ignore_ascii_case(platform));
+
+    let updated = if organize {
+        if has_platform {
+            original
+        } else {
+            base.join(platform).join(relative)
+        }
+    } else if has_platform {
+        let mut stripped = PathBuf::new();
+        for component in components.iter().skip(1) {
+            stripped.push(component.as_os_str());
+        }
+        base.join(stripped)
+    } else {
+        original
+    };
+    Some(updated.to_string_lossy().into_owned())
+}
+
+/// Aplica la regla de organización por plataforma a las tareas resueltas.
+///
+/// - organize = true: garantiza dest_dir/<Plataforma>/resto...
+/// - organize = false: quita la carpeta de plataforma si el proveedor ya la añadió.
+pub fn organize_tasks_by_platform(tasks: &mut [DownloadTask], dest_dir: &str, organize: bool) {
+    let base = Path::new(dest_dir.trim());
+    for task in tasks.iter_mut() {
+        let Some(platform) = platform_folder_name(&task.provider) else {
+            continue;
+        };
+        if let Some(updated) = relocate_platform_path(&task.dest_path, base, platform, organize) {
+            task.dest_path = updated;
+        }
+        if !task.group_dir.trim().is_empty() {
+            if let Some(updated) = relocate_platform_path(&task.group_dir, base, platform, organize)
+            {
+                task.group_dir = updated;
+            }
+        }
+        if let Some(PostProcess::UgoiraToGif {
+            output_gif_path, ..
+        }) = task.post_process.as_mut()
+        {
+            if let Some(updated) = relocate_platform_path(output_gif_path, base, platform, organize)
+            {
+                *output_gif_path = updated;
+            }
+        }
+    }
+}
+
+/// Contexto opcional para proveedores que necesitan la app (yt-dlp, ajustes UI).
+#[derive(Clone)]
+pub struct ResolveContext {
+    pub app: AppHandle,
+    pub youtube_quality: Option<String>,
+    pub youtube_cookies_browser: Option<String>,
+}
+
+/// Contrato común para todos los proveedores de contenido.
+#[async_trait]
+pub trait PlatformProvider: Send + Sync {
+    /// Nombre visible de la plataforma (por ejemplo, "Pixiv").
+    fn name(&self) -> &'static str;
+
+    /// Nombre de la plataforma concreta para una URL (útil en proveedores multi-sitio).
+    fn platform_name_for(&self, _url: &str) -> &'static str {
+        self.name()
+    }
+
+    /// Indica si el proveedor sabe interpretar la URL recibida.
+    fn can_handle(&self, url: &str) -> bool;
+
+    /// Resuelve una URL en una o más tareas de descarga listas para la cola.
+    ///
+    /// auth_token transporta el refresh_token del proveedor cuando aplica.
+    async fn resolve_tasks(
+        &self,
+        url: &str,
+        dest_dir: &str,
+        auth_token: Option<&str>,
+    ) -> Result<Vec<DownloadTask>, String>;
+
+    /// Variante que además recibe la sesión opcional de X. Los proveedores que
+    /// no la usan delegan en resolve_tasks por defecto.
+    async fn resolve_tasks_with_session(
+        &self,
+        url: &str,
+        dest_dir: &str,
+        auth_token: Option<&str>,
+        _x_session: Option<&XSession>,
+    ) -> Result<Vec<DownloadTask>, String> {
+        self.resolve_tasks(url, dest_dir, auth_token).await
+    }
+
+    /// Variante que recibe la app y opciones de la interfaz (p. ej. calidad de YouTube).
+    async fn resolve_tasks_with_context(
+        &self,
+        url: &str,
+        dest_dir: &str,
+        auth_token: Option<&str>,
+        x_session: Option<&XSession>,
+        _context: &ResolveContext,
+    ) -> Result<Vec<DownloadTask>, String> {
+        self.resolve_tasks_with_session(url, dest_dir, auth_token, x_session)
+            .await
+    }
+}
+
+/// Registro ordenado de proveedores con enrutamiento por URL.
+pub struct ProviderRegistry {
+    providers: Vec<Box<dyn PlatformProvider>>,
+}
+
+impl ProviderRegistry {
+    /// Crea un registro vacío.
+    pub fn new() -> Self {
+        Self {
+            providers: Vec::new(),
+        }
+    }
+
+    /// Crea el registro con los proveedores soportados por MediaGlass.
+    pub fn with_defaults() -> Self {
+        let mut registry = Self::new();
+        registry.register(Box::new(PixivProvider::new()));
+        registry.register(Box::new(XProvider::new()));
+        // Servidores de descarga específicos antes de Directo y del respaldo yt-dlp.
+        registry.register(Box::new(MediaFireProvider::new()));
+        registry.register(Box::new(PixeldrainProvider::new()));
+        registry.register(Box::new(GofileProvider::new()));
+        registry.register(Box::new(GDriveProvider::new()));
+        registry.register(Box::new(DropboxProvider::new()));
+        // Los archivos directos tienen prioridad sobre el respaldo genérico de yt-dlp.
+        registry.register(Box::new(DirectHttpProvider::new()));
+        // yt-dlp reconoce sitios conocidos y, como respaldo, cualquier URL HTTP(S).
+        registry.register(Box::new(YtDlpProvider::new()));
+        registry
+    }
+
+    /// Agrega un proveedor al final de la cadena de enrutamiento.
+    pub fn register(&mut self, provider: Box<dyn PlatformProvider>) -> &mut Self {
+        self.providers.push(provider);
+        self
+    }
+
+    /// Devuelve el primer proveedor capaz de manejar la URL.
+    pub fn provider_for(&self, url: &str) -> Option<&dyn PlatformProvider> {
+        self.providers
+            .iter()
+            .find(|provider| provider.can_handle(url))
+            .map(|provider| &**provider)
+    }
+
+    /// Devuelve el nombre de la plataforma detectada para mostrar el badge.
+    pub fn detect(&self, url: &str) -> Option<&'static str> {
+        self.provider_for(url)
+            .map(|provider| provider.platform_name_for(url))
+    }
+
+    /// Resuelve la URL delegando en el primer proveedor compatible.
+    #[cfg(test)]
+    pub async fn resolve(
+        &self,
+        url: &str,
+        dest_dir: &str,
+        auth_token: Option<&str>,
+    ) -> Result<Vec<DownloadTask>, String> {
+        self.resolve_with_session(url, dest_dir, auth_token, None)
+            .await
+    }
+
+    /// Resuelve la URL pasando además la sesión de X cuando el proveedor la necesite.
+    #[cfg(test)]
+    pub async fn resolve_with_session(
+        &self,
+        url: &str,
+        dest_dir: &str,
+        auth_token: Option<&str>,
+        x_session: Option<&XSession>,
+    ) -> Result<Vec<DownloadTask>, String> {
+        let provider = self.provider_for(url).ok_or_else(|| {
+            "URL no soportada. Se admiten enlaces de Pixiv, X/Twitter, YouTube y archivos directos HTTP/HTTPS."
+                .to_string()
+        })?;
+        provider
+            .resolve_tasks_with_session(url, dest_dir, auth_token, x_session)
+            .await
+    }
+
+    /// Resuelve con contexto de aplicación y opciones de la interfaz.
+    pub async fn resolve_with_context(
+        &self,
+        url: &str,
+        dest_dir: &str,
+        auth_token: Option<&str>,
+        x_session: Option<&XSession>,
+        context: &ResolveContext,
+    ) -> Result<Vec<DownloadTask>, String> {
+        let provider = self.provider_for(url).ok_or_else(|| {
+            "URL no soportada. Se admiten enlaces de Pixiv, X/Twitter, YouTube y archivos directos HTTP/HTTPS."
+                .to_string()
+        })?;
+        provider
+            .resolve_tasks_with_context(url, dest_dir, auth_token, x_session, context)
+            .await
+    }
+}
+
+impl Default for ProviderRegistry {
+    fn default() -> Self {
+        Self::with_defaults()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_detects_pixiv_urls_and_rejects_others() {
+        let registry = ProviderRegistry::with_defaults();
+
+        assert_eq!(
+            registry.detect("https://www.pixiv.net/artworks/123456"),
+            Some("Pixiv")
+        );
+        assert_eq!(
+            registry.detect("https://www.pixiv.net/en/users/42/illustrations"),
+            Some("Pixiv")
+        );
+        // yt-dlp actúa como respaldo genérico para cualquier URL HTTP(S).
+        assert_eq!(
+            registry.detect("https://example.com/artworks/123"),
+            Some("yt-dlp")
+        );
+        assert_eq!(
+            registry.detect("https://www.pixiv.net.evil.example/artworks/123"),
+            Some("yt-dlp")
+        );
+
+        assert_eq!(
+            registry.detect("https://x.com/usuario/status/1234567890"),
+            Some("X")
+        );
+        assert_eq!(
+            registry.detect("https://twitter.com/i/web/status/987654321"),
+            Some("X")
+        );
+        // Los perfiles de X también se detectan; las rutas reservadas no.
+        assert_eq!(registry.detect("https://x.com/usuario"), Some("X"));
+        assert_eq!(registry.detect("https://x.com/home"), Some("yt-dlp"));
+
+        assert_eq!(
+            registry.detect("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            Some("YouTube")
+        );
+        assert_eq!(
+            registry.detect("https://youtu.be/dQw4w9WgXcQ"),
+            Some("YouTube")
+        );
+        assert_eq!(
+            registry.detect("https://www.tiktok.com/@usuario/video/7312345678901234567"),
+            Some("TikTok")
+        );
+        assert_eq!(
+            registry.detect("https://www.instagram.com/reel/abcDEF12345/"),
+            Some("Instagram")
+        );
+        assert_eq!(
+            registry.detect("https://www.reddit.com/r/rust/comments/abc123/titulo/"),
+            Some("Reddit")
+        );
+        assert_eq!(
+            registry.detect("https://www.twitch.tv/videos/123456789"),
+            Some("Twitch")
+        );
+        assert_eq!(
+            registry.detect("https://soundcloud.com/artista/tema"),
+            Some("SoundCloud")
+        );
+        assert_eq!(
+            registry.detect("https://www.mediafire.com/file/abc123/archivo.zip/file"),
+            Some("MediaFire")
+        );
+        assert_eq!(
+            registry.detect("https://pixeldrain.com/u/Abc123"),
+            Some("Pixeldrain")
+        );
+        assert_eq!(
+            registry.detect("https://gofile.io/d/AbC123"),
+            Some("Gofile")
+        );
+        assert_eq!(
+            registry.detect("https://drive.google.com/file/d/1AbC_dEf-123/view"),
+            Some("Google Drive")
+        );
+        assert_eq!(
+            registry.detect("https://www.dropbox.com/s/abc123/archivo.zip?dl=0"),
+            Some("Dropbox")
+        );
+        assert_eq!(
+            registry.detect("https://example.com/archivos/paquete.zip"),
+            Some("Directo")
+        );
+        assert_eq!(
+            registry.detect("https://example.com/pagina.html"),
+            Some("yt-dlp")
+        );
+    }
+
+    fn organization_test_task(provider: &str, dest_path: &str, group_dir: &str) -> DownloadTask {
+        DownloadTask {
+            id: uuid::Uuid::new_v4().to_string(),
+            provider: provider.to_string(),
+            url: "https://example.test/recurso".to_string(),
+            title: "Prueba".to_string(),
+            page: 1,
+            page_count: 1,
+            file_name: Path::new(dest_path)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "archivo.bin".to_string()),
+            dest_path: dest_path.to_string(),
+            headers: std::collections::HashMap::new(),
+            status: crate::models::TaskStatus::Queued,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            error: None,
+            attempts: 0,
+            courtesy_delay_ms: 0,
+            created_at: 0,
+            group_id: "grupo".to_string(),
+            group_title: "Grupo".to_string(),
+            group_dir: group_dir.to_string(),
+            post_process: None,
+            youtube_quality: None,
+            youtube_cookies_browser: None,
+        }
+    }
+
+    #[test]
+    fn organizes_tasks_by_platform_folder_and_can_disable_it() {
+        let base = "C:/Descargas";
+        let mut tasks = vec![
+            organization_test_task(
+                "Pixiv",
+                "C:/Descargas/Artista/a.jpg",
+                "C:/Descargas/Artista",
+            ),
+            organization_test_task("X", "C:/Descargas/X/user/x.jpg", "C:/Descargas/X/user"),
+            organization_test_task(
+                "YouTube",
+                "C:/Descargas/YouTube/Lista/v.mp4",
+                "C:/Descargas/YouTube/Lista",
+            ),
+            organization_test_task("Directo", "C:/Descargas/archivo.zip", "C:/Descargas"),
+            organization_test_task("MediaFire", "C:/Descargas/mf.zip", "C:/Descargas"),
+            organization_test_task("Google Drive", "C:/Descargas/gd.pdf", "C:/Descargas"),
+        ];
+        tasks[0].post_process = Some(PostProcess::UgoiraToGif {
+            frames: Vec::new(),
+            output_gif_path: "C:/Descargas/Artista/anim.gif".to_string(),
+        });
+
+        let path_is = |value: &str, expected: &str| Path::new(value) == Path::new(expected);
+        organize_tasks_by_platform(&mut tasks, base, true);
+        assert!(path_is(
+            &tasks[0].dest_path,
+            "C:/Descargas/Pixiv/Artista/a.jpg"
+        ));
+        assert!(path_is(&tasks[0].group_dir, "C:/Descargas/Pixiv/Artista"));
+        assert!(matches!(
+            &tasks[0].post_process,
+            Some(PostProcess::UgoiraToGif { output_gif_path, .. })
+                if path_is(output_gif_path, "C:/Descargas/Pixiv/Artista/anim.gif")
+        ));
+        assert!(path_is(&tasks[1].dest_path, "C:/Descargas/X/user/x.jpg"));
+        assert!(path_is(
+            &tasks[2].dest_path,
+            "C:/Descargas/YouTube/Lista/v.mp4"
+        ));
+        assert!(path_is(
+            &tasks[3].dest_path,
+            "C:/Descargas/Directo/archivo.zip"
+        ));
+        assert!(path_is(&tasks[3].group_dir, "C:/Descargas/Directo"));
+        assert!(path_is(
+            &tasks[4].dest_path,
+            "C:/Descargas/MediaFire/mf.zip"
+        ));
+        assert!(path_is(
+            &tasks[5].dest_path,
+            "C:/Descargas/Google Drive/gd.pdf"
+        ));
+
+        organize_tasks_by_platform(&mut tasks, base, false);
+        assert!(path_is(&tasks[0].dest_path, "C:/Descargas/Artista/a.jpg"));
+        assert!(path_is(&tasks[0].group_dir, "C:/Descargas/Artista"));
+        assert!(matches!(
+            &tasks[0].post_process,
+            Some(PostProcess::UgoiraToGif { output_gif_path, .. })
+                if path_is(output_gif_path, "C:/Descargas/Artista/anim.gif")
+        ));
+        assert!(path_is(&tasks[1].dest_path, "C:/Descargas/user/x.jpg"));
+        assert!(path_is(&tasks[2].dest_path, "C:/Descargas/Lista/v.mp4"));
+        assert!(path_is(&tasks[3].dest_path, "C:/Descargas/archivo.zip"));
+        assert!(path_is(&tasks[3].group_dir, "C:/Descargas"));
+        assert!(path_is(&tasks[4].dest_path, "C:/Descargas/mf.zip"));
+        assert!(path_is(&tasks[5].dest_path, "C:/Descargas/gd.pdf"));
+    }
+
+    #[tokio::test]
+    async fn registry_rejects_unsupported_urls() {
+        let registry = ProviderRegistry::with_defaults();
+        let error = registry
+            .resolve("ftp://example.com/archivo.zip", "C:\\Descargas", None)
+            .await
+            .unwrap_err();
+        assert!(error.contains("no soportada"));
+    }
+}

@@ -1,0 +1,980 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="description" content="MediaGlass: descargador de escritorio ultraliviano con estética Liquid Glass." />
+    <title>MediaGlass</title>
+    <link rel="stylesheet" href="styles.css" />
+    <script src="app.js" defer></script>
+  </head>
+  <body>
+    <div id="fatal-banner" class="fatal-banner glass" role="alert" hidden>
+      <svg class="fatal-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+        <path d="M12 4 3.5 19h17Z" />
+        <path d="M12 10v4" />
+        <path d="M12 17h.01" />
+      </svg>
+      <div class="fatal-copy">
+        <strong>No se pudo iniciar la interfaz</strong>
+        <p id="fatal-message"></p>
+      </div>
+    </div>
+
+    <div class="app-shell">
+      <aside class="sidebar" aria-label="Navegación principal">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" focusable="false">
+              <path d="M12 4v11" />
+              <path d="m7.5 10.5 4.5 4.5 4.5-4.5" />
+              <path d="M5 20h14" />
+            </svg>
+          </div>
+          <div class="brand-copy">
+            <h1>MediaGlass</h1>
+            <p>Descargas ligeras</p>
+          </div>
+        </div>
+
+        <button id="new-download-btn" class="btn btn-primary new-download-btn" type="button" aria-label="Nueva descarga" title="Nueva descarga (Ctrl+N)">
+          <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <path d="M12 5v14" />
+            <path d="M5 12h14" />
+          </svg>
+          <span class="sidebar-label">Nueva descarga</span>
+          <kbd class="new-download-kbd">Ctrl N</kbd>
+        </button>
+
+        <nav class="sidebar-nav" aria-label="Vistas principales">
+          <button class="nav-item is-active" type="button" data-view="dashboard" aria-label="Dashboard" aria-current="page" title="Dashboard">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <rect x="3" y="3" width="7" height="7" rx="1.6" />
+              <rect x="14" y="3" width="7" height="7" rx="1.6" />
+              <rect x="3" y="14" width="7" height="7" rx="1.6" />
+              <rect x="14" y="14" width="7" height="7" rx="1.6" />
+            </svg>
+            <span class="nav-label">Dashboard</span>
+          </button>
+
+          <button class="nav-item" type="button" data-view="linkgrabber" aria-label="Capturador" title="Capturador">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M4 7V5a1 1 0 0 1 1-1h14a1 1 0 0 1 1 1v2" />
+              <path d="M5 7h14l-1.3 5.2a2 2 0 0 1-1.9 1.5H8.2a2 2 0 0 1-1.9-1.5Z" />
+              <path d="M12 13.7V20" />
+              <path d="M8.5 20h7" />
+            </svg>
+            <span class="nav-label">Capturador</span>
+            <span id="nav-grabber-count" class="nav-badge" hidden>0</span>
+          </button>
+
+          <button class="nav-item" type="button" data-view="downloads" aria-label="Descargas" title="Descargas">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M12 3v12" />
+              <path d="m7.5 10.5 4.5 4.5 4.5-4.5" />
+              <path d="M5 20h14" />
+            </svg>
+            <span class="nav-label">Descargas</span>
+            <span id="nav-downloads-count" class="nav-badge" hidden>0</span>
+          </button>
+
+          <button class="nav-item" type="button" data-view="log" aria-label="Registro" title="Registro">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="m5 7 5 5-5 5" />
+              <path d="M12 17h7" />
+            </svg>
+            <span class="nav-label">Registro</span>
+            <span id="nav-log-count" class="nav-badge" hidden>0</span>
+          </button>
+
+          <button class="nav-item" type="button" data-view="accounts" aria-label="Cuentas" title="Cuentas">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <circle cx="12" cy="8" r="3.4" />
+              <path d="M5 20a7 7 0 0 1 14 0" />
+              <path d="M18.5 6.5v3M17 8h3" />
+            </svg>
+            <span class="nav-label">Cuentas</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-spacer"></div>
+
+        <nav class="sidebar-nav sidebar-nav-bottom" aria-label="Ajustes">
+          <button class="nav-item" type="button" data-view="config" aria-label="Configuración" title="Configuración">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M4 6h10" />
+              <path d="M18 6h2" />
+              <circle cx="16" cy="6" r="2" />
+              <path d="M4 12h2" />
+              <path d="M10 12h10" />
+              <circle cx="8" cy="12" r="2" />
+              <path d="M4 18h8" />
+              <path d="M16 18h4" />
+              <circle cx="14" cy="18" r="2" />
+            </svg>
+            <span class="nav-label">Configuración</span>
+            <span id="nav-config-dot" class="nav-dot" hidden aria-hidden="true"></span>
+          </button>
+
+          <button class="nav-item" type="button" data-view="about" aria-label="Acerca de" title="Acerca de">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <circle cx="12" cy="12" r="9" />
+              <path d="M12 11v5" />
+              <path d="M12 8h.01" />
+            </svg>
+            <span class="nav-label">Acerca de</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-foot">
+          <span class="sidebar-version">MediaGlass 0.7.0</span>
+        </div>
+      </aside>
+
+      <main class="main-pane">
+        <header class="pane-header">
+          <div class="pane-heading">
+            <p class="eyebrow">Panel</p>
+            <h2 id="view-title" class="view-title">Dashboard</h2>
+            <p id="view-subtitle" class="view-subtitle">Resumen en tiempo real de tu cola y actividad</p>
+          </div>
+        </header>
+
+        <div id="main-body" class="main-body">
+          <!-- Vista: Dashboard -->
+          <section id="view-dashboard" class="view view-dashboard" data-view-panel="dashboard" aria-label="Dashboard">
+            <section class="dashboard" aria-label="Resumen de descargas">
+              <article class="kpi-card glass kpi-progress">
+                <div class="kpi-head">
+                  <span class="kpi-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" focusable="false">
+                      <path d="m4 17 5-5 4 3 7-8" />
+                      <path d="M15 7h5v5" />
+                    </svg>
+                  </span>
+                  <span class="kpi-label">Progreso global</span>
+                </div>
+                <div class="kpi-value-row">
+                  <strong id="kpi-progress-value" class="kpi-value">0%</strong>
+                  <span id="kpi-progress-count" class="kpi-sub">0 / 0 completadas</span>
+                </div>
+                <div id="kpi-progress-bar" class="kpi-bar" role="progressbar" aria-label="Progreso global de la cola" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                  <div id="kpi-progress-fill" class="kpi-bar-fill"></div>
+                </div>
+              </article>
+
+              <article class="kpi-card glass kpi-speed">
+                <div class="kpi-head">
+                  <span class="kpi-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" focusable="false">
+                      <path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z" />
+                    </svg>
+                  </span>
+                  <span class="kpi-label">Velocidad y ETA</span>
+                </div>
+                <div class="kpi-value-row">
+                  <strong id="kpi-speed-value" class="kpi-value">0 KB/s</strong>
+                  <span id="kpi-eta-value" class="kpi-sub">Sin descargas activas</span>
+                </div>
+                <p id="kpi-speed-detail" class="kpi-foot">Sin actividad</p>
+              </article>
+
+              <article class="kpi-card glass kpi-total">
+                <div class="kpi-head">
+                  <span class="kpi-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" focusable="false">
+                      <path d="M12 3v11" />
+                      <path d="m7.5 9.5 4.5 4.5 4.5-4.5" />
+                      <path d="M4 19h16" />
+                    </svg>
+                  </span>
+                  <span class="kpi-label">Total descargado</span>
+                </div>
+                <div class="kpi-value-row">
+                  <strong id="kpi-total-value" class="kpi-value">0 MB</strong>
+                </div>
+                <p id="kpi-total-detail" class="kpi-foot">0 completadas · 0 en progreso</p>
+              </article>
+
+              <article class="kpi-card glass kpi-platforms">
+                <div class="kpi-head">
+                  <span class="kpi-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" focusable="false">
+                      <path d="m12 3 9 5-9 5-9-5 9-5Z" />
+                      <path d="m3 13 9 5 9-5" />
+                    </svg>
+                  </span>
+                  <span class="kpi-label">Por plataforma</span>
+                </div>
+                <div class="kpi-value-row">
+                  <strong id="kpi-platforms-value" class="kpi-value kpi-value-small">Sin tareas</strong>
+                </div>
+                <p id="kpi-failed-value" class="kpi-foot">Sin fallidas</p>
+              </article>
+            </section>
+
+            <div class="dashboard-grid">
+              <section class="dash-panel glass" aria-labelledby="dash-progress-title">
+                <div class="dash-panel-head">
+                  <div>
+                    <p class="eyebrow">Cola completa</p>
+                    <h3 id="dash-progress-title" class="dash-panel-title">Progreso global</h3>
+                  </div>
+                  <span id="dash-progress-count" class="dash-progress-count">0 / 0 completadas</span>
+                </div>
+                <div class="dash-progress-row">
+                  <strong id="dash-progress-value" class="dash-progress-value">0%</strong>
+                  <span class="dash-panel-sub">Archivos completados sobre el total de la cola</span>
+                </div>
+                <div id="dash-progress-bar" class="dash-progress-bar" role="progressbar" aria-label="Progreso global de la cola" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                  <div id="dash-progress-fill" class="dash-progress-fill"></div>
+                </div>
+                <div class="dash-stats">
+                  <div class="dash-stat is-completed"><strong id="dash-stat-completed">0</strong><span>Completadas</span></div>
+                  <div class="dash-stat is-active"><strong id="dash-stat-active">0</strong><span>En curso</span></div>
+                  <div class="dash-stat is-paused"><strong id="dash-stat-paused">0</strong><span>En pausa</span></div>
+                  <div class="dash-stat is-failed"><strong id="dash-stat-failed">0</strong><span>Fallidas</span></div>
+                </div>
+              </section>
+
+              <section class="dash-panel glass recent-panel" aria-labelledby="dash-recent-title">
+                <div class="dash-panel-head">
+                  <div>
+                    <p class="eyebrow">Últimos eventos</p>
+                    <h3 id="dash-recent-title" class="dash-panel-title">Actividad reciente</h3>
+                  </div>
+                  <button id="dash-open-log" class="btn btn-ghost btn-tiny" type="button">Ver todo</button>
+                </div>
+                <div id="dashboard-recent" class="recent-list">
+                  <p class="recent-empty">Sin actividad reciente.</p>
+                </div>
+              </section>
+            </div>
+
+            <section class="dash-panel glass speed-history-panel" aria-labelledby="speed-history-title">
+              <div class="dash-panel-head speed-history-head">
+                <div>
+                  <p class="eyebrow">Últimos 60 segundos</p>
+                  <h3 id="speed-history-title" class="dash-panel-title">Historial de velocidad</h3>
+                </div>
+                <div class="speed-history-stats" aria-live="polite">
+                  <div class="speed-history-stat">
+                    <span>Velocidad actual</span>
+                    <strong id="speed-history-current">0 KB/s</strong>
+                  </div>
+                  <div class="speed-history-stat">
+                    <span>Pico máximo</span>
+                    <strong id="speed-history-peak">0 KB/s</strong>
+                  </div>
+                  <div class="speed-history-stat">
+                    <span>Promedio</span>
+                    <strong id="speed-history-average">0 KB/s</strong>
+                  </div>
+                </div>
+              </div>
+              <div class="speed-history-chart">
+                <svg id="speed-history-svg" class="speed-history-svg" viewBox="0 0 640 140" preserveAspectRatio="none" role="img" aria-label="Gráfica de velocidad de descarga de los últimos 60 segundos">
+                  <defs>
+                    <linearGradient id="speed-history-gradient" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" class="speed-history-stop-top" />
+                      <stop offset="100%" class="speed-history-stop-bottom" />
+                    </linearGradient>
+                  </defs>
+                  <line x1="0" y1="128" x2="640" y2="128" class="speed-history-baseline" />
+                  <path id="speed-history-area" class="speed-history-area" d="M0 128 L640 128 L640 128 L0 128 Z" />
+                  <path id="speed-history-line" class="speed-history-line" d="M0 128 L640 128" />
+                </svg>
+                <div class="speed-history-axis" aria-hidden="true">
+                  <span>60 s</span>
+                  <span>30 s</span>
+                  <span>Ahora</span>
+                </div>
+              </div>
+            </section>
+          </section>
+
+          <!-- Vista: Capturador de enlaces -->
+          <section id="view-linkgrabber" class="view view-linkgrabber" data-view-panel="linkgrabber" aria-label="Capturador de enlaces" hidden>
+            <div class="grabber-toolbar glass">
+              <div class="grabber-toolbar-copy">
+                <p class="eyebrow">LinkGrabber</p>
+                <h3>Paquetes en espera</h3>
+                <p class="config-card-sub">Revisa y ajusta cada paquete antes de enviarlo a Descargas.</p>
+              </div>
+              <div class="grabber-toolbar-actions">
+                <button id="grabber-start-all-btn" class="btn btn-primary" type="button">▶ Iniciar todas las descargas</button>
+                <button id="grabber-clear-btn" class="btn btn-ghost" type="button">Limpiar capturador</button>
+              </div>
+            </div>
+            <div id="grabber-list" class="grabber-list"></div>
+            <div id="grabber-empty" class="grabber-empty glass">
+              <p class="grabber-empty-title">El Capturador está vacío</p>
+              <p class="field-help">Copia un enlace compatible con el monitor activo o usa Nueva descarga → Enviar al Capturador.</p>
+            </div>
+          </section>
+
+          <!-- Vista: Descargas -->
+          <section id="view-downloads" class="view view-downloads" data-view-panel="downloads" aria-label="Descargas" hidden>
+            <div class="queue-surface glass">
+              <div class="downloads-toolbar">
+                <div class="downloads-toolbar-row">
+                  <div class="filter-pills" role="group" aria-label="Filtrar descargas">
+                    <button class="filter-pill is-active" type="button" data-filter="all" aria-pressed="true">Todas <span class="filter-count" data-filter-count="all">0</span></button>
+                    <button class="filter-pill" type="button" data-filter="active" aria-pressed="false">En curso <span class="filter-count" data-filter-count="active">0</span></button>
+                    <button class="filter-pill" type="button" data-filter="completed" aria-pressed="false">Completadas <span class="filter-count" data-filter-count="completed">0</span></button>
+                    <button class="filter-pill" type="button" data-filter="failed" aria-pressed="false">Fallidas <span class="filter-count" data-filter-count="failed">0</span></button>
+                  </div>
+                  <div class="downloads-toolbar-actions">
+                    <label class="queue-search" for="queue-search-input">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                        <circle cx="11" cy="11" r="7" />
+                        <path d="m20 20-3.5-3.5" />
+                      </svg>
+                      <input id="queue-search-input" type="search" placeholder="Buscar por título, archivo o plataforma..." aria-label="Buscar descargas por título, archivo o plataforma" autocomplete="off" spellcheck="false" />
+                      <button id="queue-search-clear" class="queue-search-clear" type="button" aria-label="Limpiar búsqueda" title="Limpiar búsqueda" hidden>×</button>
+                    </label>
+                    <button id="clear-btn" class="btn btn-glass btn-tiny" type="button" disabled title="Eliminar de la cola las tareas completadas">
+                      <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                        <path d="M4 7h16" />
+                        <path d="M10 11v6" />
+                        <path d="M14 11v6" />
+                        <path d="m6 7 1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12" />
+                        <path d="M9 7V4h6v3" />
+                      </svg>
+                      <span>Limpiar completadas</span>
+                    </button>
+                  </div>
+                </div>
+                <div class="downloads-toolbar-row downloads-toolbar-meta">
+                  <label class="select-all-control" for="select-all-checkbox">
+                    <input id="select-all-checkbox" type="checkbox" />
+                    <span>Seleccionar todo</span>
+                  </label>
+                  <p id="queue-summary" class="queue-summary" aria-live="polite">Sin tareas</p>
+                </div>
+              </div>
+
+              <div class="queue-body">
+                <div id="empty-state" class="empty-state">
+                  <div class="empty-art" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" focusable="false">
+                      <path d="M12 4v11" />
+                      <path d="m7.5 10.5 4.5 4.5 4.5-4.5" />
+                      <path d="M5 20h14" />
+                    </svg>
+                  </div>
+                  <p id="empty-title" class="empty-title">Tu cola está vacía</p>
+                  <p id="empty-text" class="empty-text">Pega un enlace de Pixiv o X arriba para empezar. Las descargas se pueden pausar y reanudar sin perder lo avanzado.</p>
+                </div>
+                <div id="group-list" class="group-list" aria-label="Lotes de descargas" hidden></div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Vista: Registro -->
+          <section id="view-log" class="view view-registro" data-view-panel="log" aria-label="Registro" hidden>
+            <div class="log-console glass">
+              <div class="log-console-head">
+                <div>
+                  <p class="eyebrow">Consola</p>
+                  <h3>Actividad de la sesión</h3>
+                </div>
+                <div class="log-console-actions">
+                  <span id="log-count" class="count-badge" aria-label="Entradas de registro">0</span>
+                  <button id="clear-log-btn" class="btn btn-glass btn-tiny" type="button">Limpiar registro</button>
+                </div>
+              </div>
+              <p id="log-empty" class="log-empty">Aún no hay actividad registrada.</p>
+              <div id="log-list" class="log-list" role="log" aria-live="polite" aria-relevant="additions"></div>
+            </div>
+          </section>
+
+          <!-- Vista: Configuración -->
+          <section id="view-accounts" class="view view-accounts" data-view-panel="accounts" aria-label="Cuentas" hidden>
+            <div class="accounts-grid">
+              <article class="account-card glass" data-account="pixiv">
+                <div class="account-head">
+                  <span class="provider-badge provider-pixiv">Pixiv</span>
+                  <span id="accounts-pixiv-status" class="account-status is-offline">Sin conectar</span>
+                </div>
+                <h3>Pixiv</h3>
+                <p class="account-desc">Descarga obras, perfiles y Ugoira. Abre el flujo OAuth en tu navegador para aprovechar sus sesiones guardadas o usa la ventana integrada.</p>
+                <div class="account-actions">
+                  <button id="accounts-pixiv-browser-btn" class="btn btn-glass" type="button">Abrir en mi navegador</button>
+                  <button id="accounts-pixiv-login-btn" class="btn btn-pixiv" type="button">
+                    <span id="accounts-pixiv-login-label">Iniciar sesión integrada</span>
+                  </button>
+                </div>
+                <div class="login-row">
+                  <span id="pixiv-login-status" class="login-status is-idle" role="status" aria-live="polite">
+                    <span class="login-dot" aria-hidden="true"></span>
+                    <span id="pixiv-login-status-text">Sin sesión de Pixiv</span>
+                  </span>
+                </div>
+                <details class="x-manual pixiv-manual">
+                  <summary>Introducir refresh_token manualmente</summary>
+                  <p class="x-manual-hint">Pega un refresh_token de Pixiv si no quieres usar el inicio de sesión OAuth. Se guarda solo en este equipo.</p>
+                  <label class="x-manual-field" for="token-input">
+                    <span>Refresh token de Pixiv</span>
+                    <input id="token-input" class="text-input" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Pega tu refresh_token" aria-describedby="token-help" />
+                  </label>
+                  <div class="x-manual-actions">
+                    <button id="save-token-btn" class="btn btn-pixiv btn-tiny" type="button">Guardar token</button>
+                    <button id="forget-token-btn" class="btn btn-ghost btn-tiny" type="button" hidden>Olvidar token</button>
+                  </div>
+                  <p id="token-help" class="field-help">Se guarda solo en este equipo (config.json). Nunca se muestra en el registro ni se devuelve a la interfaz.</p>
+                </details>
+              </article>
+
+              <article class="account-card glass" data-account="x">
+                <div class="account-head">
+                  <span class="provider-badge provider-x">X</span>
+                  <span id="accounts-x-status" class="account-status is-offline">Sin conectar</span>
+                </div>
+                <h3>X / Twitter</h3>
+                <p class="account-desc">Sesión persistente para perfiles completos y galerías. El perfil de la ventana de login se conserva entre aperturas para facilitar Google/Apple OAuth.</p>
+                <div class="account-actions">
+                  <button id="accounts-x-login-btn" class="btn btn-x" type="button">
+                    <span id="accounts-x-login-label">Iniciar sesión con X</span>
+                  </button>
+                  <button id="accounts-x-forget-btn" class="btn btn-ghost" type="button" hidden>Olvidar sesión de X</button>
+                </div>
+                <div class="login-row">
+                  <span id="accounts-x-login-status" class="login-status is-idle" role="status" aria-live="polite">
+                    <span class="login-dot" aria-hidden="true"></span>
+                    <span id="accounts-x-login-status-text">Sin sesión de X</span>
+                  </span>
+                </div>
+                <p class="account-note">Si el OAuth falla, conecta directamente con cookies o importa tu archivo cookies.txt.</p>
+                <details class="x-manual x-cookies-connect">
+                  <summary>Conectar con cookies (auth_token / ct0)</summary>
+                  <p class="x-manual-hint">F12 → Application → Cookies → x.com<br />Copia <code>auth_token</code> y <code>ct0</code>, o importa un cookies.txt formato Netscape.</p>
+                  <div class="x-manual-fields">
+                    <label class="x-manual-field" for="accounts-x-auth-token">
+                      <span>auth_token</span>
+                      <input id="accounts-x-auth-token" class="text-input" type="password" autocomplete="off" spellcheck="false" placeholder="Pega auth_token" />
+                    </label>
+                    <label class="x-manual-field" for="accounts-x-ct0">
+                      <span>ct0</span>
+                      <input id="accounts-x-ct0" class="text-input" type="password" autocomplete="off" spellcheck="false" placeholder="Pega ct0" />
+                    </label>
+                  </div>
+                  <div class="x-manual-actions">
+                    <button id="accounts-x-save-cookies-btn" class="btn btn-x btn-tiny" type="button">Guardar cookies</button>
+                    <button id="accounts-x-import-cookies-btn" class="btn btn-ghost btn-tiny" type="button">Importar cookies.txt</button>
+                    <input id="accounts-x-cookies-file" type="file" accept=".txt,text/plain" hidden />
+                  </div>
+                  <span id="accounts-x-cookies-status" class="x-manual-status" role="status" aria-live="polite"></span>
+                </details>
+              </article>
+
+              <article class="account-card glass" data-account="youtube">
+                <div class="account-head">
+                  <span class="provider-badge provider-youtube">YouTube</span>
+                  <span id="accounts-ytdlp-status" class="account-status is-offline">Sin instalar</span>
+                </div>
+                <h3>YouTube</h3>
+                <p class="account-desc">yt-dlp se descarga bajo demanda. Para videos con restricción de edad o listas privadas, elige un navegador local del que tomar las cookies.</p>
+                <div class="account-field">
+                  <label for="accounts-youtube-browser">Cookies del navegador</label>
+                  <select id="accounts-youtube-browser" class="youtube-quality-select">
+                    <option value="">Ninguno</option>
+                    <option value="firefox">Firefox</option>
+                    <option value="edge">Edge</option>
+                    <option value="chrome">Chrome</option>
+                    <option value="brave">Brave</option>
+                  </select>
+                  <p class="account-note">Chrome y Edge bloquean sus cookies en Windows mientras están abiertos (DPAPI/App-Bound). Para videos públicos conviene dejar el selector en «Ninguno».</p>
+                </div>
+                <p id="accounts-ytdlp-version" class="account-note">Versión instalada: —</p>
+              </article>
+            </div>
+          </section>
+
+          <section id="view-config" class="view view-config" data-view-panel="config" aria-label="Configuración" hidden>
+            <form id="config-form" class="config-redesign" novalidate>
+              <div class="config-card-grid">
+                <section class="config-card glass config-card-storage" aria-labelledby="config-storage-title">
+                  <div class="config-card-head">
+                    <p class="eyebrow">Archivos</p>
+                    <h3 id="config-storage-title">Almacenamiento</h3>
+                    <p class="config-card-sub">Carpeta de destino y organización de descargas por plataforma.</p>
+                  </div>
+                  <div class="config-fields">
+                    <div class="field-group">
+                      <label class="field-label" for="folder-input">Carpeta de destino</label>
+                      <div class="folder-row">
+                        <input id="folder-input" class="text-input" type="text" autocomplete="off" spellcheck="false" placeholder="C:\Users\TuUsuario\Downloads" aria-describedby="folder-help" />
+                        <button id="browse-btn" class="btn btn-glass" type="button">
+                          <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                            <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
+                          </svg>
+                          <span id="browse-label">Examinar</span>
+                        </button>
+                      </div>
+                      <p id="folder-help" class="field-help">La carpeta debe existir o se creará al guardar.</p>
+                    </div>
+                    <label class="pref-check" for="pref-organize">
+                      <input id="pref-organize" type="checkbox" checked />
+                      <span>Organizar por plataforma en subcarpetas (Pixiv/, X/, YouTube/, Directo/)</span>
+                    </label>
+                    <div class="config-secondary-action">
+                      <button id="open-downloads-folder-btn" class="btn btn-glass btn-tiny" type="button">Abrir carpeta de descargas</button>
+                    </div>
+                  </div>
+                </section>
+
+                <section class="config-card glass config-card-engine" aria-labelledby="config-engine-title">
+                  <div class="config-card-head">
+                    <p class="eyebrow">Rendimiento</p>
+                    <h3 id="config-engine-title">Motor y Rendimiento</h3>
+                    <p class="config-card-sub">Concurrencia, límite de ancho de banda y calidad de YouTube.</p>
+                  </div>
+                  <div class="config-fields">
+                    <div class="pref-grid">
+                      <label class="pref-field" for="pref-max-concurrent">
+                        <span>Descargas simultáneas (1–4)</span>
+                        <select id="pref-max-concurrent" class="youtube-quality-select">
+                          <option value="1">1</option>
+                          <option value="2">2</option>
+                          <option value="3">3</option>
+                          <option value="4">4</option>
+                        </select>
+                      </label>
+                      <label class="pref-field" for="pref-speed-limit">
+                        <span>Límite de velocidad (KB/s, 0 = ilimitado)</span>
+                        <input id="pref-speed-limit" class="text-input" type="number" min="0" max="1048576" step="1" value="0" inputmode="numeric" placeholder="0 = ilimitado" />
+                      </label>
+                    </div>
+                    <label class="pref-field" for="pref-youtube-quality">
+                      <span>Calidad predeterminada de YouTube</span>
+                      <select id="pref-youtube-quality" class="youtube-quality-select">
+                        <option value="best">Mejor MP4</option>
+                        <option value="1080">1080p</option>
+                        <option value="720">720p</option>
+                        <option value="audio">Solo audio</option>
+                      </select>
+                    </label>
+                    <div class="ytdlp-update-row">
+                      <div class="ytdlp-update-info">
+                        <strong>yt-dlp</strong>
+                        <span id="config-ytdlp-version" class="field-help">Versión instalada: —</span>
+                      </div>
+                      <button id="update-ytdlp-btn" class="btn btn-ghost btn-tiny" type="button">Actualizar yt-dlp</button>
+                    </div>
+                  </div>
+                </section>
+
+                <section class="config-card glass config-card-system" aria-labelledby="config-system-title">
+                  <div class="config-card-head">
+                    <p class="eyebrow">Sistema</p>
+                    <h3 id="config-system-title">Sistema y Portapapeles</h3>
+                    <p class="config-card-sub">Bandeja, notificaciones nativas y captura automática de enlaces.</p>
+                  </div>
+                  <div class="config-fields config-system-fields">
+                    <div class="config-checks">
+                      <label class="pref-check" for="pref-minimize-tray">
+                        <input id="pref-minimize-tray" type="checkbox" checked />
+                        <span>Minimizar a la bandeja al cerrar</span>
+                      </label>
+                      <label class="pref-check" for="pref-notifications">
+                        <input id="pref-notifications" type="checkbox" checked />
+                        <span>Notificaciones nativas de Windows (al completar lotes o detectar enlaces)</span>
+                      </label>
+                      <label class="pref-check" for="pref-start-windows">
+                        <input id="pref-start-windows" type="checkbox" />
+                        <span>Iniciar con Windows (minimizado en la bandeja)</span>
+                      </label>
+                      <label class="pref-check" for="pref-clipboard">
+                        <input id="pref-clipboard" type="checkbox" />
+                        <span>Monitor de portapapeles</span>
+                      </label>
+                    </div>
+                    <label class="pref-field" for="pref-clipboard-mode">
+                      <span>Comportamiento del portapapeles</span>
+                      <select id="pref-clipboard-mode" class="youtube-quality-select">
+                        <option value="auto">Capturar automáticamente en el Capturador (estilo JDownloader)</option>
+                        <option value="confirm">Abrir modal para confirmar</option>
+                      </select>
+                    </label>
+                  </div>
+                </section>
+              </div>
+
+              <div class="config-actions config-actions-unified">
+                <button id="save-config-btn" class="btn btn-primary btn-compact" type="submit">
+                  <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                    <path d="m5 12.5 4.2 4.2L19 6.8" />
+                  </svg>
+                  <span id="save-config-label">Guardar configuración</span>
+                </button>
+                <span id="config-dirty" class="config-dirty" aria-live="polite"></span>
+              </div>
+            </form>
+          </section>
+
+          <section id="view-about" class="view view-about" data-view-panel="about" aria-label="Acerca de" hidden>
+            <section class="about-hero glass" aria-labelledby="about-title">
+              <div class="about-brand">
+                <div class="about-logo" aria-hidden="true">
+                  <svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="6" y="8" width="36" height="32" rx="10" />
+                    <path d="M24 15v13" />
+                    <path d="m18 23 6 6 6-6" />
+                    <path d="M15 34h18" />
+                  </svg>
+                </div>
+                <div class="about-brand-copy">
+                  <p class="eyebrow">Gestor de descargas</p>
+                  <div class="about-title-row">
+                    <h2 id="about-title">MediaGlass</h2>
+                    <span class="about-version-badge">v0.7.0 · Estable</span>
+                  </div>
+                  <p class="about-description">Descargador de escritorio ultraliviano con interfaz Liquid Glass, proveedores múltiples y control total de tu cola.</p>
+                  <div class="about-engine">
+                    <span id="about-engine-dot" class="about-engine-dot is-running" aria-hidden="true"></span>
+                    <span id="about-engine-label">Motor activo</span>
+                  </div>
+                </div>
+              </div>
+              <div class="about-hero-actions">
+                <button id="about-check-updates-btn" class="btn btn-primary" type="button">Buscar actualizaciones</button>
+                <button id="about-whats-new-btn" class="btn btn-glass" type="button">Novedades</button>
+                <button id="about-quit-btn" class="btn btn-ghost btn-danger" type="button">Salir de MediaGlass</button>
+              </div>
+            </section>
+
+            <div id="about-update-panel" class="about-update-panel glass" hidden>
+              <span id="about-update-text" class="about-update-text" role="status" aria-live="polite"></span>
+              <button id="about-open-release-btn" class="btn btn-primary btn-tiny" type="button" hidden>Abrir nueva versión</button>
+            </div>
+
+            <div class="about-grid">
+              <section class="about-card glass" aria-labelledby="about-github-title">
+                <p class="eyebrow">Código abierto</p>
+                <h3 id="about-github-title">Repositorio GitHub</h3>
+                <button id="about-open-repo-btn" class="about-repo-link" type="button">github.com/Kernel-Panic92/mediaglassdownloader</button>
+                <p class="about-card-text">¿Encontraste un problema o quieres ver las novedades? Abre el repositorio, las incidencias o las versiones en tu navegador.</p>
+                <div class="about-card-actions">
+                  <button id="about-open-issues-btn" class="btn btn-glass btn-tiny" type="button">Incidencias (Issues)</button>
+                  <button id="about-open-releases-btn" class="btn btn-glass btn-tiny" type="button">Versiones (Releases)</button>
+                </div>
+              </section>
+
+              <section class="about-card glass" aria-labelledby="about-diagnostics-title">
+                <p class="eyebrow">Soporte</p>
+                <h3 id="about-diagnostics-title">Información de diagnóstico</h3>
+                <p class="about-card-text">Copia un resumen seguro con la versión, el sistema, yt-dlp, plataformas conectadas y tareas en cola. <strong>Nunca incluye tokens ni cookies.</strong></p>
+                <div class="about-card-actions">
+                  <button id="about-copy-diagnostics-btn" class="btn btn-glass btn-tiny" type="button">Copiar información de diagnóstico</button>
+                  <span id="about-diagnostics-status" class="x-manual-status" role="status" aria-live="polite"></span>
+                </div>
+              </section>
+
+              <section class="about-card glass about-license-card" aria-labelledby="about-license-title">
+                <p class="eyebrow">Licencia</p>
+                <h3 id="about-license-title">Licencia MIT</h3>
+                <p class="about-card-text">MediaGlass se distribuye bajo la licencia MIT. Puedes usar, copiar, modificar y redistribuir el software respetando los términos de la licencia.</p>
+                <div class="about-card-actions">
+                  <button id="about-show-license-btn" class="btn btn-ghost btn-tiny" type="button">Ver licencia</button>
+                </div>
+                <pre id="about-license-text" class="about-license-text" hidden>MIT License
+
+Copyright (c) 2026 MediaGlass
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.</pre>
+              </section>
+            </div>
+          </section>
+        </div>
+      </main>
+
+      <footer class="status-bar" aria-label="Estado de la aplicación">
+        <div id="status-engine" class="status-group status-engine is-running">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="status-engine-label">Motor activo</span>
+        </div>
+        <span class="status-sep" aria-hidden="true"></span>
+        <div class="status-group">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <circle cx="12" cy="12" r="8" />
+            <path d="M12 4a8 8 0 0 0 0 16Z" fill="currentColor" stroke="none" />
+          </svg>
+          <span>Tema <strong id="theme-label">Claro</strong></span>
+        </div>
+        <span class="status-sep" aria-hidden="true"></span>
+        <div class="status-group">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+            <path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z" />
+          </svg>
+          <strong id="status-speed">0 KB/s</strong>
+        </div>
+        <span class="status-sep" aria-hidden="true"></span>
+        <div class="status-group">
+          <span class="status-key">ETA</span>
+          <strong id="status-eta">—</strong>
+        </div>
+        <div class="status-group status-progress-group">
+          <span class="status-key">Global</span>
+          <strong id="status-progress">0% · 0 / 0</strong>
+          <div class="status-mini-bar" aria-hidden="true"><div id="status-progress-fill"></div></div>
+        </div>
+        <div class="status-global-controls" role="group" aria-label="Controles globales del motor">
+          <button id="pause-btn" class="status-btn" type="button" title="Pausar la cola">
+            <svg id="pause-icon" class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true" focusable="false">
+              <path d="M9 5v14" />
+              <path d="M15 5v14" />
+            </svg>
+            <svg id="resume-icon" class="btn-icon" viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true" focusable="false" hidden>
+              <path d="M8 5.2v13.6a.8.8 0 0 0 1.2.7l11-6.8a.8.8 0 0 0 0-1.4l-11-6.8A.8.8 0 0 0 8 5.2Z" />
+            </svg>
+            <span id="pause-label">Pausar</span>
+          </button>
+          <button id="retry-btn" class="status-btn" type="button" disabled title="Reintentar las descargas fallidas">
+            <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M20 12a8 8 0 1 1-2.34-5.66" />
+              <path d="M20 4v5h-5" />
+            </svg>
+            <span>Reintentar fallidas</span>
+          </button>
+          <button id="stop-btn" class="status-btn status-btn-danger" type="button" disabled title="Detener todas las descargas activas y en cola">
+            <svg class="btn-icon" viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true" focusable="false">
+              <rect x="6" y="6" width="12" height="12" rx="2" />
+            </svg>
+            <span>Detener</span>
+          </button>
+        </div>
+      </footer>
+    </div>
+
+    <div id="batch-bar" class="batch-bar glass" role="region" aria-label="Acciones para la selección" hidden>
+      <span id="batch-count" class="batch-count" aria-live="polite">0 seleccionados</span>
+      <div class="batch-actions">
+        <button id="batch-pause-btn" class="batch-btn" type="button" title="Pausar las tareas seleccionadas activas o en cola">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M9 5v14" /><path d="M15 5v14" /></svg>
+          <span>Pausar seleccionados</span>
+        </button>
+        <button id="batch-resume-btn" class="batch-btn" type="button" title="Reanudar las pausadas o reintentar las fallidas seleccionadas">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M20 12a8 8 0 1 1-2.34-5.66" /><path d="M20 4v5h-5" /></svg>
+          <span>Reanudar / Reintentar seleccionados</span>
+        </button>
+        <button id="batch-cancel-btn" class="batch-btn" type="button" title="Detener y cancelar las tareas seleccionadas">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="8" /><path d="m9 9 6 6" /><path d="m15 9-6 6" /></svg>
+          <span>Cancelar seleccionados</span>
+        </button>
+        <button id="batch-delete-btn" class="batch-btn batch-btn-danger" type="button" title="Eliminar las tareas seleccionadas de la cola">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 7h16" /><path d="M10 11v6" /><path d="M14 11v6" /><path d="m6 7 1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12" /><path d="M9 7V4h6v3" /></svg>
+          <span>Eliminar seleccionados</span>
+        </button>
+        <button id="batch-clear-btn" class="batch-btn batch-btn-ghost" type="button" title="Quitar la selección actual">
+          <span>Limpiar selección</span>
+        </button>
+      </div>
+    </div>
+
+    <div id="delete-modal" class="modal-backdrop" hidden>
+      <div class="modal-dialog modal-dialog-compact glass" role="dialog" aria-modal="true" aria-labelledby="delete-modal-title">
+        <div class="modal-head">
+          <div>
+            <p class="eyebrow">Confirmar eliminación</p>
+            <h3 id="delete-modal-title">Eliminar de la cola</h3>
+          </div>
+          <button id="delete-modal-close" class="icon-btn" type="button" aria-label="Cerrar" title="Cerrar (Esc)">×</button>
+        </div>
+        <p id="delete-modal-summary" class="delete-summary"></p>
+        <label class="confirm-check" for="delete-from-disk-checkbox">
+          <input id="delete-from-disk-checkbox" type="checkbox" />
+          <span>
+            <strong>Eliminar también los archivos descargados del disco</strong>
+            <small>Se borrarán el archivo final, su temporal .part y el GIF final si era Ugoira. Esta acción no se puede deshacer.</small>
+          </span>
+        </label>
+        <div class="delete-modal-actions">
+          <button id="delete-cancel-btn" class="btn btn-glass" type="button">Cancelar</button>
+          <button id="delete-confirm-btn" class="btn btn-danger-solid" type="button">Eliminar</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="new-download-modal" class="modal-backdrop" hidden>
+      <div class="modal-dialog glass" role="dialog" aria-modal="true" aria-labelledby="new-download-title">
+        <div class="modal-head">
+          <div>
+            <p class="eyebrow">Agregar a la cola</p>
+            <h3 id="new-download-title">Nueva descarga</h3>
+          </div>
+          <button id="modal-close-btn" class="icon-btn" type="button" aria-label="Cerrar" title="Cerrar (Esc)">×</button>
+        </div>
+
+        <form id="url-form" class="url-form" novalidate>
+          <label class="sr-only" for="url-input">Enlaces de obras, perfiles, publicaciones o archivos</label>
+          <div class="url-field url-field-multiline">
+            <svg class="field-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M9.5 14.5 14.5 9.5" />
+              <path d="m7 12-2 2a3.5 3.5 0 0 0 5 5l2-2" />
+              <path d="m17 12 2-2a3.5 3.5 0 0 0-5-5l-2 2" />
+            </svg>
+            <textarea
+              id="url-input"
+              class="text-input url-input"
+              rows="3"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="Pega uno o varios enlaces (uno por línea)…"
+              aria-describedby="url-help platform-badge"
+            ></textarea>
+            <span id="platform-badge" class="platform-badge is-empty" aria-live="polite">Sin detectar</span>
+          </div>
+          <button id="add-btn" class="btn btn-primary add-btn" type="submit" disabled>
+            <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M12 5v14" />
+              <path d="M5 12h14" />
+            </svg>
+            <span id="add-label">Agregar a cola</span>
+          </button>
+        </form>
+
+        <div class="url-import-row">
+          <button id="import-urls-btn" class="btn btn-ghost btn-tiny" type="button">Importar .txt</button>
+          <button id="send-to-grabber-btn" class="btn btn-glass btn-tiny" type="button">Enviar al Capturador</button>
+          <input id="urls-file-input" type="file" accept=".txt,text/plain" hidden />
+          <span id="url-lines-hint" class="field-help"></span>
+        </div>
+
+        <div id="youtube-quality-row" class="youtube-quality-row" hidden>
+          <label class="youtube-quality-label" for="youtube-quality">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M4 7a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2Z" />
+              <path d="m10 9 5 3-5 3Z" />
+            </svg>
+            <span>Calidad de descarga</span>
+          </label>
+          <select id="youtube-quality" class="youtube-quality-select" aria-label="Calidad de descarga de YouTube">
+            <option value="best">Mejor calidad (MP4)</option>
+            <option value="1080">1080p</option>
+            <option value="720">720p</option>
+            <option value="audio">Solo audio (M4A/MP3)</option>
+          </select>
+        </div>
+
+        <p id="url-help" class="composer-footnote">
+          <strong>Pixiv</strong> · <strong>X / Twitter</strong> · <strong>YouTube, TikTok, Instagram, Reddit, Twitch, Facebook, Vimeo, SoundCloud, Bandcamp, Bilibili, Kick y Pinterest</strong> (yt-dlp) · <strong>MediaFire, Pixeldrain, Gofile, Google Drive y Dropbox</strong> · <strong>Directo:</strong> archivos HTTP/HTTPS.
+        </p>
+
+        <div class="modal-foot">
+          <span id="modal-destination" class="modal-destination">Destino: —</span>
+          <button id="modal-config-btn" class="btn btn-ghost btn-tiny" type="button">Configurar cuenta y carpeta</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="toast-stack" class="toast-stack" aria-live="polite" aria-atomic="false"></div>
+
+    <template id="group-template">
+      <article class="group-card" data-group-id="">
+        <div class="group-head">
+          <label class="select-check group-select" title="Seleccionar todas las tareas del lote">
+            <input class="group-checkbox" type="checkbox" aria-label="Seleccionar todas las tareas del lote" />
+          </label>
+          <span class="provider-badge provider-pixiv">Pixiv</span>
+          <div class="group-heading">
+            <h3 class="group-title"></h3>
+            <p class="group-sub"></p>
+          </div>
+          <div class="group-actions">
+            <button class="btn btn-glass btn-group" type="button" data-group-action="open" title="Abrir la carpeta del lote">
+              <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
+              </svg>
+              <span>Abrir carpeta</span>
+            </button>
+            <button class="btn btn-glass btn-group btn-group-danger" type="button" data-group-action="remove" title="Quitar este lote de la cola">
+              <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                <path d="M4 7h16" />
+                <path d="M10 11v6" />
+                <path d="M14 11v6" />
+                <path d="m6 7 1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12" />
+                <path d="M9 7V4h6v3" />
+              </svg>
+              <span class="group-remove-label">Quitar lote</span>
+            </button>
+            <button class="btn btn-glass btn-group btn-group-toggle" type="button" data-group-action="toggle" aria-expanded="true" title="Expandir o colapsar los archivos del lote">
+              <svg class="group-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                <path d="m6 9 6 6 6-6" />
+              </svg>
+              <span class="group-toggle-label">Contraer</span>
+            </button>
+          </div>
+        </div>
+        <div class="group-progress-row">
+          <div class="group-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <div class="group-progress-fill"></div>
+          </div>
+          <span class="group-counter">0 / 0 · 0%</span>
+        </div>
+        <ul class="group-task-list" aria-label="Archivos del lote"></ul>
+      </article>
+    </template>
+
+    <template id="task-template">
+      <li class="task-item status-queued">
+        <label class="select-check task-select" title="Seleccionar tarea">
+          <input class="task-checkbox" type="checkbox" aria-label="Seleccionar tarea" />
+        </label>
+        <div class="task-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" focusable="false">
+            <path d="M12 4v11" />
+            <path d="m7.5 10.5 4.5 4.5 4.5-4.5" />
+            <path d="M5 20h14" />
+          </svg>
+        </div>
+        <div class="task-main">
+          <p class="task-title"></p>
+          <p class="task-meta"></p>
+          <div class="task-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <div class="task-progress-fill"></div>
+          </div>
+          <div class="task-footer">
+            <span class="task-bytes"></span>
+            <span class="task-attempts" hidden></span>
+            <span class="task-error" hidden></span>
+          </div>
+        </div>
+        <div class="task-side">
+          <span class="status-pill">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span class="task-status-label"></span>
+          </span>
+          <span class="task-percent">0%</span>
+          <button class="btn btn-ghost btn-tiny task-open-btn" type="button" hidden>Abrir archivo</button>
+          <button class="btn btn-ghost btn-tiny task-remove-btn" type="button" title="Eliminar esta tarea de la cola">Eliminar</button>
+        </div>
+      </li>
+    </template>
+
+    <template id="log-template">
+      <div class="log-entry log-info">
+        <span class="log-time"></span>
+        <span class="log-level"></span>
+        <span class="log-message"></span>
+      </div>
+    </template>
+  </body>
+</html>

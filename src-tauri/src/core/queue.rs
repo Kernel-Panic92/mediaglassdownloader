@@ -1,0 +1,1653 @@
+//! Persistencia y manejo de la cola de descargas.
+//!
+//! QueueStore guarda la cola en queue.json de forma atómica mediante un archivo
+//! temporal y un rename. QueueManager protege la cola en memoria, persiste cada
+//! cambio de estado y despierta al motor de descargas con tokio::sync::Notify.
+
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::hash::{Hash, Hasher};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+use tokio::sync::{watch, Mutex, Notify};
+use uuid::Uuid;
+
+use crate::models::{part_path_for, AppConfig, DownloadTask, PostProcess, TaskStatus};
+
+/// Estado reactivo del motor, compartido con tokio::sync::watch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueControl {
+    Running,
+    Paused,
+    Stopped,
+}
+
+/// Escribe bytes en path de forma atómica dentro del mismo directorio.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|error| {
+                format!(
+                    "No se pudo crear la carpeta '{}': {error}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+
+    let mut temp_name = path.as_os_str().to_os_string();
+    temp_name.push(".tmp");
+    let temp_path = PathBuf::from(temp_name);
+
+    fs::write(&temp_path, bytes)
+        .map_err(|error| format!("No se pudo escribir '{}': {error}", temp_path.display()))?;
+
+    if let Err(error) = fs::rename(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(format!("No se pudo guardar '{}': {error}", path.display()));
+    }
+    Ok(())
+}
+
+/// Persistencia en disco de la cola (queue.json).
+#[derive(Debug, Clone)]
+pub struct QueueStore {
+    path: PathBuf,
+}
+
+impl QueueStore {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    /// Carga la cola. Un archivo inexistente o vacío produce una cola vacía.
+    pub fn load(&self) -> Result<Vec<DownloadTask>, String> {
+        match fs::read_to_string(&self.path) {
+            Ok(raw) if raw.trim().is_empty() => Ok(Vec::new()),
+            Ok(raw) => serde_json::from_str(&raw).map_err(|error| {
+                format!(
+                    "El archivo '{}' no contiene una cola válida: {error}",
+                    self.path.display()
+                )
+            }),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(format!(
+                "No se pudo leer '{}': {error}",
+                self.path.display()
+            )),
+        }
+    }
+
+    /// Guarda la cola de forma atómica.
+    pub fn save(&self, tasks: &[DownloadTask]) -> Result<(), String> {
+        let json = serde_json::to_vec_pretty(tasks)
+            .map_err(|error| format!("No se pudo serializar la cola: {error}"))?;
+        write_atomic(&self.path, &json)
+    }
+}
+
+/// Persistencia en disco de la configuración local (config.json).
+#[derive(Debug, Clone)]
+pub struct ConfigStore {
+    path: PathBuf,
+}
+
+impl ConfigStore {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    /// Carga la configuración; si no existe devuelve AppConfig::default().
+    pub fn load(&self) -> Result<AppConfig, String> {
+        match fs::read_to_string(&self.path) {
+            Ok(raw) if raw.trim().is_empty() => Ok(AppConfig::default()),
+            Ok(raw) => serde_json::from_str(&raw).map_err(|error| {
+                format!(
+                    "El archivo '{}' no contiene una configuración válida: {error}",
+                    self.path.display()
+                )
+            }),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(AppConfig::default()),
+            Err(error) => Err(format!(
+                "No se pudo leer '{}': {error}",
+                self.path.display()
+            )),
+        }
+    }
+
+    /// Guarda la configuración de forma atómica.
+    pub fn save(&self, config: &AppConfig) -> Result<(), String> {
+        let json = serde_json::to_vec_pretty(config)
+            .map_err(|error| format!("No se pudo serializar la configuración: {error}"))?;
+        write_atomic(&self.path, &json)
+    }
+}
+
+/// Progreso resumido de la tarea que se está descargando ahora.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DownloadingProgress {
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+}
+
+/// Resumen ligero de la cola para emitir métricas globales sin clonar tareas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct QueueMetricsSnapshot {
+    pub total_count: usize,
+    pub completed_count: usize,
+    pub active_count: usize,
+    pub downloading: Option<DownloadingProgress>,
+}
+
+/// Información de un lote que acaba de completarse por entero.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupCompletion {
+    pub group_id: String,
+    pub group_title: String,
+    pub completed_count: usize,
+}
+
+/// Cola en memoria respaldada por queue.json.
+pub struct QueueManager {
+    store: QueueStore,
+    tasks: Mutex<Vec<DownloadTask>>,
+    notify: Notify,
+    /// Canales de cancelación por tarea activa (para quitar lotes en caliente).
+    cancel_senders: Mutex<HashMap<String, watch::Sender<bool>>>,
+    /// Tareas cuya cancelación se pidió antes de que el motor abriera su canal.
+    cancelled_pending: Mutex<HashSet<String>>,
+    /// Grupos ya notificados como completados para evitar avisos duplicados.
+    notified_groups: Mutex<HashSet<String>>,
+}
+
+impl QueueManager {
+    /// Crea una cola vacía en memoria respaldada por el store indicado.
+    pub fn empty(store: QueueStore) -> Self {
+        Self {
+            store,
+            tasks: Mutex::new(Vec::new()),
+            notify: Notify::new(),
+            cancel_senders: Mutex::new(HashMap::new()),
+            cancelled_pending: Mutex::new(HashSet::new()),
+            notified_groups: Mutex::new(HashSet::new()),
+        }
+    }
+
+    /// Carga queue.json y normaliza tareas que quedaron a medias.
+    ///
+    /// - Downloading (la app se cerró durante la descarga) pasa a Queued.
+    /// - Las tareas no completadas sincronizan downloaded_bytes con el tamaño
+    ///   real de su archivo .part para reanudar con HTTP Range.
+    pub fn load(store: QueueStore) -> Result<Self, String> {
+        let mut tasks = store.load()?;
+        if normalize_loaded_tasks(&mut tasks) {
+            store.save(&tasks)?;
+        }
+        Ok(Self {
+            store,
+            tasks: Mutex::new(tasks),
+            notify: Notify::new(),
+            cancel_senders: Mutex::new(HashMap::new()),
+            cancelled_pending: Mutex::new(HashSet::new()),
+            notified_groups: Mutex::new(HashSet::new()),
+        })
+    }
+
+    /// Devuelve una copia de la cola completa.
+    pub async fn snapshot(&self) -> Vec<DownloadTask> {
+        self.tasks.lock().await.clone()
+    }
+
+    /// Devuelve los datos del lote si todas sus tareas están completadas.
+    pub async fn group_completion_if_complete(&self, group_id: &str) -> Option<GroupCompletion> {
+        if group_id.trim().is_empty() {
+            return None;
+        }
+        let tasks = self.tasks.lock().await;
+        let mut completed_count = 0usize;
+        let mut title: Option<String> = None;
+        let mut found = false;
+        for task in tasks.iter().filter(|task| task.group_id == group_id) {
+            found = true;
+            if !matches!(task.status, TaskStatus::Completed) {
+                return None;
+            }
+            completed_count += 1;
+            if title.is_none() && !task.group_title.trim().is_empty() {
+                title = Some(task.group_title.trim().to_string());
+            }
+        }
+        if !found {
+            return None;
+        }
+        let mut notified = self.notified_groups.lock().await;
+        if !notified.insert(group_id.to_string()) {
+            return None;
+        }
+        Some(GroupCompletion {
+            group_id: group_id.to_string(),
+            group_title: title.unwrap_or_else(|| group_id.to_string()),
+            completed_count,
+        })
+    }
+
+    /// Devuelve solo los contadores y el progreso de la descarga activa.
+    pub async fn metrics_snapshot(&self) -> QueueMetricsSnapshot {
+        let tasks = self.tasks.lock().await;
+        let mut summary = QueueMetricsSnapshot {
+            total_count: tasks.len(),
+            ..QueueMetricsSnapshot::default()
+        };
+        for task in tasks.iter() {
+            match &task.status {
+                TaskStatus::Completed => summary.completed_count += 1,
+                TaskStatus::Failed(_) => {}
+                TaskStatus::Queued | TaskStatus::Paused => summary.active_count += 1,
+                TaskStatus::Downloading => {
+                    summary.active_count += 1;
+                    if summary.downloading.is_none() {
+                        summary.downloading = Some(DownloadingProgress {
+                            downloaded_bytes: task.downloaded_bytes,
+                            total_bytes: task.total_bytes,
+                        });
+                    }
+                }
+            }
+        }
+        summary
+    }
+
+    /// Espera a que haya trabajo nuevo o cambios en la cola.
+    pub async fn notified(&self) {
+        self.notify.notified().await;
+    }
+
+    /// Agrega tareas nuevas, las persiste y despierta al motor.
+    pub async fn add_tasks(
+        &self,
+        new_tasks: Vec<DownloadTask>,
+    ) -> Result<Vec<DownloadTask>, String> {
+        if new_tasks.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut tasks = self.tasks.lock().await;
+        let start = tasks.len();
+        for task in new_tasks.iter() {
+            if !task.group_id.trim().is_empty() {
+                self.notified_groups
+                    .lock()
+                    .await
+                    .remove(task.group_id.trim());
+            }
+        }
+        for mut task in new_tasks {
+            task.status = TaskStatus::Queued;
+            task.error = None;
+            task.attempts = 0;
+            if task.id.trim().is_empty() || tasks.iter().any(|existing| existing.id == task.id) {
+                task.id = Uuid::new_v4().to_string();
+            }
+            backfill_group_fields(&mut task);
+            tasks.push(task);
+        }
+
+        if let Err(error) = self.store.save(&tasks) {
+            tasks.truncate(start);
+            return Err(error);
+        }
+
+        let added = tasks[start..].to_vec();
+        drop(tasks);
+        self.notify.notify_one();
+        Ok(added)
+    }
+
+    /// Toma la primera tarea en cola o pausada y la marca como Downloading.
+    ///
+    /// No persiste el estado Downloading: si la app se cierra abruptamente,
+    /// queue.json conserva Queued/Paused y la tarea se recupera al reiniciar.
+    pub async fn claim_next(&self) -> Option<DownloadTask> {
+        let mut tasks = self.tasks.lock().await;
+        let task = tasks.iter_mut().find(|task| task.status.is_pending())?;
+        task.status = TaskStatus::Downloading;
+        task.error = None;
+        task.attempts = 0;
+        Some(task.clone())
+    }
+
+    /// Actualiza el progreso en memoria (sin escribir en disco en cada chunk).
+    pub async fn update_progress(
+        &self,
+        id: &str,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+    ) -> Option<DownloadTask> {
+        let mut tasks = self.tasks.lock().await;
+        let task = tasks.iter_mut().find(|task| task.id == id)?;
+        task.downloaded_bytes = downloaded_bytes;
+        task.total_bytes = total_bytes;
+        Some(task.clone())
+    }
+
+    /// Marca una tarea como pausada y persiste el progreso actual.
+    pub async fn mark_paused(&self, id: &str) -> Result<Option<DownloadTask>, String> {
+        let mut tasks = self.tasks.lock().await;
+        let original = tasks.clone();
+        let Some(task) = tasks.iter_mut().find(|task| task.id == id) else {
+            return Ok(None);
+        };
+        if matches!(task.status, TaskStatus::Completed | TaskStatus::Failed(_)) {
+            return Ok(Some(task.clone()));
+        }
+
+        task.status = TaskStatus::Paused;
+        task.error = None;
+        let updated = task.clone();
+        persist_change(&self.store, &mut tasks, original)?;
+        Ok(Some(updated))
+    }
+
+    /// Registra un reintento automático conservando el progreso parcial.
+    pub async fn mark_retrying(
+        &self,
+        id: &str,
+        attempts: u32,
+        reason: &str,
+    ) -> Result<Option<DownloadTask>, String> {
+        let reason = clean_reason(reason);
+        let mut tasks = self.tasks.lock().await;
+        let original = tasks.clone();
+        let Some(task) = tasks.iter_mut().find(|task| task.id == id) else {
+            return Ok(None);
+        };
+
+        task.attempts = attempts;
+        task.error = Some(reason);
+        let updated = task.clone();
+        persist_change(&self.store, &mut tasks, original)?;
+        Ok(Some(updated))
+    }
+
+    /// Marca una tarea como completada y persiste el tamaño final.
+    pub async fn mark_completed(
+        &self,
+        id: &str,
+        final_size: u64,
+    ) -> Result<Option<DownloadTask>, String> {
+        let mut tasks = self.tasks.lock().await;
+        let original = tasks.clone();
+        let Some(task) = tasks.iter_mut().find(|task| task.id == id) else {
+            return Ok(None);
+        };
+
+        task.status = TaskStatus::Completed;
+        task.downloaded_bytes = final_size;
+        task.total_bytes = Some(task.total_bytes.unwrap_or(final_size).max(final_size));
+        task.error = None;
+        task.attempts = 0;
+        let updated = task.clone();
+        persist_change(&self.store, &mut tasks, original)?;
+        Ok(Some(updated))
+    }
+
+    /// Marca una tarea como fallida con un motivo legible.
+    pub async fn mark_failed(
+        &self,
+        id: &str,
+        reason: &str,
+    ) -> Result<Option<DownloadTask>, String> {
+        let reason = clean_reason(reason);
+        let mut tasks = self.tasks.lock().await;
+        let original = tasks.clone();
+        let Some(task) = tasks.iter_mut().find(|task| task.id == id) else {
+            return Ok(None);
+        };
+
+        task.status = TaskStatus::Failed(reason.clone());
+        task.error = Some(reason);
+        let updated = task.clone();
+        persist_change(&self.store, &mut tasks, original)?;
+        Ok(Some(updated))
+    }
+
+    /// Marca como pausadas todas las tareas actualmente en descarga.
+    pub async fn pause_active(&self) -> Result<Vec<DownloadTask>, String> {
+        let mut tasks = self.tasks.lock().await;
+        let original = tasks.clone();
+        let mut changed = false;
+        for task in tasks.iter_mut() {
+            if matches!(task.status, TaskStatus::Downloading) {
+                task.status = TaskStatus::Paused;
+                task.error = None;
+                changed = true;
+            }
+        }
+        if changed {
+            persist_change(&self.store, &mut tasks, original)?;
+        }
+        Ok(tasks.clone())
+    }
+
+    /// Devuelve las tareas pausadas a la cola y despierta al motor.
+    pub async fn resume_paused(&self) -> Result<Vec<DownloadTask>, String> {
+        let mut tasks = self.tasks.lock().await;
+        let original = tasks.clone();
+        let mut changed = false;
+        for task in tasks.iter_mut() {
+            if matches!(task.status, TaskStatus::Paused) {
+                task.status = TaskStatus::Queued;
+                changed = true;
+            }
+        }
+        let result = if changed {
+            persist_change(&self.store, &mut tasks, original)
+        } else {
+            Ok(())
+        };
+        let snapshot = tasks.clone();
+        drop(tasks);
+        if changed && result.is_ok() {
+            self.notify.notify_one();
+        }
+        result?;
+        Ok(snapshot)
+    }
+
+    /// Pausa solo las tareas seleccionadas que estén en cola o descargándose.
+    pub async fn pause_tasks(&self, ids: &[String]) -> Result<Vec<DownloadTask>, String> {
+        let targets: HashSet<&str> = ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| !id.is_empty())
+            .collect();
+        if targets.is_empty() {
+            return Ok(self.snapshot().await);
+        }
+        let mut tasks = self.tasks.lock().await;
+        let original = tasks.clone();
+        let mut active_ids = Vec::new();
+        for task in tasks.iter_mut() {
+            if !targets.contains(task.id.as_str()) {
+                continue;
+            }
+            match task.status {
+                TaskStatus::Queued | TaskStatus::Downloading => {
+                    if matches!(task.status, TaskStatus::Downloading) {
+                        active_ids.push(task.id.clone());
+                    }
+                    task.status = TaskStatus::Paused;
+                    task.error = None;
+                }
+                _ => {}
+            }
+        }
+        if *tasks != original {
+            persist_change(&self.store, &mut tasks, original)?;
+        }
+        let snapshot = tasks.clone();
+        drop(tasks);
+        for id in active_ids {
+            self.signal_cancellation(&id).await;
+        }
+        Ok(snapshot)
+    }
+
+    /// Reanuda las tareas pausadas seleccionadas y reintenta las fallidas.
+    pub async fn resume_tasks(&self, ids: &[String]) -> Result<Vec<DownloadTask>, String> {
+        let targets: HashSet<&str> = ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| !id.is_empty())
+            .collect();
+        if targets.is_empty() {
+            return Ok(self.snapshot().await);
+        }
+        let mut tasks = self.tasks.lock().await;
+        let original = tasks.clone();
+        let mut changed = false;
+        let mut resumed_ids = Vec::new();
+        for task in tasks.iter_mut() {
+            if !targets.contains(task.id.as_str()) {
+                continue;
+            }
+            match task.status {
+                TaskStatus::Paused => {
+                    task.status = TaskStatus::Queued;
+                    task.error = None;
+                    resumed_ids.push(task.id.clone());
+                    changed = true;
+                }
+                TaskStatus::Failed(_) => {
+                    task.status = TaskStatus::Queued;
+                    task.error = None;
+                    task.attempts = 0;
+                    resumed_ids.push(task.id.clone());
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        let result = if changed {
+            persist_change(&self.store, &mut tasks, original)
+        } else {
+            Ok(())
+        };
+        let snapshot = tasks.clone();
+        drop(tasks);
+        if changed && result.is_ok() {
+            // Una tarea reanudada no debe heredar una cancelación pendiente.
+            let mut pending = self.cancelled_pending.lock().await;
+            for id in &resumed_ids {
+                pending.remove(id);
+            }
+            drop(pending);
+            self.notify.notify_one();
+        }
+        result?;
+        Ok(snapshot)
+    }
+
+    /// Cancela la descarga de las tareas seleccionadas y las deja pausadas.
+    ///
+    /// Las tareas activas reciben la señal de cancelación para que el motor
+    /// aborte solo esas descargas sin detener las demás.
+    pub async fn cancel_tasks(&self, ids: &[String]) -> Result<Vec<DownloadTask>, String> {
+        let targets: HashSet<&str> = ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| !id.is_empty())
+            .collect();
+        if targets.is_empty() {
+            return Ok(self.snapshot().await);
+        }
+        let mut tasks = self.tasks.lock().await;
+        let original = tasks.clone();
+        let mut active_ids = Vec::new();
+        for task in tasks.iter_mut() {
+            if !targets.contains(task.id.as_str()) {
+                continue;
+            }
+            match task.status {
+                TaskStatus::Queued | TaskStatus::Downloading | TaskStatus::Paused => {
+                    if matches!(task.status, TaskStatus::Downloading) {
+                        active_ids.push(task.id.clone());
+                    }
+                    task.status = TaskStatus::Paused;
+                    task.error = None;
+                }
+                _ => {}
+            }
+        }
+        if *tasks != original {
+            persist_change(&self.store, &mut tasks, original)?;
+        }
+        let snapshot = tasks.clone();
+        drop(tasks);
+        for id in active_ids {
+            self.signal_cancellation(&id).await;
+        }
+        Ok(snapshot)
+    }
+
+    /// Detiene todas las descargas activas y en cola, dejándolas pausadas.
+    pub async fn stop_all(&self) -> Result<Vec<DownloadTask>, String> {
+        let mut tasks = self.tasks.lock().await;
+        let original = tasks.clone();
+        let mut active_ids = Vec::new();
+        for task in tasks.iter_mut() {
+            if matches!(task.status, TaskStatus::Queued | TaskStatus::Downloading) {
+                if matches!(task.status, TaskStatus::Downloading) {
+                    active_ids.push(task.id.clone());
+                }
+                task.status = TaskStatus::Paused;
+                task.error = None;
+            }
+        }
+        if *tasks != original {
+            persist_change(&self.store, &mut tasks, original)?;
+        }
+        let snapshot = tasks.clone();
+        drop(tasks);
+        for id in active_ids {
+            self.signal_cancellation(&id).await;
+        }
+        Ok(snapshot)
+    }
+
+    /// Devuelve las tareas fallidas a la cola, limpiando error y reintentos.
+    pub async fn retry_failed(&self) -> Result<Vec<DownloadTask>, String> {
+        let mut tasks = self.tasks.lock().await;
+        let original = tasks.clone();
+        let mut changed = false;
+        for task in tasks.iter_mut() {
+            if matches!(task.status, TaskStatus::Failed(_)) {
+                task.status = TaskStatus::Queued;
+                task.error = None;
+                task.attempts = 0;
+                changed = true;
+            }
+        }
+        let result = if changed {
+            persist_change(&self.store, &mut tasks, original)
+        } else {
+            Ok(())
+        };
+        let snapshot = tasks.clone();
+        drop(tasks);
+        if changed && result.is_ok() {
+            self.notify.notify_one();
+        }
+        result?;
+        Ok(snapshot)
+    }
+
+    /// Elimina de la cola las tareas completadas.
+    pub async fn clear_completed(&self) -> Result<Vec<DownloadTask>, String> {
+        let mut tasks = self.tasks.lock().await;
+        let before = tasks.len();
+        let original = tasks.clone();
+        tasks.retain(|task| !matches!(task.status, TaskStatus::Completed));
+        if tasks.len() != before {
+            persist_change(&self.store, &mut tasks, original)?;
+        }
+        Ok(tasks.clone())
+    }
+
+    /// Elimina de la cola las tareas indicadas y devuelve cuántas quitó.
+    ///
+    /// Si alguna tarea estaba descargándose, activa su cancelación segura para
+    /// que el motor aborte solo esa descarga y continúe con el resto. Cuando
+    /// `delete_from_disk` es true también borra los archivos descargados.
+    pub async fn remove_tasks(
+        &self,
+        ids: &[String],
+        delete_from_disk: bool,
+    ) -> Result<usize, String> {
+        let targets: HashSet<&str> = ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| !id.is_empty())
+            .collect();
+        if targets.is_empty() {
+            return Ok(0);
+        }
+
+        let mut tasks = self.tasks.lock().await;
+        let original = tasks.clone();
+        let before = tasks.len();
+        let mut active_ids = Vec::new();
+        let mut disk_tasks = Vec::new();
+
+        tasks.retain(|task| {
+            if targets.contains(task.id.as_str()) {
+                if matches!(task.status, TaskStatus::Downloading) {
+                    active_ids.push(task.id.clone());
+                }
+                if delete_from_disk {
+                    disk_tasks.push(task.clone());
+                }
+                false
+            } else {
+                true
+            }
+        });
+
+        let removed = before - tasks.len();
+        if removed == 0 {
+            return Ok(0);
+        }
+
+        persist_change(&self.store, &mut tasks, original)?;
+        drop(tasks);
+
+        for id in active_ids {
+            self.signal_cancellation(&id).await;
+        }
+        if delete_from_disk {
+            remove_downloaded_files(&disk_tasks);
+        }
+        Ok(removed)
+    }
+
+    /// Elimina todas las tareas de un grupo y devuelve cuántas quitó.
+    ///
+    /// Si alguna tarea del grupo estaba descargándose, activa su cancelación
+    /// segura para que el motor aborte solo esa descarga y continúe con el resto.
+    pub async fn remove_group(
+        &self,
+        group_id: &str,
+        delete_from_disk: bool,
+    ) -> Result<usize, String> {
+        let mut tasks = self.tasks.lock().await;
+        let original = tasks.clone();
+        let before = tasks.len();
+        let mut active_ids = Vec::new();
+        let mut disk_tasks = Vec::new();
+
+        tasks.retain(|task| {
+            if task.group_id == group_id {
+                if matches!(task.status, TaskStatus::Downloading) {
+                    active_ids.push(task.id.clone());
+                }
+                if delete_from_disk {
+                    disk_tasks.push(task.clone());
+                }
+                false
+            } else {
+                true
+            }
+        });
+
+        let removed = before - tasks.len();
+        if removed == 0 {
+            return Ok(0);
+        }
+
+        persist_change(&self.store, &mut tasks, original)?;
+        drop(tasks);
+
+        for id in active_ids {
+            self.signal_cancellation(&id).await;
+        }
+        if delete_from_disk {
+            remove_downloaded_files(&disk_tasks);
+        }
+        Ok(removed)
+    }
+
+    /// Crea el receptor de cancelación para una tarea recién reclamada por el motor.
+    pub async fn cancellation_receiver(&self, id: &str) -> watch::Receiver<bool> {
+        let already_cancelled = self.cancelled_pending.lock().await.remove(id);
+        let (sender, receiver) = watch::channel(already_cancelled);
+        self.cancel_senders
+            .lock()
+            .await
+            .insert(id.to_string(), sender);
+        receiver
+    }
+
+    /// Limpia los canales de cancelación de una tarea que ya terminó o se canceló.
+    pub async fn clear_cancellation(&self, id: &str) {
+        self.cancel_senders.lock().await.remove(id);
+        self.cancelled_pending.lock().await.remove(id);
+    }
+
+    async fn signal_cancellation(&self, id: &str) {
+        self.cancelled_pending.lock().await.insert(id.to_string());
+        let sender = self.cancel_senders.lock().await.remove(id);
+        if let Some(sender) = sender {
+            let _ = sender.send(true);
+        }
+    }
+}
+
+/// Borra un archivo regular si existe; ignora directorios, rutas vacías,
+/// enlaces simbólicos y archivos que ya no están en disco.
+fn remove_regular_file_if_exists(path: &Path) -> bool {
+    if path.as_os_str().is_empty() {
+        return false;
+    }
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => fs::remove_file(path).is_ok(),
+        _ => false,
+    }
+}
+
+/// Elimina del disco los archivos finales, sus .part y los GIF de Ugoira.
+fn remove_downloaded_files(tasks: &[DownloadTask]) {
+    for task in tasks {
+        let dest_path = task.dest_path.trim();
+        if !dest_path.is_empty() {
+            let dest = Path::new(dest_path);
+            let _ = remove_regular_file_if_exists(&part_path_for(dest));
+            let _ = remove_regular_file_if_exists(dest);
+        }
+        if let Some(PostProcess::UgoiraToGif {
+            output_gif_path, ..
+        }) = task.post_process.as_ref()
+        {
+            let gif_path = output_gif_path.trim();
+            if !gif_path.is_empty() {
+                let _ = remove_regular_file_if_exists(Path::new(gif_path));
+            }
+        }
+    }
+}
+
+/// Guarda los cambios; si falla la escritura, restaura la memoria para que
+/// coincida con lo que sigue en disco.
+fn persist_change(
+    store: &QueueStore,
+    tasks: &mut Vec<DownloadTask>,
+    original: Vec<DownloadTask>,
+) -> Result<(), String> {
+    if let Err(error) = store.save(tasks) {
+        *tasks = original;
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Normaliza la cola cargada desde disco. Devuelve true si hubo cambios.
+fn normalize_loaded_tasks(tasks: &mut [DownloadTask]) -> bool {
+    let mut changed = false;
+
+    for task in tasks.iter_mut() {
+        let part_len = if matches!(task.status, TaskStatus::Completed) {
+            None
+        } else {
+            Some(
+                fs::metadata(part_path_for(Path::new(&task.dest_path)))
+                    .ok()
+                    .filter(|metadata| metadata.is_file())
+                    .map(|metadata| metadata.len())
+                    .unwrap_or(0),
+            )
+        };
+
+        if matches!(task.status, TaskStatus::Downloading) {
+            task.status = TaskStatus::Queued;
+            task.error = None;
+            task.attempts = 0;
+            changed = true;
+        }
+
+        if let Some(part_len) = part_len {
+            if task.downloaded_bytes != part_len {
+                task.downloaded_bytes = part_len;
+                changed = true;
+            }
+        }
+
+        if backfill_group_fields(task) {
+            changed = true;
+        }
+    }
+
+    changed
+}
+
+/// Rellena group_id, group_title y group_dir en tareas antiguas que no los
+/// tenían (queue.json previos a la agrupación por artista/lote).
+fn backfill_group_fields(task: &mut DownloadTask) -> bool {
+    let mut changed = false;
+
+    if task.group_dir.trim().is_empty() {
+        if let Some(parent) = Path::new(&task.dest_path).parent() {
+            if !parent.as_os_str().is_empty() {
+                task.group_dir = parent.to_string_lossy().into_owned();
+                changed = true;
+            }
+        }
+    }
+
+    if task.group_id.trim().is_empty() {
+        let seed = if task.group_dir.trim().is_empty() {
+            task.id.as_str()
+        } else {
+            task.group_dir.as_str()
+        };
+        let mut hasher = DefaultHasher::new();
+        seed.hash(&mut hasher);
+        task.group_id = format!("legacy-{:016x}", hasher.finish());
+        changed = true;
+    }
+
+    if task.group_title.trim().is_empty() {
+        let folder_name = Path::new(&task.group_dir)
+            .file_name()
+            .map(|name| name.to_string_lossy().trim().to_string())
+            .filter(|name| !name.is_empty());
+        task.group_title = folder_name
+            .or_else(|| {
+                let provider = task.provider.trim();
+                if provider.is_empty() {
+                    None
+                } else {
+                    Some(provider.to_string())
+                }
+            })
+            .unwrap_or_else(|| "Descargas".to_string());
+        changed = true;
+    }
+
+    changed
+}
+
+/// Limpia y recorta un motivo de error para mostrarlo en la interfaz.
+fn clean_reason(reason: &str) -> String {
+    let collapsed = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+    let collapsed = if collapsed.is_empty() {
+        "Error desconocido".to_string()
+    } else {
+        collapsed
+    };
+
+    const MAX_REASON_CHARS: usize = 400;
+    if collapsed.chars().count() <= MAX_REASON_CHARS {
+        collapsed
+    } else {
+        let mut shortened: String = collapsed.chars().take(MAX_REASON_CHARS - 1).collect();
+        shortened.push('…');
+        shortened
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("mediaglass-test-{}", Uuid::new_v4()));
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+
+        fn join(&self, name: &str) -> PathBuf {
+            self.path.join(name)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn make_task(id: &str, dest_path: PathBuf) -> DownloadTask {
+        let file_name = dest_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        DownloadTask {
+            id: id.to_string(),
+            provider: "Pixiv".to_string(),
+            url: format!("https://i.pximg.net/img/{id}.jpg"),
+            title: format!("Título {id}"),
+            page: 1,
+            page_count: 1,
+            file_name,
+            dest_path: dest_path.to_string_lossy().into_owned(),
+            headers: HashMap::new(),
+            status: TaskStatus::Queued,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            error: None,
+            attempts: 0,
+            courtesy_delay_ms: 0,
+            created_at: 1,
+            group_id: "group-test".to_string(),
+            group_title: "Lote de prueba".to_string(),
+            group_dir: "C:/Descargas/Pruebas".to_string(),
+            post_process: None,
+            youtube_quality: None,
+
+            youtube_cookies_browser: None,
+        }
+    }
+
+    #[test]
+    fn queue_store_saves_and_reloads_json() {
+        let dir = TempDir::new();
+        let queue_path = dir.join("queue.json");
+        let store = QueueStore::new(&queue_path);
+        let tasks = vec![
+            make_task("a", dir.join("a.jpg")),
+            make_task("b", dir.join("b.jpg")),
+        ];
+
+        store.save(&tasks).unwrap();
+
+        let raw: Vec<DownloadTask> =
+            serde_json::from_str(&fs::read_to_string(&queue_path).unwrap()).unwrap();
+        assert_eq!(raw, tasks);
+        assert_eq!(store.load().unwrap(), tasks);
+    }
+
+    #[test]
+    fn queue_store_returns_empty_when_file_is_missing() {
+        let dir = TempDir::new();
+        let store = QueueStore::new(dir.join("no-existe.json"));
+        assert!(store.load().unwrap().is_empty());
+    }
+
+    #[test]
+    fn config_store_roundtrip_and_debug_redaction() {
+        let dir = TempDir::new();
+        let store = ConfigStore::new(dir.join("config.json"));
+        assert_eq!(store.load().unwrap(), AppConfig::default());
+
+        let config = AppConfig {
+            pixiv_refresh_token: "token-secreto".to_string(),
+            download_dir: dir.path.to_string_lossy().into_owned(),
+            x_auth_token: Some("x-auth-secreto".to_string()),
+            x_ct0: Some("x-ct0-secreto".to_string()),
+            ..AppConfig::default()
+        };
+        store.save(&config).unwrap();
+        assert_eq!(store.load().unwrap(), config);
+
+        let debug = format!("{:?}", store.load().unwrap());
+        assert!(!debug.contains("token-secreto"));
+        assert!(!debug.contains("x-auth-secreto"));
+        assert!(!debug.contains("x-ct0-secreto"));
+        assert!(debug.contains("x_auth_token"));
+        assert!(debug.contains("x_ct0"));
+    }
+
+    #[test]
+    fn config_store_loads_legacy_config_without_x_fields() {
+        let dir = TempDir::new();
+        let config_path = dir.join("config.json");
+        let legacy = r#"{
+            "pixiv_refresh_token": "pixiv-legacy",
+            "download_dir": "C:\\\\Descargas"
+        }"#;
+        fs::write(&config_path, legacy).unwrap();
+
+        let store = ConfigStore::new(&config_path);
+        let config = store.load().unwrap();
+        assert_eq!(config.pixiv_refresh_token, "pixiv-legacy");
+        assert!(config.x_auth_token.is_none());
+        assert!(config.x_ct0.is_none());
+        assert!(config.x_session().is_none());
+        assert!(!config.download_dir.is_empty());
+        // Valores por defecto de v0.3.0 para config.json antiguos.
+        assert_eq!(config.max_concurrent_downloads, 2);
+        assert_eq!(config.speed_limit_kbps, None);
+        assert!(config.organize_by_platform);
+        assert!(config.minimize_to_tray);
+        assert!(!config.clipboard_monitor);
+        assert_eq!(config.youtube_cookies_browser, None);
+        assert!(config.clipboard_auto_enqueue);
+        assert!(config.notifications_enabled);
+        assert_eq!(config.default_youtube_quality, "best");
+        assert!(!config.start_with_windows);
+    }
+
+    #[test]
+    fn config_store_persists_v030_preferences() {
+        let dir = TempDir::new();
+        let store = ConfigStore::new(dir.join("config.json"));
+        let config = AppConfig {
+            max_concurrent_downloads: 4,
+            speed_limit_kbps: Some(750),
+            organize_by_platform: false,
+            minimize_to_tray: false,
+            clipboard_monitor: true,
+            youtube_cookies_browser: Some("chrome".to_string()),
+            clipboard_auto_enqueue: false,
+            notifications_enabled: false,
+            default_youtube_quality: "1080".to_string(),
+            start_with_windows: true,
+            ..AppConfig::default()
+        };
+        store.save(&config).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded, config);
+        assert_eq!(loaded.max_concurrent_downloads, 4);
+        assert_eq!(loaded.speed_limit_kbps, Some(750));
+        assert!(!loaded.organize_by_platform);
+        assert!(!loaded.minimize_to_tray);
+        assert!(loaded.clipboard_monitor);
+        assert_eq!(loaded.youtube_cookies_browser.as_deref(), Some("chrome"));
+        assert!(!loaded.clipboard_auto_enqueue);
+        assert!(!loaded.notifications_enabled);
+        assert_eq!(loaded.default_youtube_quality, "1080");
+        assert!(loaded.start_with_windows);
+    }
+
+    #[tokio::test]
+    async fn group_completion_is_reported_once_when_last_task_completes() {
+        let dir = TempDir::new();
+        let manager = QueueManager::load(QueueStore::new(dir.join("queue.json"))).unwrap();
+        manager
+            .add_tasks(vec![
+                make_task("g1", dir.join("g1.jpg")),
+                make_task("g2", dir.join("g2.jpg")),
+            ])
+            .await
+            .unwrap();
+        let first = manager.claim_next().await.unwrap();
+        let second = manager.claim_next().await.unwrap();
+        manager.mark_completed(&first.id, 10).await.unwrap();
+        assert!(manager
+            .group_completion_if_complete("group-test")
+            .await
+            .is_none());
+        manager.mark_completed(&second.id, 20).await.unwrap();
+        let completion = manager
+            .group_completion_if_complete("group-test")
+            .await
+            .expect("el lote debe estar completo");
+        assert_eq!(completion.group_title, "Lote de prueba");
+        assert_eq!(completion.completed_count, 2);
+        // No se notifica dos veces el mismo lote.
+        assert!(manager
+            .group_completion_if_complete("group-test")
+            .await
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn queue_manager_persists_lifecycle_and_reloads() {
+        let dir = TempDir::new();
+        let queue_path = dir.join("queue.json");
+        let manager = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+        assert!(manager.snapshot().await.is_empty());
+
+        let dest_a = dir.join("a.jpg");
+        let dest_b = dir.join("b.jpg");
+        let added = manager
+            .add_tasks(vec![
+                make_task("t1", dest_a.clone()),
+                make_task("t2", dest_b.clone()),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(added.len(), 2);
+
+        let raw: Vec<DownloadTask> =
+            serde_json::from_str(&fs::read_to_string(&queue_path).unwrap()).unwrap();
+        assert_eq!(raw, manager.snapshot().await);
+
+        let reloaded = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+        assert_eq!(reloaded.snapshot().await, manager.snapshot().await);
+
+        // Pausa con progreso parcial persistido y archivo .part real.
+        let claimed = manager.claim_next().await.unwrap();
+        assert_eq!(claimed.id, "t1");
+        assert_eq!(claimed.status, TaskStatus::Downloading);
+        manager.update_progress("t1", 4, Some(10)).await;
+        fs::write(part_path_for(&dest_a), b"abcd").unwrap();
+        let paused = manager.mark_paused("t1").await.unwrap().unwrap();
+        assert_eq!(paused.status, TaskStatus::Paused);
+        assert_eq!(paused.downloaded_bytes, 4);
+
+        let reloaded = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+        let snapshot = reloaded.snapshot().await;
+        assert_eq!(snapshot[0].status, TaskStatus::Paused);
+        assert_eq!(snapshot[0].downloaded_bytes, 4);
+        assert_eq!(snapshot[0].total_bytes, Some(10));
+
+        // Reanudar: claim_next también retoma Paused cuando el motor está Running.
+        let resumed = reloaded.claim_next().await.unwrap();
+        assert_eq!(resumed.id, "t1");
+        assert_eq!(resumed.status, TaskStatus::Downloading);
+        reloaded.update_progress("t1", 10, Some(10)).await;
+        let completed = reloaded.mark_completed("t1", 10).await.unwrap().unwrap();
+        assert_eq!(completed.status, TaskStatus::Completed);
+        assert_eq!(completed.downloaded_bytes, 10);
+
+        let raw: Vec<DownloadTask> =
+            serde_json::from_str(&fs::read_to_string(&queue_path).unwrap()).unwrap();
+        assert_eq!(raw[0].status, TaskStatus::Completed);
+
+        // Fallo de t2 tras un corte, con .part parcial.
+        let second = reloaded.claim_next().await.unwrap();
+        assert_eq!(second.id, "t2");
+        reloaded.update_progress("t2", 3, Some(10)).await;
+        fs::write(part_path_for(&dest_b), b"xyz").unwrap();
+        let failed = reloaded
+            .mark_failed("t2", "corte de red")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            failed.status,
+            TaskStatus::Failed("corte de red".to_string())
+        );
+        assert_eq!(failed.error.as_deref(), Some("corte de red"));
+        assert!(reloaded.claim_next().await.is_none());
+
+        let reloaded = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+        let snapshot = reloaded.snapshot().await;
+        assert_eq!(snapshot[0].status, TaskStatus::Completed);
+        assert_eq!(
+            snapshot[1].status,
+            TaskStatus::Failed("corte de red".to_string())
+        );
+        assert_eq!(snapshot[1].downloaded_bytes, 3);
+
+        // Reintentar fallidas y limpiar completadas.
+        let retried = reloaded.retry_failed().await.unwrap();
+        assert_eq!(retried[1].status, TaskStatus::Queued);
+        assert_eq!(retried[1].attempts, 0);
+        assert!(retried[1].error.is_none());
+
+        let cleared = reloaded.clear_completed().await.unwrap();
+        assert_eq!(cleared.len(), 1);
+        assert_eq!(cleared[0].id, "t2");
+
+        // Pausa/reanudación de la cola activa (watch controla el motor).
+        let claimed = reloaded.claim_next().await.unwrap();
+        assert_eq!(claimed.id, "t2");
+        let paused_all = reloaded.pause_active().await.unwrap();
+        assert_eq!(paused_all.len(), 1);
+        assert_eq!(paused_all[0].status, TaskStatus::Paused);
+        let resumed_all = reloaded.resume_paused().await.unwrap();
+        assert_eq!(resumed_all[0].status, TaskStatus::Queued);
+
+        let raw: Vec<DownloadTask> =
+            serde_json::from_str(&fs::read_to_string(&queue_path).unwrap()).unwrap();
+        assert_eq!(raw.len(), 1);
+        assert_eq!(raw[0].id, "t2");
+        assert_eq!(raw[0].status, TaskStatus::Queued);
+    }
+
+    #[tokio::test]
+    async fn load_recovers_interrupted_downloads_and_partial_sizes() {
+        let dir = TempDir::new();
+        let queue_path = dir.join("queue.json");
+        let store = QueueStore::new(&queue_path);
+
+        let dest = dir.join("interrumpida.bin");
+        fs::write(part_path_for(&dest), b"1234567").unwrap();
+        let mut task = make_task("t1", dest);
+        task.status = TaskStatus::Downloading;
+        task.downloaded_bytes = 999;
+        task.total_bytes = Some(100);
+        task.error = Some("error previo".to_string());
+        task.attempts = 2;
+        store.save(&[task]).unwrap();
+
+        let manager = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+        let snapshot = manager.snapshot().await;
+        assert_eq!(snapshot[0].status, TaskStatus::Queued);
+        assert_eq!(snapshot[0].downloaded_bytes, 7);
+        assert_eq!(snapshot[0].total_bytes, Some(100));
+        assert!(snapshot[0].error.is_none());
+        assert_eq!(snapshot[0].attempts, 0);
+
+        // La normalización también quedó persistida en disco.
+        let persisted = store.load().unwrap();
+        assert_eq!(persisted[0].status, TaskStatus::Queued);
+        assert_eq!(persisted[0].downloaded_bytes, 7);
+
+        // Si no hay .part, el progreso mostrado se reinicia a 0.
+        let missing_dir = TempDir::new();
+        let missing_queue = missing_dir.join("queue.json");
+        let missing_store = QueueStore::new(&missing_queue);
+        let mut paused = make_task("t2", missing_dir.join("sin_parcial.bin"));
+        paused.status = TaskStatus::Paused;
+        paused.downloaded_bytes = 50;
+        missing_store.save(&[paused]).unwrap();
+
+        let manager = QueueManager::load(QueueStore::new(&missing_queue)).unwrap();
+        let snapshot = manager.snapshot().await;
+        assert_eq!(snapshot[0].status, TaskStatus::Paused);
+        assert_eq!(snapshot[0].downloaded_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn loads_legacy_queue_json_without_post_process() {
+        let dir = TempDir::new();
+        let queue_path = dir.join("queue.json");
+        let legacy = r#"[
+            {
+                "id": "legacy-1",
+                "provider": "Pixiv",
+                "url": "https://i.pximg.net/img/legacy.jpg",
+                "title": "Tarea antigua",
+                "page": 1,
+                "page_count": 1,
+                "file_name": "legacy.jpg",
+                "dest_path": "C:\\Descargas\\legacy.jpg",
+                "headers": {},
+                "status": { "state": "queued" },
+                "downloaded_bytes": 0,
+                "total_bytes": null,
+                "error": null,
+                "attempts": 0
+            }
+        ]"#;
+        fs::write(&queue_path, legacy).unwrap();
+
+        // El store debe deserializar el JSON antiguo sin el campo post_process.
+        let store = QueueStore::new(&queue_path);
+        let parsed = store.load().unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed[0].post_process.is_none());
+
+        // Y QueueManager debe cargarlo y normalizarlo sin errores.
+        let manager = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+        let tasks = manager.snapshot().await;
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].id, "legacy-1");
+        assert_eq!(tasks[0].status, TaskStatus::Queued);
+        assert!(tasks[0].post_process.is_none());
+        assert_eq!(tasks[0].courtesy_delay_ms, 0);
+        assert!(!tasks[0].group_id.is_empty());
+    }
+
+    #[tokio::test]
+    async fn loads_legacy_queue_without_group_fields_and_backfills_them() {
+        let dir = TempDir::new();
+        let queue_path = dir.join("queue.json");
+        let legacy = r#"[
+            {
+                "id": "legacy-a1", "provider": "Pixiv", "url": "https://i.pximg.net/a1.jpg",
+                "title": "Obra 1", "page": 1, "page_count": 1, "file_name": "obra1.jpg",
+                "dest_path": "C:\\Descargas\\Artista Uno (7)\\obra1.jpg", "headers": {},
+                "status": { "state": "queued" }, "downloaded_bytes": 0, "total_bytes": null,
+                "error": null, "attempts": 0
+            },
+            {
+                "id": "legacy-a2", "provider": "Pixiv", "url": "https://i.pximg.net/a2.jpg",
+                "title": "Obra 2", "page": 1, "page_count": 1, "file_name": "obra2.jpg",
+                "dest_path": "C:\\Descargas\\Artista Uno (7)\\obra2.jpg", "headers": {},
+                "status": { "state": "queued" }, "downloaded_bytes": 0, "total_bytes": null,
+                "error": null, "attempts": 0
+            },
+            {
+                "id": "legacy-b1", "provider": "X", "url": "https://pbs.twimg.com/b1.jpg",
+                "title": "Obra 3", "page": 1, "page_count": 1, "file_name": "obra3.jpg",
+                "dest_path": "C:\\Descargas\\Otro Artista (9)\\obra3.jpg", "headers": {},
+                "status": { "state": "queued" }, "downloaded_bytes": 0, "total_bytes": null,
+                "error": null, "attempts": 0
+            }
+        ]"#;
+        fs::write(&queue_path, legacy).unwrap();
+
+        // El JSON antiguo no trae los campos de grupo y debe deserializarse igual.
+        let raw = QueueStore::new(&queue_path).load().unwrap();
+        assert_eq!(raw.len(), 3);
+        assert!(raw.iter().all(|task| task.group_id.is_empty()
+            && task.group_title.is_empty()
+            && task.group_dir.is_empty()));
+
+        let manager = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+        let tasks = manager.snapshot().await;
+        assert_eq!(tasks.len(), 3);
+        for task in &tasks {
+            assert!(!task.group_id.is_empty());
+            assert!(!task.group_title.is_empty());
+            assert!(!task.group_dir.is_empty());
+        }
+        // Las dos tareas de la misma carpeta comparten grupo; la de otra carpeta no.
+        assert_eq!(tasks[0].group_id, tasks[1].group_id);
+        assert_ne!(tasks[0].group_id, tasks[2].group_id);
+        assert_ne!(tasks[1].group_id, tasks[2].group_id);
+        assert_eq!(tasks[0].group_title, "Artista Uno (7)");
+        assert_eq!(tasks[2].group_title, "Otro Artista (9)");
+        assert!(tasks[0].group_dir.ends_with("Artista Uno (7)"));
+        assert!(tasks[2].group_dir.ends_with("Otro Artista (9)"));
+
+        // La normalización con los campos de grupo quedó persistida.
+        let persisted = QueueStore::new(&queue_path).load().unwrap();
+        assert_eq!(persisted[0].group_id, tasks[0].group_id);
+        assert_eq!(persisted[2].group_title, "Otro Artista (9)");
+    }
+
+    #[tokio::test]
+    async fn remove_group_deletes_only_its_tasks_and_cancels_active_download() {
+        fn set_group(task: &mut DownloadTask, id: &str, title: &str, dir: &str) {
+            task.group_id = id.to_string();
+            task.group_title = title.to_string();
+            task.group_dir = dir.to_string();
+        }
+
+        let dir = TempDir::new();
+        let queue_path = dir.join("queue.json");
+        let manager = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+
+        let mut a1 = make_task("a1", dir.join("a1.jpg"));
+        set_group(
+            &mut a1,
+            "pixiv-user-1",
+            "Artista 1",
+            "C:/Descargas/Artista 1",
+        );
+        let mut a2 = make_task("a2", dir.join("a2.jpg"));
+        set_group(
+            &mut a2,
+            "pixiv-user-1",
+            "Artista 1",
+            "C:/Descargas/Artista 1",
+        );
+        let mut b1 = make_task("b1", dir.join("b1.jpg"));
+        set_group(
+            &mut b1,
+            "pixiv-user-2",
+            "Artista 2",
+            "C:/Descargas/Artista 2",
+        );
+        let mut c1 = make_task("c1", dir.join("c1.jpg"));
+        set_group(&mut c1, "x-user-foo", "@foo", "C:/Descargas/X/foo");
+        manager.add_tasks(vec![a1, a2, b1, c1]).await.unwrap();
+
+        // La primera tarea queda activa (Downloading) al reclamarla el motor.
+        let claimed = manager.claim_next().await.unwrap();
+        assert_eq!(claimed.id, "a1");
+        assert_eq!(claimed.status, TaskStatus::Downloading);
+        let cancel_rx = manager.cancellation_receiver("a1").await;
+        assert!(!*cancel_rx.borrow());
+
+        let removed = manager.remove_group("pixiv-user-1", false).await.unwrap();
+        assert_eq!(removed, 2);
+        assert!(
+            *cancel_rx.borrow(),
+            "la descarga activa del grupo debe recibir la señal de cancelación"
+        );
+
+        let snapshot = manager.snapshot().await;
+        let remaining_ids: Vec<&str> = snapshot.iter().map(|task| task.id.as_str()).collect();
+        assert_eq!(remaining_ids, vec!["b1", "c1"]);
+        assert!(snapshot.iter().all(|task| task.group_id != "pixiv-user-1"));
+
+        // La eliminación se persistió en queue.json.
+        let persisted = QueueStore::new(&queue_path).load().unwrap();
+        assert_eq!(persisted.len(), 2);
+        assert_eq!(persisted[0].id, "b1");
+        assert_eq!(persisted[1].id, "c1");
+
+        // Un grupo inexistente no altera la cola.
+        assert_eq!(
+            manager
+                .remove_group("grupo-inexistente", false)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(manager.snapshot().await.len(), 2);
+
+        // Quitar el grupo de X no afecta al grupo de Pixiv restante.
+        assert_eq!(manager.remove_group("x-user-foo", false).await.unwrap(), 1);
+        let snapshot = manager.snapshot().await;
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].id, "b1");
+        assert_eq!(snapshot[0].group_id, "pixiv-user-2");
+
+        manager.clear_cancellation("a1").await;
+        let persisted = QueueStore::new(&queue_path).load().unwrap();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].id, "b1");
+    }
+
+    #[tokio::test]
+    async fn remove_tasks_keeps_or_deletes_files_from_disk() {
+        let dir = TempDir::new();
+        let queue_path = dir.join("queue.json");
+        let manager = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+
+        let kept_path = dir.join("conservar.jpg");
+        let kept_part = part_path_for(&kept_path);
+        fs::write(&kept_path, b"final").unwrap();
+        fs::write(&kept_part, b"parcial").unwrap();
+        let kept = make_task("keep", kept_path.clone());
+
+        let deleted_path = dir.join("borrar.jpg");
+        let deleted_part = part_path_for(&deleted_path);
+        fs::write(&deleted_path, b"final").unwrap();
+        fs::write(&deleted_part, b"parcial").unwrap();
+        let deleted = make_task("delete", deleted_path.clone());
+
+        let ugoira_gif = dir.join("ugoira.gif");
+        fs::write(&ugoira_gif, b"gif").unwrap();
+        let ugoira_zip = dir.join("ugoira.zip");
+        let ugoira_part = part_path_for(&ugoira_zip);
+        fs::write(&ugoira_zip, b"zip").unwrap();
+        fs::write(&ugoira_part, b"parcial").unwrap();
+        let mut ugoira = make_task("ugoira", ugoira_zip.clone());
+        ugoira.post_process = Some(PostProcess::UgoiraToGif {
+            frames: Vec::new(),
+            output_gif_path: ugoira_gif.to_string_lossy().into_owned(),
+        });
+
+        let dir_target = dir.join("carpeta-segura");
+        fs::create_dir_all(&dir_target).unwrap();
+        let mut dir_task = make_task("dir", dir_target.clone());
+        dir_task.dest_path = dir_target.to_string_lossy().into_owned();
+        let mut empty_task = make_task("empty", dir.join("x"));
+        empty_task.dest_path = "   ".to_string();
+
+        manager
+            .add_tasks(vec![kept, deleted, ugoira, dir_task, empty_task])
+            .await
+            .unwrap();
+
+        // delete_from_disk = false: quita de la lista pero conserva los archivos.
+        let removed = manager
+            .remove_tasks(&["keep".to_string()], false)
+            .await
+            .unwrap();
+        assert_eq!(removed, 1);
+        assert!(kept_path.is_file());
+        assert!(kept_part.is_file());
+        assert!(manager
+            .snapshot()
+            .await
+            .iter()
+            .all(|task| task.id != "keep"));
+
+        // delete_from_disk = true: borra archivo final, .part y GIF de Ugoira.
+        let removed = manager
+            .remove_tasks(&["delete".to_string(), "ugoira".to_string()], true)
+            .await
+            .unwrap();
+        assert_eq!(removed, 2);
+        assert!(!deleted_path.exists());
+        assert!(!deleted_part.exists());
+        assert!(!ugoira_zip.exists());
+        assert!(!ugoira_part.exists());
+        assert!(!ugoira_gif.exists());
+        assert_eq!(manager.snapshot().await.len(), 2);
+
+        // Nunca borra directorios ni falla con rutas vacías.
+        let removed = manager
+            .remove_tasks(&["dir".to_string(), "empty".to_string()], true)
+            .await
+            .unwrap();
+        assert_eq!(removed, 2);
+        assert!(dir_target.is_dir());
+        assert!(manager.snapshot().await.is_empty());
+
+        // Un archivo que ya no existe en disco no provoca error.
+        let mut missing = make_task("missing", dir.join("no-existe.bin"));
+        missing.status = TaskStatus::Completed;
+        manager.add_tasks(vec![missing]).await.unwrap();
+        assert_eq!(
+            manager
+                .remove_tasks(&["missing".to_string()], true)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(manager.snapshot().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn pauses_and_cancels_only_selected_tasks() {
+        let dir = TempDir::new();
+        let queue_path = dir.join("queue.json");
+        let manager = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+        manager
+            .add_tasks(vec![
+                make_task("a", dir.join("a.jpg")),
+                make_task("b", dir.join("b.jpg")),
+                make_task("c", dir.join("c.jpg")),
+            ])
+            .await
+            .unwrap();
+
+        let status_of = |tasks: &[DownloadTask], id: &str| {
+            tasks
+                .iter()
+                .find(|task| task.id == id)
+                .map(|task| task.status.clone())
+                .unwrap()
+        };
+
+        let claimed = manager.claim_next().await.unwrap();
+        assert_eq!(claimed.id, "a");
+        let cancel_rx = manager.cancellation_receiver("a").await;
+        assert!(!*cancel_rx.borrow());
+
+        let selected = vec!["a".to_string(), "b".to_string()];
+        let after_pause = manager.pause_tasks(&selected).await.unwrap();
+        assert_eq!(status_of(&after_pause, "a"), TaskStatus::Paused);
+        assert_eq!(status_of(&after_pause, "b"), TaskStatus::Paused);
+        assert_eq!(status_of(&after_pause, "c"), TaskStatus::Queued);
+        assert!(
+            *cancel_rx.borrow(),
+            "pausar una tarea activa debe enviarle la señal de cancelación"
+        );
+        // El motor limpia la cancelación pendiente al terminar la tarea pausada.
+        manager.clear_cancellation("a").await;
+
+        // Reanudar solo 'a' deja 'b' pausada.
+        let after_resume = manager.resume_tasks(&["a".to_string()]).await.unwrap();
+        assert_eq!(status_of(&after_resume, "a"), TaskStatus::Queued);
+        assert_eq!(status_of(&after_resume, "b"), TaskStatus::Paused);
+        assert_eq!(status_of(&after_resume, "c"), TaskStatus::Queued);
+
+        let claimed = manager.claim_next().await.unwrap();
+        assert_eq!(claimed.id, "a");
+        let cancel_rx2 = manager.cancellation_receiver("a").await;
+
+        // Cancelar solo 'c' no detiene la descarga activa 'a' ni toca 'b'.
+        let after_cancel_c = manager.cancel_tasks(&["c".to_string()]).await.unwrap();
+        assert_eq!(status_of(&after_cancel_c, "a"), TaskStatus::Downloading);
+        assert_eq!(status_of(&after_cancel_c, "b"), TaskStatus::Paused);
+        assert_eq!(status_of(&after_cancel_c, "c"), TaskStatus::Paused);
+        assert!(
+            !*cancel_rx2.borrow(),
+            "cancelar otra tarea no debe detener la descarga activa"
+        );
+
+        // Cancelar la tarea activa seleccionada sí le envía cancelación.
+        let after_cancel_a = manager.cancel_tasks(&["a".to_string()]).await.unwrap();
+        assert_eq!(status_of(&after_cancel_a, "a"), TaskStatus::Paused);
+        assert!(*cancel_rx2.borrow());
+
+        // Reintentar una fallida seleccionada la devuelve a la cola y limpia error.
+        manager.mark_failed("c", "Error simulado").await.unwrap();
+        let after_retry = manager.resume_tasks(&["c".to_string()]).await.unwrap();
+        let retried = after_retry
+            .iter()
+            .find(|task| task.id == "c")
+            .unwrap()
+            .clone();
+        assert_eq!(retried.status, TaskStatus::Queued);
+        assert_eq!(retried.error, None);
+        assert_eq!(retried.attempts, 0);
+
+        // stop_all deja pausadas todas las activas y en cola.
+        let stopped = manager.stop_all().await.unwrap();
+        assert!(stopped
+            .iter()
+            .all(|task| matches!(task.status, TaskStatus::Paused)));
+    }
+}

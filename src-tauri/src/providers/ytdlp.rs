@@ -1,0 +1,1733 @@
+//! Proveedor de YouTube basado en yt-dlp integrado bajo demanda.
+//!
+//! Acepta videos (watch, youtu.be, Shorts) y listas de reproducción. La
+//! primera vez descarga yt-dlp.exe en app_data_dir/bin; después usa su salida
+//! JSON para construir las tareas de la cola.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures_util::StreamExt;
+use reqwest::Client;
+use serde_json::Value;
+use tauri::{AppHandle, Manager};
+use tokio::io::AsyncWriteExt;
+use url::Url;
+use uuid::Uuid;
+
+use crate::core::downloader::emit_log;
+use crate::models::{now_unix_secs, DownloadTask, TaskStatus};
+use crate::providers::pixiv::sanitize_component;
+use crate::providers::{PlatformProvider, ResolveContext};
+
+const YT_DLP_FILENAME: &str = "yt-dlp.exe";
+const YT_DLP_DOWNLOAD_URL: &str =
+    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
+const YT_DLP_DOWNLOAD_USER_AGENT: &str =
+    "MediaGlass/0.2 (Windows desktop downloader; yt-dlp bootstrap)";
+const METADATA_TIMEOUT: Duration = Duration::from_secs(90);
+/// Navegadores locales soportados por yt-dlp --cookies-from-browser.
+pub const YOUTUBE_COOKIE_BROWSERS: &[&str] = &["edge", "chrome", "firefox", "brave"];
+/// Devuelve el nombre canónico de una plataforma yt-dlp.
+pub fn canonical_platform(value: &str) -> Option<&'static str> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "youtube" | "youtu.be" => Some("YouTube"),
+        "tiktok" => Some("TikTok"),
+        "instagram" | "instagr.am" => Some("Instagram"),
+        "reddit" | "redd.it" => Some("Reddit"),
+        "twitch" => Some("Twitch"),
+        "facebook" | "fb.watch" => Some("Facebook"),
+        "vimeo" => Some("Vimeo"),
+        "soundcloud" => Some("SoundCloud"),
+        "bandcamp" => Some("Bandcamp"),
+        "bilibili" | "b23.tv" => Some("Bilibili"),
+        "kick" => Some("Kick"),
+        "pinterest" | "pin.it" => Some("Pinterest"),
+        "yt-dlp" | "ytdlp" | "generic" => Some("yt-dlp"),
+        _ => None,
+    }
+}
+
+/// Indica si un nombre de proveedor corresponde a una plataforma de yt-dlp.
+pub fn is_ytdlp_platform(provider: &str) -> bool {
+    canonical_platform(provider).is_some()
+}
+pub(crate) const YT_DLP_PROGRESS_MARKER: &str = "MGPROG|";
+const YT_DLP_PROGRESS_TEMPLATE: &str = "download:MGPROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s";
+
+/// Traduce errores conocidos de yt-dlp a mensajes claros para el usuario.
+pub(crate) fn friendly_ytdlp_error(
+    stderr: &str,
+    platform: &str,
+    source_url: &str,
+) -> Option<String> {
+    let normalized = stderr.to_ascii_lowercase().replace('’', "'");
+    if normalized.contains("isn't available to everyone")
+        || normalized.contains("login required")
+        || normalized.contains("requires authentication")
+    {
+        return Some(
+            "Este contenido requiere sesión iniciada (configura cookies de Firefox o importa cookies.txt)."
+                .to_string(),
+        );
+    }
+    let is_instagram = platform.eq_ignore_ascii_case("Instagram")
+        || source_url.to_ascii_lowercase().contains("instagram.com");
+    if is_instagram
+        && (normalized.contains("no video formats found")
+            || normalized.contains("no formats found"))
+    {
+        return Some(
+            "Esta publicación de Instagram contiene solo imágenes (yt-dlp solo descarga Reels y videos)."
+                .to_string(),
+        );
+    }
+    None
+}
+
+/// Calidad seleccionada para una descarga de YouTube.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YouTubeQuality {
+    Best,
+    P1080,
+    P720,
+    Audio,
+}
+
+/// Normaliza el navegador de cookies de yt-dlp. Vacío/Ninguno devuelve None.
+pub fn normalize_cookie_browser(value: Option<&str>) -> Result<Option<String>, String> {
+    let Some(raw) = value.map(str::trim).filter(|text| !text.is_empty()) else {
+        return Ok(None);
+    };
+    let normalized = raw.to_ascii_lowercase();
+    if matches!(normalized.as_str(), "none" | "ninguno" | "ninguna") {
+        return Ok(None);
+    }
+    if YOUTUBE_COOKIE_BROWSERS.contains(&normalized.as_str()) {
+        Ok(Some(normalized))
+    } else {
+        Err(format!(
+            "Navegador de cookies no compatible: '{raw}'. Usa Ninguno, Edge, Chrome, Firefox o Brave."
+        ))
+    }
+}
+
+/// Aviso mostrado cuando yt-dlp no puede leer las cookies del navegador.
+pub(crate) const COOKIE_FALLBACK_WARNING: &str =
+    "⚠️ No se pudieron leer las cookies del navegador (puede estar abierto). Reintentando sin cookies...";
+
+/// Detecta errores típicos de lectura de cookies de Chrome/Edge/Firefox.
+pub(crate) fn is_browser_cookie_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    (lower.contains("could not copy") && lower.contains("cookie"))
+        || lower.contains("cookie database")
+        || lower.contains("dpapi")
+        || lower.contains("app-bound")
+        || lower.contains("app_bound")
+        || lower.contains("failed to decrypt")
+        || (lower.contains("cookie") && lower.contains("could not"))
+        || (lower.contains("cookies") && lower.contains("failed"))
+}
+
+impl YouTubeQuality {
+    pub fn from_input(value: Option<&str>) -> Self {
+        match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("1080") | Some("1080p") => Self::P1080,
+            Some("720") | Some("720p") => Self::P720,
+            Some("audio") | Some("m4a") | Some("mp3") | Some("solo audio") => Self::Audio,
+            _ => Self::Best,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Best => "best",
+            Self::P1080 => "1080",
+            Self::P720 => "720",
+            Self::Audio => "audio",
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Audio => "m4a",
+            _ => "mp4",
+        }
+    }
+
+    fn format_selector(self) -> &'static str {
+        match self {
+            Self::Best => {
+                "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
+            }
+            Self::P1080 => {
+                "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best[height<=1080]"
+            }
+            Self::P720 => {
+                "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[height<=720]"
+            }
+            Self::Audio => "bestaudio[ext=m4a]/bestaudio[ext=mp3]",
+        }
+    }
+}
+
+/// Recurso de YouTube identificado a partir de una URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum YouTubeTarget {
+    Video { video_id: String, url: String },
+    Playlist { list_id: String, url: String },
+}
+
+fn is_valid_video_id(value: &str) -> bool {
+    (6..=64).contains(&value.len())
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+}
+
+fn is_valid_playlist_id(value: &str) -> bool {
+    (2..=128).contains(&value.len())
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+}
+
+fn canonical_watch_url(video_id: &str) -> String {
+    format!("https://www.youtube.com/watch?v={video_id}")
+}
+
+fn canonical_playlist_url(list_id: &str) -> String {
+    format!("https://www.youtube.com/playlist?list={list_id}")
+}
+
+/// Detecta si una URL pertenece a un video, Short o playlist de YouTube.
+pub fn parse_youtube_url(url: &str) -> Option<YouTubeTarget> {
+    let parsed = Url::parse(url.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let host = host.trim_start_matches("www.").trim_start_matches("m.");
+
+    if host == "youtu.be" {
+        let video_id = parsed
+            .path_segments()?
+            .find(|segment| !segment.trim().is_empty())?;
+        if !is_valid_video_id(video_id) {
+            return None;
+        }
+        return Some(YouTubeTarget::Video {
+            video_id: video_id.to_string(),
+            url: canonical_watch_url(video_id),
+        });
+    }
+
+    if host != "youtube.com" {
+        return None;
+    }
+
+    let segments: Vec<&str> = parsed
+        .path_segments()?
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    match segments.first().copied() {
+        Some("watch") => {
+            let video_id = parsed
+                .query_pairs()
+                .find(|(key, _)| key == "v")
+                .map(|(_, value)| value.trim().to_string())?;
+            if !is_valid_video_id(&video_id) {
+                return None;
+            }
+            Some(YouTubeTarget::Video {
+                video_id: video_id.clone(),
+                url: canonical_watch_url(&video_id),
+            })
+        }
+        Some("shorts") => {
+            let video_id = segments.get(1)?;
+            if !is_valid_video_id(video_id) {
+                return None;
+            }
+            Some(YouTubeTarget::Video {
+                video_id: (*video_id).to_string(),
+                url: canonical_watch_url(video_id),
+            })
+        }
+        Some("playlist") => {
+            let list_id = parsed
+                .query_pairs()
+                .find(|(key, _)| key == "list")
+                .map(|(_, value)| value.trim().to_string())?;
+            if !is_valid_playlist_id(&list_id) {
+                return None;
+            }
+            Some(YouTubeTarget::Playlist {
+                list_id: list_id.clone(),
+                url: canonical_playlist_url(&list_id),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Objetivo genérico multi-sitio detectado por el proveedor yt-dlp.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct YtDlpTarget {
+    pub platform: &'static str,
+    pub id: String,
+    pub url: String,
+    pub is_playlist: bool,
+}
+
+fn host_matches(host: &str, domains: &[&str]) -> bool {
+    domains.iter().any(|domain| {
+        host == *domain
+            || host
+                .strip_suffix(domain)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    })
+}
+
+fn path_segments(url: &Url) -> Vec<&str> {
+    url.path_segments()
+        .map(|segments| segments.filter(|segment| !segment.is_empty()).collect())
+        .unwrap_or_default()
+}
+
+fn segment_after<'a>(segments: &[&'a str], key: &str) -> Option<&'a str> {
+    segments
+        .iter()
+        .position(|segment| segment.eq_ignore_ascii_case(key))
+        .and_then(|index| segments.get(index + 1).copied())
+}
+
+fn valid_target_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 256
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+}
+
+fn ytdlp_target(
+    platform: &'static str,
+    id: &str,
+    url: &str,
+    is_playlist: bool,
+) -> Option<YtDlpTarget> {
+    if !valid_target_id(id) {
+        return None;
+    }
+    Some(YtDlpTarget {
+        platform,
+        id: id.to_string(),
+        url: url.to_string(),
+        is_playlist,
+    })
+}
+
+/// Detecta enlaces de YouTube, TikTok, Instagram, Reddit, Twitch, Facebook,
+/// Vimeo, SoundCloud, Bandcamp, Bilibili, Kick y Pinterest.
+pub fn parse_ytdlp_url(url: &str) -> Option<YtDlpTarget> {
+    let raw = url.trim();
+    if let Some(target) = parse_youtube_url(raw) {
+        return match target {
+            YouTubeTarget::Video { video_id, url } => {
+                ytdlp_target("YouTube", &video_id, &url, false)
+            }
+            YouTubeTarget::Playlist { list_id, url } => {
+                ytdlp_target("YouTube", &list_id, &url, true)
+            }
+        };
+    }
+
+    let parsed = Url::parse(raw).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let segments = path_segments(&parsed);
+    let canonical = parsed.to_string();
+
+    // TikTok: /@usuario/video/<id>, /t/<id>, /v/<id> y enlaces cortos vm/vt.
+    if host_matches(&host, &["tiktok.com"]) {
+        let id = if host.starts_with("vm.") || host.starts_with("vt.") {
+            segments.first().copied()
+        } else {
+            segment_after(&segments, "video")
+                .or_else(|| segment_after(&segments, "photo"))
+                .or_else(|| segment_after(&segments, "v"))
+                .or_else(|| segment_after(&segments, "t"))
+        };
+        if let Some(target) = id.and_then(|id| ytdlp_target("TikTok", id, &canonical, false)) {
+            return Some(target);
+        }
+    }
+
+    // Instagram: /reel/<id>, /p/<id>, /tv/<id>, /reels/<id>, /stories/<user>/<id>.
+    if host_matches(&host, &["instagram.com", "instagr.am"]) {
+        if let Some(kind) = segments.first().map(|segment| segment.to_ascii_lowercase()) {
+            if matches!(kind.as_str(), "reel" | "reels" | "p" | "tv") {
+                if let Some(target) = segments
+                    .get(1)
+                    .and_then(|id| ytdlp_target("Instagram", id, &canonical, false))
+                {
+                    return Some(target);
+                }
+            } else if kind == "stories" {
+                if let Some(target) = segments
+                    .get(2)
+                    .and_then(|id| ytdlp_target("Instagram", id, &canonical, false))
+                {
+                    return Some(target);
+                }
+            }
+        }
+    }
+
+    // Reddit: /r/<sub>/comments/<id>/... y redd.it/<id>.
+    if host_matches(&host, &["reddit.com", "redd.it"]) {
+        let id = if host == "redd.it" || host.ends_with(".redd.it") {
+            segments.first().copied()
+        } else {
+            segment_after(&segments, "comments")
+        };
+        if let Some(target) = id.and_then(|id| ytdlp_target("Reddit", id, &canonical, false)) {
+            return Some(target);
+        }
+    }
+
+    // Twitch: /videos/<id>, /<canal>/clip/<slug> y clips.twitch.tv/<slug>.
+    if host_matches(&host, &["twitch.tv"]) {
+        let id = if host.starts_with("clips.") {
+            segments.first().copied()
+        } else {
+            segment_after(&segments, "videos")
+                .or_else(|| segment_after(&segments, "clip"))
+                .or_else(|| segment_after(&segments, "video"))
+        };
+        if let Some(target) = id.and_then(|id| ytdlp_target("Twitch", id, &canonical, false)) {
+            return Some(target);
+        }
+    }
+
+    // Facebook: /watch, /reel/<id>, /videos/<id>, /<usuario>/videos/<id>, fb.watch.
+    if host_matches(&host, &["facebook.com", "fb.watch", "fb.com"]) {
+        if host.starts_with("fb.watch") {
+            if let Some(target) = segments
+                .first()
+                .and_then(|id| ytdlp_target("Facebook", id, &canonical, false))
+            {
+                return Some(target);
+            }
+        }
+        if let Some(target) = segment_after(&segments, "reel")
+            .or_else(|| segment_after(&segments, "videos"))
+            .or_else(|| segment_after(&segments, "video"))
+            .and_then(|id| ytdlp_target("Facebook", id, &canonical, false))
+        {
+            return Some(target);
+        }
+        if segments
+            .first()
+            .is_some_and(|segment| segment.eq_ignore_ascii_case("watch"))
+        {
+            let id = parsed
+                .query_pairs()
+                .find(|(key, _)| key == "v")
+                .map(|(_, value)| value.into_owned())
+                .unwrap_or_else(|| "watch".to_string());
+            if let Some(target) = ytdlp_target("Facebook", &id, &canonical, false) {
+                return Some(target);
+            }
+        }
+    }
+
+    // Vimeo: /<id> o /video/<id>.
+    if host_matches(&host, &["vimeo.com"]) {
+        let id = segment_after(&segments, "video").or_else(|| {
+            segments
+                .iter()
+                .rev()
+                .find(|segment| segment.chars().all(|ch| ch.is_ascii_digit()))
+                .copied()
+        });
+        if let Some(target) = id.and_then(|id| ytdlp_target("Vimeo", id, &canonical, false)) {
+            return Some(target);
+        }
+    }
+
+    // SoundCloud: /<usuario>/<track>, /<usuario>/sets/<lista>, on.soundcloud.com.
+    if host_matches(&host, &["soundcloud.com"]) {
+        if host.starts_with("on.") {
+            if let Some(target) = segments
+                .first()
+                .and_then(|id| ytdlp_target("SoundCloud", id, &canonical, false))
+            {
+                return Some(target);
+            }
+        }
+        if segments.len() >= 2 {
+            let first = segments[0].to_ascii_lowercase();
+            if !matches!(
+                first.as_str(),
+                "discover" | "stream" | "you" | "search" | "upload" | "signin"
+            ) {
+                let is_set = segments
+                    .iter()
+                    .any(|segment| segment.eq_ignore_ascii_case("sets"));
+                let id = if is_set {
+                    segment_after(&segments, "sets")
+                } else {
+                    segments.last().copied()
+                };
+                if let Some(target) =
+                    id.and_then(|id| ytdlp_target("SoundCloud", id, &canonical, is_set))
+                {
+                    return Some(target);
+                }
+            }
+        }
+    }
+
+    // Bandcamp: https://<artista>.bandcamp.com/track/<slug> o /album/<slug>.
+    if host.ends_with(".bandcamp.com") || host == "bandcamp.com" {
+        let is_album = segments
+            .first()
+            .is_some_and(|segment| segment.eq_ignore_ascii_case("album"));
+        let id = segment_after(&segments, "track").or_else(|| segment_after(&segments, "album"));
+        if let Some(target) = id.and_then(|id| ytdlp_target("Bandcamp", id, &canonical, is_album)) {
+            return Some(target);
+        }
+    }
+
+    // Bilibili: /video/BV... o /video/av... y enlaces cortos b23.tv.
+    if host_matches(&host, &["bilibili.com", "b23.tv"]) {
+        let id = if host == "b23.tv" || host.ends_with(".b23.tv") {
+            segments.first().copied()
+        } else {
+            segment_after(&segments, "video")
+        };
+        if let Some(target) = id.and_then(|id| ytdlp_target("Bilibili", id, &canonical, false)) {
+            return Some(target);
+        }
+    }
+
+    // Kick: VODs y clips (/<canal>/videos/<id>, /<canal>/clips/<id>, /video/<id>).
+    if host_matches(&host, &["kick.com"]) {
+        let id = segment_after(&segments, "videos")
+            .or_else(|| segment_after(&segments, "clips"))
+            .or_else(|| segment_after(&segments, "video"))
+            .or_else(|| segment_after(&segments, "clip"));
+        if let Some(target) = id.and_then(|id| ytdlp_target("Kick", id, &canonical, false)) {
+            return Some(target);
+        }
+    }
+
+    // Pinterest: /pin/<id> y pin.it/<id>.
+    if host_matches(&host, &["pinterest.com", "pin.it"]) {
+        let id = if host == "pin.it" || host.ends_with(".pin.it") {
+            segments.first().copied()
+        } else {
+            segment_after(&segments, "pin")
+        };
+        if let Some(target) = id.and_then(|id| ytdlp_target("Pinterest", id, &canonical, false)) {
+            return Some(target);
+        }
+    }
+
+    // Respaldo genérico: cualquier URL HTTP(S) puede intentarse con yt-dlp.
+    let fallback_id = segments
+        .iter()
+        .rev()
+        .find(|segment| valid_target_id(segment) && !segment.eq_ignore_ascii_case("watch"))
+        .copied()
+        .unwrap_or(host.as_str());
+    ytdlp_target("yt-dlp", fallback_id, &canonical, false)
+}
+
+/// Entrada individual devuelta por yt-dlp.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct YouTubeEntry {
+    pub video_id: String,
+    pub title: String,
+    pub webpage_url: String,
+}
+
+/// Resultado del JSON de `yt-dlp --dump-single-json --flat-playlist`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedYouTube {
+    pub title: Option<String>,
+    pub entries: Vec<YouTubeEntry>,
+    pub is_playlist: bool,
+}
+
+fn value_to_trimmed_string(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.trim().to_string()).filter(|text| !text.is_empty()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+fn extract_video_id_from_url(value: &str) -> Option<String> {
+    match parse_youtube_url(value)? {
+        YouTubeTarget::Video { video_id, .. } => Some(video_id),
+        YouTubeTarget::Playlist { .. } => None,
+    }
+}
+
+fn youtube_entry_from_value(value: &Value) -> Option<YouTubeEntry> {
+    let object = value.as_object()?;
+    let webpage_candidate = object
+        .get("webpage_url")
+        .and_then(value_to_trimmed_string)
+        .or_else(|| object.get("original_url").and_then(value_to_trimmed_string))
+        .or_else(|| {
+            object
+                .get("url")
+                .and_then(value_to_trimmed_string)
+                .filter(|url| url.starts_with("http"))
+        });
+
+    let mut video_id = object.get("id").and_then(value_to_trimmed_string);
+    if video_id.is_none() {
+        video_id = webpage_candidate
+            .as_deref()
+            .and_then(extract_video_id_from_url);
+    }
+    let video_id = video_id?;
+
+    let title = object
+        .get("title")
+        .and_then(value_to_trimmed_string)
+        .unwrap_or_else(|| format!("Video {video_id}"));
+    // Conserva la URL completa de la entrada (webpage_url/original_url/url).
+    // No se reescribe aquí a youtube.com: eso solo debe ocurrir al construir
+    // tareas de YouTube cuando la entrada no trae una URL completa.
+    let webpage_url = webpage_candidate
+        .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
+        .unwrap_or_default();
+
+    Some(YouTubeEntry {
+        video_id,
+        title,
+        webpage_url,
+    })
+}
+
+fn entry_task_url(entry: &YouTubeEntry, target: &YtDlpTarget) -> String {
+    let webpage = entry.webpage_url.trim();
+    if webpage.starts_with("http://") || webpage.starts_with("https://") {
+        return webpage.to_string();
+    }
+    if target.platform == "YouTube" {
+        return canonical_watch_url(&entry.video_id);
+    }
+    target.url.clone()
+}
+
+/// Parsea el JSON de metadatos de yt-dlp (video individual o playlist).
+pub fn parse_yt_dlp_json(json: &str, playlist_request: bool) -> Result<ParsedYouTube, String> {
+    let value: Value = serde_json::from_str(json)
+        .map_err(|error| format!("yt-dlp devolvió un JSON inválido: {error}"))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| "yt-dlp devolvió una respuesta inesperada.".to_string())?;
+
+    let entries_value = object.get("entries").and_then(Value::as_array);
+    let is_playlist = playlist_request
+        || object.get("_type").and_then(Value::as_str) == Some("playlist")
+        || entries_value.is_some();
+
+    let title = object.get("title").and_then(value_to_trimmed_string);
+
+    let mut entries = Vec::new();
+    if let Some(list) = entries_value {
+        for item in list {
+            if let Some(entry) = youtube_entry_from_value(item) {
+                entries.push(entry);
+            }
+        }
+    } else if let Some(entry) = youtube_entry_from_value(&value) {
+        entries.push(entry);
+    }
+
+    if entries.is_empty() {
+        return Err("yt-dlp no devolvió videos descargables para este enlace.".to_string());
+    }
+
+    Ok(ParsedYouTube {
+        title,
+        entries,
+        is_playlist,
+    })
+}
+
+fn fold_ascii_char(character: char) -> Option<char> {
+    Some(match character {
+        'á' | 'à' | 'ä' | 'â' | 'ã' | 'å' => 'a',
+        'Á' | 'À' | 'Ä' | 'Â' | 'Ã' | 'Å' => 'A',
+        'é' | 'è' | 'ë' | 'ê' => 'e',
+        'É' | 'È' | 'Ë' | 'Ê' => 'E',
+        'í' | 'ì' | 'ï' | 'î' => 'i',
+        'Í' | 'Ì' | 'Ï' | 'Î' => 'I',
+        'ó' | 'ò' | 'ö' | 'ô' | 'õ' => 'o',
+        'Ó' | 'Ò' | 'Ö' | 'Ô' | 'Õ' => 'O',
+        'ú' | 'ù' | 'ü' | 'û' => 'u',
+        'Ú' | 'Ù' | 'Ü' | 'Û' => 'U',
+        'ñ' => 'n',
+        'Ñ' => 'N',
+        'ç' => 'c',
+        'Ç' => 'C',
+        _ => return None,
+    })
+}
+
+/// Sanitiza un componente de nombre de archivo a ASCII seguro para NTFS/yt-dlp.
+pub(crate) fn sanitize_ytdlp_filename_part(raw: &str, fallback: &str) -> String {
+    let mut cleaned = String::new();
+    let mut last_space = false;
+    for character in raw.chars() {
+        if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '(' | ')' | '.') {
+            cleaned.push(character);
+            last_space = false;
+        } else if let Some(folded) = fold_ascii_char(character) {
+            cleaned.push(folded);
+            last_space = false;
+        } else if !last_space {
+            cleaned.push(' ');
+            last_space = true;
+        }
+    }
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed
+        .trim_matches(|character: char| character == '.' || character == ' ')
+        .to_string();
+    let mut limited: String = trimmed.chars().take(80).collect();
+    limited = limited
+        .trim()
+        .trim_matches(|character: char| character == '.')
+        .to_string();
+    if limited.is_empty() {
+        fallback.to_string()
+    } else {
+        limited
+    }
+}
+
+fn youtube_file_name(title: &str, video_id: &str, quality: YouTubeQuality) -> String {
+    let safe_title = sanitize_ytdlp_filename_part(title, "video");
+    let safe_id = sanitize_ytdlp_filename_part(video_id, "video");
+    format!("{safe_title} [{safe_id}].{}", quality.extension())
+}
+
+fn build_ytdlp_tasks(
+    parsed: &ParsedYouTube,
+    target: &YtDlpTarget,
+    quality: YouTubeQuality,
+    cookies_browser: Option<&str>,
+    dest_dir: &Path,
+) -> Vec<DownloadTask> {
+    let platform = target.platform;
+    let platform_slug = platform.to_ascii_lowercase();
+    let playlist_mode = target.is_playlist || parsed.is_playlist;
+    let created_at = now_unix_secs();
+    let folder_root = dest_dir.join(platform);
+
+    if playlist_mode {
+        let playlist_title = parsed
+            .title
+            .clone()
+            .unwrap_or_else(|| format!("Lista de {platform}"));
+        let fallback_folder = format!("{platform_slug}_playlist");
+        let folder_name = sanitize_component(&playlist_title, &fallback_folder);
+        let folder = folder_root.join(&folder_name);
+        let group_id = if platform == "YouTube" {
+            format!(
+                "youtube-playlist-{}",
+                sanitize_component(&target.id, "lista")
+            )
+        } else {
+            format!(
+                "{platform_slug}-playlist-{}",
+                sanitize_component(&target.id, "lista")
+            )
+        };
+        let group_title = playlist_title;
+        let group_dir = folder.to_string_lossy().into_owned();
+        let total = parsed.entries.len();
+
+        parsed
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                let file_name = youtube_file_name(&entry.title, &entry.video_id, quality);
+                let dest_path = folder.join(&file_name);
+                DownloadTask {
+                    id: Uuid::new_v4().to_string(),
+                    provider: platform.to_string(),
+                    url: entry_task_url(entry, target),
+                    title: entry.title.clone(),
+                    page: (index + 1) as u32,
+                    page_count: total as u32,
+                    file_name,
+                    dest_path: dest_path.to_string_lossy().into_owned(),
+                    headers: HashMap::new(),
+                    status: TaskStatus::Queued,
+                    downloaded_bytes: 0,
+                    total_bytes: None,
+                    error: None,
+                    attempts: 0,
+                    courtesy_delay_ms: 250,
+                    created_at,
+                    group_id: group_id.clone(),
+                    group_title: group_title.clone(),
+                    group_dir: group_dir.clone(),
+                    post_process: None,
+                    youtube_quality: Some(quality.as_str().to_string()),
+                    youtube_cookies_browser: cookies_browser.map(str::to_string),
+                }
+            })
+            .collect()
+    } else {
+        let entry = &parsed.entries[0];
+        let folder = folder_root;
+        let file_name = youtube_file_name(&entry.title, &entry.video_id, quality);
+        let dest_path = folder.join(&file_name);
+        let group_dir = folder.to_string_lossy().into_owned();
+        let group_title = entry.title.clone();
+        let group_id = if platform == "YouTube" {
+            format!("youtube-video-{}", sanitize_component(&target.id, "video"))
+        } else {
+            format!(
+                "{platform_slug}-video-{}",
+                sanitize_component(&target.id, "video")
+            )
+        };
+        vec![DownloadTask {
+            id: Uuid::new_v4().to_string(),
+            provider: platform.to_string(),
+            url: entry_task_url(entry, target),
+            title: entry.title.clone(),
+            page: 1,
+            page_count: 1,
+            file_name,
+            dest_path: dest_path.to_string_lossy().into_owned(),
+            headers: HashMap::new(),
+            status: TaskStatus::Queued,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            error: None,
+            attempts: 0,
+            courtesy_delay_ms: 250,
+            created_at,
+            group_id,
+            group_title,
+            group_dir,
+            post_process: None,
+            youtube_quality: Some(quality.as_str().to_string()),
+            youtube_cookies_browser: cookies_browser.map(str::to_string),
+        }]
+    }
+}
+
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths)
+        .map(|directory| directory.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
+/// Localiza yt-dlp.exe en app_data_dir/bin o en PATH; si falta, lo descarga.
+pub async fn ensure_yt_dlp(app: &AppHandle) -> Result<PathBuf, String> {
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("No se pudo obtener la carpeta de datos: {error}"))?;
+    let target = app_data_dir.join("bin").join(YT_DLP_FILENAME);
+    if target.is_file() {
+        return Ok(target);
+    }
+    if let Some(found) = find_in_path(YT_DLP_FILENAME) {
+        return Ok(found);
+    }
+    download_yt_dlp_to(app, &target, false).await?;
+    Ok(target)
+}
+
+async fn download_yt_dlp_to(
+    app: &AppHandle,
+    target: &Path,
+    force_update: bool,
+) -> Result<(), String> {
+    let Some(bin_dir) = target.parent() else {
+        return Err("La ruta de yt-dlp no tiene carpeta padre.".to_string());
+    };
+    if force_update {
+        emit_log(
+            app,
+            "info",
+            "Buscando la última versión de yt-dlp.exe en GitHub...",
+            None,
+        );
+    } else {
+        emit_log(
+            app,
+            "info",
+            "yt-dlp no está instalado. Descargando yt-dlp.exe desde el release oficial de GitHub...",
+            None,
+        );
+    }
+    tokio::fs::create_dir_all(bin_dir)
+        .await
+        .map_err(|error| format!("No se pudo crear la carpeta para yt-dlp: {error}"))?;
+
+    let temp_path = bin_dir.join(format!("{YT_DLP_FILENAME}.download"));
+    let client = Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(300))
+        .build()
+        .map_err(|error| format!("No se pudo preparar la descarga de yt-dlp: {error}"))?;
+
+    let response = client
+        .get(YT_DLP_DOWNLOAD_URL)
+        .header(reqwest::header::USER_AGENT, YT_DLP_DOWNLOAD_USER_AGENT)
+        .send()
+        .await
+        .map_err(|error| format!("No se pudo descargar yt-dlp.exe: {}", error.without_url()))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!(
+            "No se pudo descargar yt-dlp.exe (HTTP {}).",
+            status.as_u16()
+        ));
+    }
+
+    let total_bytes = response.content_length();
+    if let Some(total) = total_bytes {
+        emit_log(
+            app,
+            "info",
+            format!(
+                "Descargando yt-dlp.exe ({:.1} MB)...",
+                total as f64 / 1_048_576.0
+            ),
+            None,
+        );
+    }
+
+    let mut file = tokio::fs::File::create(&temp_path)
+        .await
+        .map_err(|error| format!("No se pudo crear el archivo temporal de yt-dlp: {error}"))?;
+    let mut stream = response.bytes_stream();
+    let mut downloaded = 0u64;
+    let mut next_percent = 25u8;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk
+            .map_err(|error| format!("Corte al descargar yt-dlp.exe: {}", error.without_url()))?;
+        file.write_all(&chunk)
+            .await
+            .map_err(|error| format!("No se pudo escribir yt-dlp.exe: {error}"))?;
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        if let Some(total) = total_bytes.filter(|total| *total > 0) {
+            let percent = ((downloaded.saturating_mul(100)) / total).min(100) as u8;
+            while percent >= next_percent && next_percent <= 75 {
+                emit_log(
+                    app,
+                    "info",
+                    format!("yt-dlp.exe: {next_percent}% descargado"),
+                    None,
+                );
+                next_percent = next_percent.saturating_add(25);
+            }
+        }
+    }
+    if let Err(error) = file.flush().await {
+        let _ = tokio::fs::remove_file(&temp_path).await;
+        return Err(format!(
+            "No se pudo finalizar la descarga de yt-dlp: {error}"
+        ));
+    }
+    drop(file);
+
+    if target.exists() {
+        if let Err(error) = tokio::fs::remove_file(target).await {
+            let _ = tokio::fs::remove_file(&temp_path).await;
+            return Err(format!(
+                "No se pudo reemplazar yt-dlp.exe (¿está en uso?): {error}"
+            ));
+        }
+    }
+    if let Err(error) = tokio::fs::rename(&temp_path, target).await {
+        let _ = tokio::fs::remove_file(&temp_path).await;
+        return Err(format!(
+            "No se pudo instalar yt-dlp.exe en '{}': {error}",
+            target.display()
+        ));
+    }
+    emit_log(
+        app,
+        "info",
+        if force_update {
+            "yt-dlp.exe actualizado correctamente."
+        } else {
+            "yt-dlp.exe instalado correctamente."
+        },
+        None,
+    );
+    Ok(())
+}
+
+/// Fuerza la descarga de la última versión oficial y devuelve la versión instalada.
+pub async fn update_yt_dlp(app: &AppHandle) -> Result<String, String> {
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("No se pudo obtener la carpeta de datos: {error}"))?;
+    let target = app_data_dir.join("bin").join(YT_DLP_FILENAME);
+    download_yt_dlp_to(app, &target, true).await?;
+    let version = installed_yt_dlp_version(&target).await?;
+    emit_log(
+        app,
+        "info",
+        format!("yt-dlp actualizado a la versión {version}."),
+        None,
+    );
+    Ok(version)
+}
+
+/// Devuelve la versión instalada de yt-dlp, o None si todavía no existe.
+pub async fn yt_dlp_version(app: &AppHandle) -> Result<Option<String>, String> {
+    let app_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("No se pudo obtener la carpeta de datos: {error}"))?;
+    let local = app_data_dir.join("bin").join(YT_DLP_FILENAME);
+    let executable = if local.is_file() {
+        local
+    } else if let Some(found) = find_in_path(YT_DLP_FILENAME) {
+        found
+    } else {
+        return Ok(None);
+    };
+    installed_yt_dlp_version(&executable).await.map(Some)
+}
+
+async fn installed_yt_dlp_version(executable: &Path) -> Result<String, String> {
+    let mut command = yt_dlp_process(executable);
+    command.arg("--version");
+    let output = tokio::time::timeout(Duration::from_secs(15), command.output())
+        .await
+        .map_err(|_| "yt-dlp tardó demasiado en responder a --version.".to_string())?
+        .map_err(|error| format!("No se pudo ejecutar yt-dlp --version: {error}"))?;
+    if !output.status.success() {
+        return Err("yt-dlp no pudo informar su versión.".to_string());
+    }
+    let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if version.is_empty() {
+        Err("yt-dlp no devolvió una versión válida.".to_string())
+    } else {
+        Ok(version)
+    }
+}
+
+/// Crea un comando oculto de yt-dlp (sin ventana de consola en Windows).
+pub(crate) fn yt_dlp_process(executable: &Path) -> tokio::process::Command {
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut std_command = std::process::Command::new(executable);
+        std_command.creation_flags(CREATE_NO_WINDOW);
+        tokio::process::Command::from(std_command)
+    };
+    #[cfg(not(target_os = "windows"))]
+    let mut command = tokio::process::Command::new(executable);
+
+    command
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8");
+    command
+}
+
+/// Argumentos para descargar un video/audio individual con yt-dlp.
+pub(crate) fn yt_dlp_download_args(
+    url: &str,
+    output_path: &Path,
+    quality: YouTubeQuality,
+    cookies_browser: Option<&str>,
+    rate_limit_kbps: Option<u64>,
+) -> Vec<String> {
+    let mut args = vec![
+        "--no-warnings".to_string(),
+        "--newline".to_string(),
+        "--no-playlist".to_string(),
+        "--windows-filenames".to_string(),
+        "--restrict-filenames".to_string(),
+        "--progress-template".to_string(),
+        YT_DLP_PROGRESS_TEMPLATE.to_string(),
+        "-o".to_string(),
+        output_path.to_string_lossy().into_owned(),
+        "-f".to_string(),
+        quality.format_selector().to_string(),
+    ];
+    if quality != YouTubeQuality::Audio {
+        args.push("--merge-output-format".to_string());
+        args.push("mp4".to_string());
+    }
+    if let Some(browser) = cookies_browser {
+        args.push("--cookies-from-browser".to_string());
+        args.push(browser.to_string());
+    }
+    if let Some(kbps) = rate_limit_kbps.filter(|limit| *limit > 0) {
+        args.push("--limit-rate".to_string());
+        args.push(format!("{kbps}K"));
+    }
+    args.push("--".to_string());
+    args.push(url.to_string());
+    args
+}
+
+/// Progreso parseado de una línea de yt-dlp con --progress-template.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct YtDlpProgress {
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+}
+
+fn parse_optional_number(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("na")
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("null")
+    {
+        return None;
+    }
+    trimmed
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .map(|value| value.round() as u64)
+}
+
+/// Extrae bytes descargados y total de una línea de progreso de yt-dlp.
+pub fn parse_yt_dlp_progress_line(line: &str) -> Option<YtDlpProgress> {
+    let marker_index = line.find(YT_DLP_PROGRESS_MARKER)?;
+    let rest = &line[marker_index + YT_DLP_PROGRESS_MARKER.len()..];
+    let mut parts = rest.split('|');
+    let downloaded_bytes = parse_optional_number(parts.next()?)?;
+    let total = parts.next().and_then(parse_optional_number);
+    let estimate = parts.next().and_then(parse_optional_number);
+    Some(YtDlpProgress {
+        downloaded_bytes,
+        total_bytes: total.or(estimate).filter(|value| *value > 0),
+    })
+}
+
+async fn run_yt_dlp_metadata_command(
+    executable: &Path,
+    target: &YtDlpTarget,
+    cookies_browser: Option<&str>,
+) -> Result<std::process::Output, String> {
+    let mut command = yt_dlp_process(executable);
+    command
+        .arg("--dump-single-json")
+        .arg("--flat-playlist")
+        .arg("--skip-download")
+        .arg("--no-warnings")
+        .arg("--windows-filenames")
+        .arg("--restrict-filenames")
+        .arg("--socket-timeout")
+        .arg("20");
+    if target.platform == "YouTube" && !target.is_playlist {
+        command.arg("--no-playlist");
+    }
+    if let Some(browser) = cookies_browser {
+        command.arg("--cookies-from-browser").arg(browser);
+    }
+    command.arg(&target.url);
+    command.kill_on_drop(true);
+
+    tokio::time::timeout(METADATA_TIMEOUT, command.output())
+        .await
+        .map_err(|_| "yt-dlp tardó demasiado en obtener los metadatos del enlace.".to_string())?
+        .map_err(|error| format!("No se pudo ejecutar yt-dlp: {error}"))
+}
+
+async fn fetch_yt_dlp_metadata_json(
+    app: &AppHandle,
+    executable: &Path,
+    target: &YtDlpTarget,
+    cookies_browser: Option<&str>,
+) -> Result<String, String> {
+    let mut output = run_yt_dlp_metadata_command(executable, target, cookies_browser).await?;
+    if !output.status.success() && cookies_browser.is_some() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if is_browser_cookie_error(&stderr) {
+            emit_log(app, "warn", COOKIE_FALLBACK_WARNING, None);
+            output = run_yt_dlp_metadata_command(executable, target, None).await?;
+        }
+    }
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if let Some(message) = friendly_ytdlp_error(&stderr, target.platform, &target.url) {
+            return Err(message);
+        }
+        let detail = stderr
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("error desconocido");
+        let detail: String = detail.chars().take(180).collect();
+        return Err(format!("yt-dlp no pudo analizar el enlace: {detail}"));
+    }
+
+    String::from_utf8(output.stdout)
+        .map_err(|_| "yt-dlp devolvió una salida que no es UTF-8 válida.".to_string())
+}
+
+/// Proveedor multi-sitio basado en yt-dlp (YouTube, TikTok, Instagram, etc.).
+pub struct YtDlpProvider;
+
+impl YtDlpProvider {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Default for YtDlpProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl PlatformProvider for YtDlpProvider {
+    fn name(&self) -> &'static str {
+        "yt-dlp"
+    }
+
+    fn platform_name_for(&self, url: &str) -> &'static str {
+        parse_ytdlp_url(url)
+            .map(|target| target.platform)
+            .unwrap_or("yt-dlp")
+    }
+
+    fn can_handle(&self, url: &str) -> bool {
+        parse_ytdlp_url(url).is_some()
+    }
+
+    async fn resolve_tasks(
+        &self,
+        _url: &str,
+        _dest_dir: &str,
+        _auth_token: Option<&str>,
+    ) -> Result<Vec<DownloadTask>, String> {
+        Err("yt-dlp necesita el contexto de la aplicación para preparar la descarga.".to_string())
+    }
+
+    async fn resolve_tasks_with_context(
+        &self,
+        url: &str,
+        dest_dir: &str,
+        _auth_token: Option<&str>,
+        _x_session: Option<&crate::models::XSession>,
+        context: &ResolveContext,
+    ) -> Result<Vec<DownloadTask>, String> {
+        let target = parse_ytdlp_url(url)
+            .ok_or_else(|| "La URL no corresponde a un sitio compatible con yt-dlp.".to_string())?;
+        let dest_dir = dest_dir.trim();
+        if dest_dir.is_empty() {
+            return Err(
+                "Selecciona una carpeta de destino antes de agregar descargas.".to_string(),
+            );
+        }
+
+        let executable = ensure_yt_dlp(&context.app).await?;
+        let cookies_browser = normalize_cookie_browser(context.youtube_cookies_browser.as_deref())?;
+        let json = fetch_yt_dlp_metadata_json(
+            &context.app,
+            &executable,
+            &target,
+            cookies_browser.as_deref(),
+        )
+        .await?;
+        let parsed = parse_yt_dlp_json(&json, target.is_playlist)?;
+        let quality = YouTubeQuality::from_input(context.youtube_quality.as_deref());
+        Ok(build_ytdlp_tasks(
+            &parsed,
+            &target,
+            quality,
+            cookies_browser.as_deref(),
+            Path::new(dest_dir),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_youtube_videos_shorts_and_playlists() {
+        let provider = YtDlpProvider::new();
+        assert_eq!(provider.name(), "yt-dlp");
+        assert_eq!(
+            provider.platform_name_for("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            "YouTube"
+        );
+
+        assert_eq!(
+            parse_youtube_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=10"),
+            Some(YouTubeTarget::Video {
+                video_id: "dQw4w9WgXcQ".to_string(),
+                url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_youtube_url("https://youtu.be/dQw4w9WgXcQ?si=abc"),
+            Some(YouTubeTarget::Video {
+                video_id: "dQw4w9WgXcQ".to_string(),
+                url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_youtube_url("https://m.youtube.com/shorts/abcDEF12345"),
+            Some(YouTubeTarget::Video {
+                video_id: "abcDEF12345".to_string(),
+                url: "https://www.youtube.com/watch?v=abcDEF12345".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_youtube_url("https://www.youtube.com/playlist?list=PL123abcXYZ"),
+            Some(YouTubeTarget::Playlist {
+                list_id: "PL123abcXYZ".to_string(),
+                url: "https://www.youtube.com/playlist?list=PL123abcXYZ".to_string(),
+            })
+        );
+
+        for url in [
+            "https://www.youtube.com/",
+            "https://www.youtube.com/@canal",
+            "https://www.youtube.com/watch",
+            "https://www.youtube.com/watch?v=short",
+            "https://www.youtube.com/playlist",
+            "https://youtu.be/",
+            "https://example.com/watch?v=dQw4w9WgXcQ",
+        ] {
+            assert_eq!(
+                parse_youtube_url(url),
+                None,
+                "no debería interpretarse como YouTube: {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_yt_dlp_single_video_and_playlist_json() {
+        let single = r#"{
+            "id": "dQw4w9WgXcQ",
+            "title": "Video de prueba",
+            "webpage_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        }"#;
+        let parsed = parse_yt_dlp_json(single, false).unwrap();
+        assert!(!parsed.is_playlist);
+        assert_eq!(parsed.title.as_deref(), Some("Video de prueba"));
+        assert_eq!(parsed.entries.len(), 1);
+        assert_eq!(parsed.entries[0].video_id, "dQw4w9WgXcQ");
+        assert_eq!(
+            parsed.entries[0].webpage_url,
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        );
+
+        let playlist = r#"{
+            "_type": "playlist",
+            "title": "Mi lista favorita",
+            "entries": [
+                { "id": "abcDEF12345", "title": "Primero", "url": "https://www.youtube.com/watch?v=abcDEF12345" },
+                { "id": "zzzYYY98765", "title": "", "webpage_url": "https://www.youtube.com/watch?v=zzzYYY98765" }
+            ]
+        }"#;
+        let parsed = parse_yt_dlp_json(playlist, true).unwrap();
+        assert!(parsed.is_playlist);
+        assert_eq!(parsed.title.as_deref(), Some("Mi lista favorita"));
+        assert_eq!(parsed.entries.len(), 2);
+        assert_eq!(parsed.entries[0].title, "Primero");
+        assert_eq!(parsed.entries[1].title, "Video zzzYYY98765");
+        assert_eq!(
+            parsed.entries[0].webpage_url,
+            "https://www.youtube.com/watch?v=abcDEF12345"
+        );
+
+        assert!(parse_yt_dlp_json("{}", false).is_err());
+        assert!(parse_yt_dlp_json("not-json", false).is_err());
+    }
+
+    #[test]
+    fn builds_grouped_playlist_tasks_and_respects_quality() {
+        let playlist = r#"{
+            "_type": "playlist",
+            "title": "Curso: Rust / Tauri",
+            "entries": [
+                { "id": "abcDEF12345", "title": "Introducción" },
+                { "id": "zzzYYY98765", "title": "Instalación" }
+            ]
+        }"#;
+        let target = parse_ytdlp_url("https://www.youtube.com/playlist?list=PLdemo123").unwrap();
+        let parsed = parse_yt_dlp_json(playlist, true).unwrap();
+        let tasks = build_ytdlp_tasks(
+            &parsed,
+            &target,
+            YouTubeQuality::P720,
+            Some("chrome"),
+            Path::new("C:/Descargas"),
+        );
+        assert_eq!(tasks.len(), 2);
+        assert!(tasks.iter().all(|task| task.provider == "YouTube"));
+        assert!(tasks
+            .iter()
+            .all(|task| task.group_id == "youtube-playlist-PLdemo123"));
+        assert!(tasks
+            .iter()
+            .all(|task| task.group_title == "Curso: Rust / Tauri"));
+        assert!(tasks
+            .iter()
+            .all(|task| task.youtube_quality.as_deref() == Some("720")));
+        assert!(tasks
+            .iter()
+            .all(|task| task.youtube_cookies_browser.as_deref() == Some("chrome")));
+        assert_eq!(tasks[0].page, 1);
+        assert_eq!(tasks[1].page, 2);
+        assert_eq!(tasks[1].page_count, 2);
+        assert!(tasks[0].file_name.ends_with(".mp4"));
+        assert!(Path::new(&tasks[0].dest_path).ends_with(
+            Path::new("YouTube")
+                .join("Curso_ Rust _ Tauri")
+                .join(&tasks[0].file_name)
+        ));
+
+        let single_target = parse_ytdlp_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ").unwrap();
+        let parsed_single =
+            parse_yt_dlp_json(r#"{"id":"dQw4w9WgXcQ","title":"Audio test"}"#, false).unwrap();
+        let audio_tasks = build_ytdlp_tasks(
+            &parsed_single,
+            &single_target,
+            YouTubeQuality::Audio,
+            None,
+            Path::new("C:/Descargas"),
+        );
+        assert_eq!(audio_tasks.len(), 1);
+        assert_eq!(audio_tasks[0].group_id, "youtube-video-dQw4w9WgXcQ");
+        assert!(audio_tasks[0].file_name.ends_with(".m4a"));
+        assert_eq!(audio_tasks[0].youtube_quality.as_deref(), Some("audio"));
+    }
+
+    #[test]
+    fn parses_progress_lines_and_builds_download_args() {
+        assert_eq!(
+            parse_yt_dlp_progress_line("[download] MGPROG|1024|4096|NA|512.5"),
+            Some(YtDlpProgress {
+                downloaded_bytes: 1024,
+                total_bytes: Some(4096),
+            })
+        );
+        assert_eq!(
+            parse_yt_dlp_progress_line("[download] MGPROG|512.0|NA|2048|NA"),
+            Some(YtDlpProgress {
+                downloaded_bytes: 512,
+                total_bytes: Some(2048),
+            })
+        );
+        assert_eq!(parse_yt_dlp_progress_line("[download] 50%"), None);
+
+        let args = yt_dlp_download_args(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            Path::new("C:/Descargas/video.mp4"),
+            YouTubeQuality::P1080,
+            Some("firefox"),
+            Some(500),
+        );
+        assert!(args.windows(2).any(|pair| pair == ["-f", "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best[height<=1080]"]));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["-o", "C:/Descargas/video.mp4"]));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["--merge-output-format", "mp4"]));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["--cookies-from-browser", "firefox"]));
+        assert!(args.windows(2).any(|pair| pair == ["--limit-rate", "500K"]));
+        assert!(args.iter().any(|arg| arg == "--windows-filenames"));
+        assert!(args.iter().any(|arg| arg == "--restrict-filenames"));
+
+        let audio_args = yt_dlp_download_args(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            Path::new("C:/Descargas/audio.m4a"),
+            YouTubeQuality::Audio,
+            None,
+            None,
+        );
+        assert!(audio_args
+            .windows(2)
+            .any(|pair| pair == ["-f", "bestaudio[ext=m4a]/bestaudio[ext=mp3]"]));
+        assert!(!audio_args.iter().any(|arg| arg == "--merge-output-format"));
+    }
+
+    #[test]
+    fn normalizes_cookie_browser_choices() {
+        assert_eq!(normalize_cookie_browser(None).unwrap(), None);
+        assert_eq!(normalize_cookie_browser(Some("")).unwrap(), None);
+        assert_eq!(normalize_cookie_browser(Some("Ninguno")).unwrap(), None);
+        assert_eq!(
+            normalize_cookie_browser(Some("Chrome")).unwrap().as_deref(),
+            Some("chrome")
+        );
+        assert_eq!(
+            normalize_cookie_browser(Some("firefox"))
+                .unwrap()
+                .as_deref(),
+            Some("firefox")
+        );
+        assert!(normalize_cookie_browser(Some("opera")).is_err());
+    }
+
+    #[test]
+    fn sanitizes_ytdlp_file_names_with_emojis_and_flags() {
+        let safe = sanitize_ytdlp_filename_part("Resumen 🇺🇸🚀 increíble 🎉", "video");
+        assert!(safe.is_ascii(), "debe ser ASCII puro: {safe}");
+        assert!(safe.contains("Resumen"));
+        assert!(safe.contains("increible"));
+        assert!(!safe.contains('🇺'));
+        assert!(!safe.contains('🚀'));
+
+        let all_emoji = sanitize_ytdlp_filename_part("🇺🇸🚀🎉", "video");
+        assert_eq!(all_emoji, "video");
+
+        let file_name =
+            youtube_file_name("Título con 🏳️‍🌈 bandera", "dQw4w9WgXcQ", YouTubeQuality::Best);
+        assert!(file_name.is_ascii());
+        assert!(file_name.ends_with(" [dQw4w9WgXcQ].mp4"));
+        assert!(!file_name.contains('🏳'));
+    }
+
+    #[test]
+    fn maps_known_ytdlp_errors_to_friendly_messages() {
+        assert_eq!(
+            friendly_ytdlp_error(
+                "ERROR: [Instagram] abc: No video formats found",
+                "Instagram",
+                "https://www.instagram.com/p/abc/",
+            )
+            .as_deref(),
+            Some("Esta publicación de Instagram contiene solo imágenes (yt-dlp solo descarga Reels y videos).")
+        );
+        assert_eq!(
+            friendly_ytdlp_error(
+                "ERROR: No video formats found",
+                "TikTok",
+                "https://www.tiktok.com/@u/video/1",
+            ),
+            None
+        );
+        assert_eq!(
+            friendly_ytdlp_error(
+                "ERROR: This video isn't available to everyone",
+                "yt-dlp",
+                "https://example.com/video",
+            )
+            .as_deref(),
+            Some("Este contenido requiere sesión iniciada (configura cookies de Firefox o importa cookies.txt).")
+        );
+        assert_eq!(
+            friendly_ytdlp_error(
+                "ERROR: Login required to view this content",
+                "Instagram",
+                "https://www.instagram.com/p/xyz/",
+            )
+            .as_deref(),
+            Some("Este contenido requiere sesión iniciada (configura cookies de Firefox o importa cookies.txt).")
+        );
+    }
+
+    #[test]
+    fn preserves_non_youtube_entry_webpage_url_in_generic_tasks() {
+        let target =
+            parse_ytdlp_url("https://www.tiktok.com/@usuario/video/7312345678901234567").unwrap();
+        let webpage = "https://www.tiktok.com/@usuario/video/7312345678901234567?lang=es";
+        let json = format!(
+            r#"{{"id":"7312345678901234567","title":"Video genérico","webpage_url":"{webpage}"}}"#
+        );
+        let parsed = parse_yt_dlp_json(&json, false).unwrap();
+        let tasks = build_ytdlp_tasks(
+            &parsed,
+            &target,
+            YouTubeQuality::Best,
+            None,
+            Path::new("C:/Descargas"),
+        );
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].url, webpage);
+        assert!(!tasks[0].url.contains("youtube.com"));
+        assert_eq!(tasks[0].provider, "TikTok");
+
+        // Respaldo genérico: sin URL completa en la entrada usa la URL original.
+        let generic_target = parse_ytdlp_url("https://videos.example.org/watch/abc123").unwrap();
+        let generic_parsed =
+            parse_yt_dlp_json(r#"{"id":"abc123","title":"Otro sitio"}"#, false).unwrap();
+        let generic_tasks = build_ytdlp_tasks(
+            &generic_parsed,
+            &generic_target,
+            YouTubeQuality::Best,
+            None,
+            Path::new("C:/Descargas"),
+        );
+        assert_eq!(
+            generic_tasks[0].url,
+            "https://videos.example.org/watch/abc123"
+        );
+        assert!(!generic_tasks[0].url.contains("youtube.com"));
+
+        // YouTube sí reconstruye la URL canónica si la entrada no trae una completa.
+        let yt_target = parse_ytdlp_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ").unwrap();
+        let yt_parsed =
+            parse_yt_dlp_json(r#"{"id":"dQw4w9WgXcQ","title":"Video YouTube"}"#, false).unwrap();
+        let yt_tasks = build_ytdlp_tasks(
+            &yt_parsed,
+            &yt_target,
+            YouTubeQuality::Best,
+            None,
+            Path::new("C:/Descargas"),
+        );
+        assert_eq!(
+            yt_tasks[0].url,
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        );
+    }
+
+    #[test]
+    fn detects_browser_cookie_errors() {
+        assert!(is_browser_cookie_error(
+            "ERROR: Could not copy Chrome cookie database. See https://github.com/yt-dlp/yt-dlp/issues/7271"
+        ));
+        assert!(is_browser_cookie_error(
+            "ERROR: Failed to decrypt with DPAPI"
+        ));
+        assert!(is_browser_cookie_error(
+            "ERROR: Failed to read App-Bound encrypted key"
+        ));
+        assert!(!is_browser_cookie_error(
+            "ERROR: Video unavailable. This video is private."
+        ));
+    }
+
+    #[test]
+    fn detects_multi_site_ytdlp_urls_and_platform_names() {
+        let provider = YtDlpProvider::new();
+        let cases = [
+            (
+                "https://www.tiktok.com/@usuario/video/7312345678901234567",
+                "TikTok",
+                "7312345678901234567",
+            ),
+            (
+                "https://www.instagram.com/reel/abcDEF12345/",
+                "Instagram",
+                "abcDEF12345",
+            ),
+            (
+                "https://www.reddit.com/r/rust/comments/abc123/titulo/",
+                "Reddit",
+                "abc123",
+            ),
+            (
+                "https://www.twitch.tv/videos/123456789",
+                "Twitch",
+                "123456789",
+            ),
+            (
+                "https://clips.twitch.tv/SomeClipSlug",
+                "Twitch",
+                "SomeClipSlug",
+            ),
+            (
+                "https://www.facebook.com/reel/987654321",
+                "Facebook",
+                "987654321",
+            ),
+            ("https://vimeo.com/123456789", "Vimeo", "123456789"),
+            (
+                "https://soundcloud.com/artista/tema-favorito",
+                "SoundCloud",
+                "tema-favorito",
+            ),
+            (
+                "https://artista.bandcamp.com/track/mi-tema",
+                "Bandcamp",
+                "mi-tema",
+            ),
+            (
+                "https://www.bilibili.com/video/BV1xx411c7mD",
+                "Bilibili",
+                "BV1xx411c7mD",
+            ),
+            (
+                "https://kick.com/canal/videos/550e8400-e29b-41d4-a716-446655440000",
+                "Kick",
+                "550e8400-e29b-41d4-a716-446655440000",
+            ),
+            (
+                "https://www.pinterest.com/pin/123456789012345/",
+                "Pinterest",
+                "123456789012345",
+            ),
+        ];
+        for (url, platform, id) in cases {
+            assert!(provider.can_handle(url), "debería aceptar {url}");
+            assert_eq!(provider.platform_name_for(url), platform, "url {url}");
+            let target = parse_ytdlp_url(url).expect("target válido");
+            assert_eq!(target.platform, platform);
+            assert_eq!(target.id, id);
+        }
+        // Cualquier URL HTTP(S) desconocida cae al respaldo genérico de yt-dlp.
+        assert!(provider.can_handle("https://example.com/algo"));
+        assert_eq!(
+            provider.platform_name_for("https://example.com/algo"),
+            "yt-dlp"
+        );
+        assert!(provider.can_handle("https://www.instagram.com/explorar/"));
+        assert!(provider.can_handle("https://vimeo.com/canal"));
+        assert!(!provider.can_handle("ftp://example.com/algo"));
+    }
+
+    #[test]
+    fn builds_multi_site_tasks_with_platform_folder_and_group() {
+        let target =
+            parse_ytdlp_url("https://www.tiktok.com/@usuario/video/7312345678901234567").unwrap();
+        let parsed = parse_yt_dlp_json(
+            r#"{"id":"7312345678901234567","title":"Video TikTok","webpage_url":"https://www.tiktok.com/@usuario/video/7312345678901234567"}"#,
+            false,
+        )
+        .unwrap();
+        let tasks = build_ytdlp_tasks(
+            &parsed,
+            &target,
+            YouTubeQuality::P1080,
+            None,
+            Path::new("C:/Descargas"),
+        );
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].provider, "TikTok");
+        assert_eq!(tasks[0].group_id, "tiktok-video-7312345678901234567");
+        assert_eq!(tasks[0].group_title, "Video TikTok");
+        assert!(Path::new(&tasks[0].dest_path).starts_with(Path::new("C:/Descargas/TikTok")));
+    }
+}

@@ -1,0 +1,3062 @@
+// Evita abrir una consola de Windows en las compilaciones de release.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod core;
+mod models;
+mod providers;
+
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use serde::Serialize;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::webview::NewWindowResponse;
+use tauri::{
+    AppHandle, Emitter, LogicalSize, Manager, Size, State, WebviewUrl, WebviewWindowBuilder,
+    WindowEvent, Wry,
+};
+use tauri_plugin_notification::NotificationExt;
+use tokio::sync::{oneshot, watch, Mutex};
+use url::Url;
+
+use crate::core::clipboard::ClipboardUrlDeduper;
+use crate::core::downloader::{
+    emit_log, emit_queue, run_download_worker, set_notifications_enabled,
+};
+use crate::core::linkgrabber::{LinkGrabberManager, LinkGrabberStore, LinkPackage};
+use crate::core::queue::{ConfigStore, QueueControl, QueueManager, QueueStore};
+use crate::models::{
+    normalize_window_size, now_unix_secs, AppConfig, ClipboardAutoEnqueueEvent, ClipboardUrlEvent,
+    DownloadTask, TaskStatus, XSession, EVENT_CLIPBOARD_URL_DETECTED, EVENT_CONFIG_UPDATED,
+    EVENT_QUEUE_CONTROL_UPDATED,
+};
+use crate::providers::pixiv::{
+    build_login_url, exchange_code_for_refresh_token, extract_auth_code, generate_pkce_pair,
+};
+use crate::providers::ytdlp::{
+    is_ytdlp_platform, normalize_cookie_browser, update_yt_dlp as update_yt_dlp_binary,
+    yt_dlp_version as youtube_yt_dlp_version,
+};
+use crate::providers::{organize_tasks_by_platform, ProviderRegistry, ResolveContext};
+
+const PIXIV_LOGIN_LABEL: &str = "pixiv-login";
+const X_LOGIN_LABEL: &str = "x-login";
+const X_LOGIN_URL: &str = "https://x.com/i/flow/login";
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const GITHUB_RELEASES_URL: &str = "https://github.com/Kernel-Panic92/mediaglassdownloader/releases";
+const GITHUB_LATEST_RELEASE_API_URL: &str =
+    "https://api.github.com/repos/Kernel-Panic92/mediaglassdownloader/releases/latest";
+const STARTUP_RUN_KEY: &str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const STARTUP_VALUE_NAME: &str = "MediaGlass";
+const EVENT_LINKGRABBER_UPDATED: &str = "linkgrabber-updated";
+const EVENT_LINKGRABBER_CAPTURE_RESULT: &str = "linkgrabber-capture-result";
+
+type LoginSignal = Result<String, String>;
+type LoginSignalSlot = Arc<StdMutex<Option<oneshot::Sender<LoginSignal>>>>;
+
+/// Estado global compartido por los comandos Tauri.
+struct AppState {
+    queue: Arc<QueueManager>,
+    linkgrabber: Arc<LinkGrabberManager>,
+    config_store: ConfigStore,
+    config: Mutex<AppConfig>,
+    registry: ProviderRegistry,
+    control_tx: watch::Sender<QueueControl>,
+    concurrency_tx: watch::Sender<u8>,
+    speed_limit_kbps: Arc<AtomicU64>,
+    minimize_to_tray: AtomicBool,
+    clipboard_enabled: AtomicBool,
+    clipboard_auto_enqueue: AtomicBool,
+    notifications_enabled: Arc<AtomicBool>,
+    exit_requested: AtomicBool,
+    window_save_pending: AtomicBool,
+    window_save_scheduled: AtomicBool,
+    tray_clipboard_item: StdMutex<Option<MenuItem<Wry>>>,
+}
+
+impl Drop for AppState {
+    fn drop(&mut self) {
+        // Al cerrarse la aplicación se indica al motor que detenga el bucle.
+        self.control_tx.send_replace(QueueControl::Stopped);
+    }
+}
+
+const TRAY_OPEN_ID: &str = "tray-open";
+const TRAY_PAUSE_ID: &str = "tray-pause-resume";
+const TRAY_CLIPBOARD_ID: &str = "tray-clipboard";
+const TRAY_QUIT_ID: &str = "tray-quit";
+
+fn normalize_max_concurrent(value: u8) -> u8 {
+    value.clamp(1, 4)
+}
+
+fn normalize_speed_limit(value: Option<u64>) -> Option<u64> {
+    value.filter(|limit| *limit > 0)
+}
+
+fn normalize_default_youtube_quality(value: &str) -> String {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1080" | "1080p" => "1080".to_string(),
+        "720" | "720p" => "720".to_string(),
+        "audio" | "solo audio" | "m4a" | "mp3" => "audio".to_string(),
+        _ => "best".to_string(),
+    }
+}
+
+fn normalize_loaded_config(config: &mut AppConfig) {
+    config.max_concurrent_downloads = normalize_max_concurrent(config.max_concurrent_downloads);
+    config.speed_limit_kbps = normalize_speed_limit(config.speed_limit_kbps);
+    config.youtube_cookies_browser =
+        normalize_cookie_browser(config.youtube_cookies_browser.as_deref()).unwrap_or_default();
+    config.default_youtube_quality =
+        normalize_default_youtube_quality(&config.default_youtube_quality);
+    let (window_width, window_height) =
+        normalize_window_size(config.window_width, config.window_height);
+    config.window_width = window_width;
+    config.window_height = window_height;
+}
+
+fn sync_runtime_preferences(app: &AppHandle, state: &AppState, config: &AppConfig) {
+    state
+        .concurrency_tx
+        .send_replace(normalize_max_concurrent(config.max_concurrent_downloads));
+    state
+        .speed_limit_kbps
+        .store(config.speed_limit_kbps.unwrap_or(0), Ordering::Relaxed);
+    state
+        .minimize_to_tray
+        .store(config.minimize_to_tray, Ordering::Relaxed);
+    state
+        .clipboard_enabled
+        .store(config.clipboard_monitor, Ordering::Relaxed);
+    state
+        .clipboard_auto_enqueue
+        .store(config.clipboard_auto_enqueue, Ordering::Relaxed);
+    state
+        .notifications_enabled
+        .store(config.notifications_enabled, Ordering::Relaxed);
+    set_notifications_enabled(config.notifications_enabled);
+    set_tray_clipboard_label(app, config.clipboard_monitor);
+}
+
+fn show_native_notification(app: &AppHandle, title: &str, body: &str) {
+    if let Err(error) = app.notification().builder().title(title).body(body).show() {
+        emit_log(
+            app,
+            "warn",
+            format!("No se pudo mostrar la notificación nativa: {error}"),
+            None,
+        );
+    }
+}
+
+fn emit_config_updated(app: &AppHandle, config: &AppConfig) {
+    let _ = app.emit(EVENT_CONFIG_UPDATED, PublicConfig::from_config(config));
+}
+
+fn emit_control_event(app: &AppHandle, control: QueueControl) {
+    let _ = app.emit(EVENT_QUEUE_CONTROL_UPDATED, control);
+}
+
+/// Tamaño lógico (CSS) actual del área interior de la ventana.
+fn logical_window_size(window: &tauri::WebviewWindow) -> Option<(u32, u32)> {
+    let scale = window.scale_factor().ok().filter(|scale| *scale > 0.0)?;
+    let size = window.inner_size().ok()?;
+    let width = (f64::from(size.width) / scale).round();
+    let height = (f64::from(size.height) / scale).round();
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    Some((width as u32, height as u32))
+}
+
+/// Actualiza en memoria el último tamaño/estado maximizado de la ventana.
+fn update_window_state_in_memory(window: &tauri::WebviewWindow) -> bool {
+    // Minimizar también dispara Resized con un tamaño 0x0: no debe pisar el
+    // último tamaño ni el estado maximizado guardado.
+    if window.label() != "main" || window.is_minimized().unwrap_or(false) {
+        return false;
+    }
+    let app = window.app_handle();
+    let Some(state) = app.try_state::<AppState>() else {
+        return false;
+    };
+    let maximized = window.is_maximized().unwrap_or(false);
+    let logical = if maximized {
+        None
+    } else {
+        logical_window_size(window)
+    };
+    let Ok(mut config) = state.config.try_lock() else {
+        return false;
+    };
+    let mut changed = false;
+    if let Some((width, height)) = logical {
+        let (width, height) = normalize_window_size(width, height);
+        if config.window_width != width || config.window_height != height {
+            config.window_width = width;
+            config.window_height = height;
+            changed = true;
+        }
+    }
+    if config.window_maximized != maximized {
+        config.window_maximized = maximized;
+        changed = true;
+    }
+    changed
+}
+
+/// Guarda de inmediato el tamaño y estado de la ventana en config.json.
+fn save_window_state_now(window: &tauri::WebviewWindow) {
+    if window.label() != "main" {
+        return;
+    }
+    let app = window.app_handle();
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    update_window_state_in_memory(window);
+    let Ok(config) = state.config.try_lock() else {
+        return;
+    };
+    let snapshot = config.clone();
+    drop(config);
+    if let Err(error) = state.config_store.save(&snapshot) {
+        eprintln!("[MediaGlass] No se pudo guardar el tamaño de la ventana: {error}");
+    }
+}
+
+/// Guarda el estado de la ventana con un pequeño retraso para no escribir en
+/// cada píxel mientras el usuario arrastra el borde.
+fn schedule_window_state_save(app: &AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    state.window_save_pending.store(true, Ordering::Relaxed);
+    if state.window_save_scheduled.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let state = handle.state::<AppState>();
+        state.window_save_scheduled.store(false, Ordering::Relaxed);
+        if !state.window_save_pending.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        let snapshot = { state.config.lock().await.clone() };
+        if let Err(error) = state.config_store.save(&snapshot) {
+            eprintln!("[MediaGlass] No se pudo guardar el tamaño de la ventana: {error}");
+        }
+    });
+}
+
+/// Restaura el tamaño lógico guardado (y el estado maximizado) antes de mostrar.
+fn restore_window_state(window: &tauri::WebviewWindow, config: &AppConfig) {
+    let (width, height) = normalize_window_size(config.window_width, config.window_height);
+    let _ = window.set_size(Size::Logical(LogicalSize::new(
+        f64::from(width),
+        f64::from(height),
+    )));
+    if config.window_maximized {
+        let _ = window.maximize();
+    } else {
+        let _ = window.center();
+    }
+}
+
+fn clipboard_menu_label(enabled: bool) -> String {
+    format!(
+        "Monitor de portapapeles ({})",
+        if enabled { "Activado" } else { "Desactivado" }
+    )
+}
+
+fn set_tray_clipboard_label(app: &AppHandle, enabled: bool) {
+    let state = app.state::<AppState>();
+    let guard = state
+        .tray_clipboard_item
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(item) = guard.as_ref() {
+        let _ = item.set_text(clipboard_menu_label(enabled));
+    }
+}
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+fn open_external_url(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut command = Command::new("explorer");
+        command.arg(url);
+        command
+    };
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut command = Command::new("open");
+        command.arg(url);
+        command
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = {
+        let mut command = Command::new("xdg-open");
+        command.arg(url);
+        command
+    };
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("No se pudo abrir el navegador predeterminado: {error}"))
+}
+
+fn is_allowed_external_url(raw: &str) -> bool {
+    let Ok(url) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    host.eq_ignore_ascii_case("github.com")
+        && url
+            .path()
+            .to_ascii_lowercase()
+            .starts_with("/kernel-panic92/mediaglassdownloader")
+}
+
+/// Convierte una etiqueta semver (con o sin prefijo v) en una tupla comparable.
+fn parse_semver(value: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = value.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+']).next().unwrap_or(trimmed);
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+fn is_update_available(current: &str, latest: &str) -> bool {
+    match (parse_semver(current), parse_semver(latest)) {
+        (Some(current), Some(latest)) => latest > current,
+        _ => false,
+    }
+}
+
+fn build_diagnostics_text(
+    config: &AppConfig,
+    yt_dlp_version: Option<&str>,
+    total_tasks: usize,
+) -> String {
+    let os_label = match std::env::consts::OS {
+        "windows" => "Windows",
+        "macos" => "macOS",
+        "linux" => "Linux",
+        other => other,
+    };
+    let yt_dlp_label = yt_dlp_version
+        .map(str::trim)
+        .filter(|version| !version.is_empty())
+        .unwrap_or("No instalado");
+    format!(
+        "MediaGlass v{APP_VERSION}\nSistema: {os_label} ({})\nyt-dlp: {yt_dlp_label}\nPixiv: {}\nX / Twitter: {}\nTareas en cola: {total_tasks}",
+        std::env::consts::ARCH,
+        if config.pixiv_token_for().is_some() {
+            "Sí"
+        } else {
+            "No"
+        },
+        if config.x_session().is_some() {
+            "Sí"
+        } else {
+            "No"
+        },
+    )
+}
+
+fn apply_start_with_windows(enabled: bool) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if enabled {
+            let executable = std::env::current_exe().map_err(|error| {
+                format!(
+                    "No se pudo obtener la ruta de MediaGlass para el inicio automático: {error}"
+                )
+            })?;
+            let command_value = format!("\"{}\" --minimized", executable.display());
+            let output = Command::new("reg")
+                .args([
+                    "add",
+                    STARTUP_RUN_KEY,
+                    "/v",
+                    STARTUP_VALUE_NAME,
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &command_value,
+                    "/f",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|error| format!("No se pudo actualizar el inicio con Windows: {error}"))?;
+            if !output.status.success() {
+                return Err(format!(
+                    "No se pudo activar el inicio con Windows: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+        } else {
+            // Si la entrada no existe, desactivar el inicio con Windows sigue siendo correcto.
+            let _ = Command::new("reg")
+                .args(["delete", STARTUP_RUN_KEY, "/v", STARTUP_VALUE_NAME, "/f"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = enabled;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn open_file_with_system(file: &Path) -> std::io::Result<()> {
+    std::process::Command::new("explorer.exe")
+        .arg(file)
+        .spawn()
+        .map(|_| ())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn open_file_with_system(file: &Path) -> std::io::Result<()> {
+    let command = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(command)
+        .arg(file)
+        .spawn()
+        .map(|_| ())
+}
+
+async fn toggle_queue_from_tray(app: AppHandle) {
+    let state = app.state::<AppState>();
+    let control_snapshot = *state.control_tx.borrow();
+    let running = matches!(control_snapshot, QueueControl::Running);
+    if running {
+        state.control_tx.send_replace(QueueControl::Paused);
+        match state.queue.pause_active().await {
+            Ok(tasks) => emit_queue(&app, &tasks),
+            Err(error) => emit_log(
+                &app,
+                "error",
+                format!("No se pudo guardar la cola: {error}"),
+                None,
+            ),
+        }
+        emit_control_event(&app, QueueControl::Paused);
+        emit_log(
+            &app,
+            "info",
+            "Cola pausada desde la bandeja del sistema.",
+            None,
+        );
+    } else {
+        match state.queue.resume_paused().await {
+            Ok(tasks) => emit_queue(&app, &tasks),
+            Err(error) => emit_log(
+                &app,
+                "error",
+                format!("No se pudo guardar la cola: {error}"),
+                None,
+            ),
+        }
+        state.control_tx.send_replace(QueueControl::Running);
+        emit_control_event(&app, QueueControl::Running);
+        emit_log(
+            &app,
+            "info",
+            "Cola reanudada desde la bandeja del sistema.",
+            None,
+        );
+    }
+}
+
+fn toggle_clipboard_from_tray(app: &AppHandle) {
+    let new_value = {
+        let state = app.state::<AppState>();
+        !state.clipboard_enabled.load(Ordering::Relaxed)
+    };
+    {
+        let state = app.state::<AppState>();
+        state.clipboard_enabled.store(new_value, Ordering::Relaxed);
+    }
+    let app_for_task = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = app_for_task.state::<AppState>();
+        let mut config = state.config.lock().await;
+        let mut updated = config.clone();
+        updated.clipboard_monitor = new_value;
+        if let Err(error) = state.config_store.save(&updated) {
+            state.clipboard_enabled.store(!new_value, Ordering::Relaxed);
+            let safe_error = redact_config_secrets(&error, &updated);
+            drop(config);
+            set_tray_clipboard_label(&app_for_task, !new_value);
+            emit_log(
+                &app_for_task,
+                "error",
+                format!("No se pudo guardar la preferencia del portapapeles: {safe_error}"),
+                None,
+            );
+            return;
+        }
+        *config = updated.clone();
+        drop(config);
+        set_tray_clipboard_label(&app_for_task, new_value);
+        emit_config_updated(&app_for_task, &updated);
+        emit_log(
+            &app_for_task,
+            "info",
+            if new_value {
+                "Monitor de portapapeles activado desde la bandeja del sistema."
+            } else {
+                "Monitor de portapapeles desactivado desde la bandeja del sistema."
+            },
+            None,
+        );
+    });
+}
+
+fn setup_system_tray(app: &tauri::App, clipboard_enabled: bool) -> Result<(), String> {
+    let open_item = MenuItem::with_id(app, TRAY_OPEN_ID, "Abrir MediaGlass", true, None::<&str>)
+        .map_err(|error| format!("No se pudo crear el menú de la bandeja: {error}"))?;
+    let pause_item = MenuItem::with_id(
+        app,
+        TRAY_PAUSE_ID,
+        "Pausar / Reanudar cola",
+        true,
+        None::<&str>,
+    )
+    .map_err(|error| format!("No se pudo crear el menú de la bandeja: {error}"))?;
+    let clipboard_item = MenuItem::with_id(
+        app,
+        TRAY_CLIPBOARD_ID,
+        clipboard_menu_label(clipboard_enabled),
+        true,
+        None::<&str>,
+    )
+    .map_err(|error| format!("No se pudo crear el menú de la bandeja: {error}"))?;
+    let quit_item = MenuItem::with_id(app, TRAY_QUIT_ID, "Salir", true, None::<&str>)
+        .map_err(|error| format!("No se pudo crear el menú de la bandeja: {error}"))?;
+    let separator_one = PredefinedMenuItem::separator(app)
+        .map_err(|error| format!("No se pudo crear el menú de la bandeja: {error}"))?;
+    let separator_two = PredefinedMenuItem::separator(app)
+        .map_err(|error| format!("No se pudo crear el menú de la bandeja: {error}"))?;
+    let menu = Menu::with_items(
+        app,
+        &[
+            &open_item,
+            &pause_item,
+            &separator_one,
+            &clipboard_item,
+            &separator_two,
+            &quit_item,
+        ],
+    )
+    .map_err(|error| format!("No se pudo crear el menú de la bandeja: {error}"))?;
+
+    TrayIconBuilder::with_id("mediaglass-tray")
+        .icon(
+            app.default_window_icon()
+                .cloned()
+                .ok_or("No se encontró el ícono de la aplicación para la bandeja")?,
+        )
+        .tooltip("MediaGlass")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            TRAY_OPEN_ID => show_main_window(app),
+            TRAY_PAUSE_ID => {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    toggle_queue_from_tray(app).await;
+                });
+            }
+            TRAY_CLIPBOARD_ID => toggle_clipboard_from_tray(app),
+            TRAY_QUIT_ID => {
+                let state = app.state::<AppState>();
+                state.exit_requested.store(true, Ordering::Relaxed);
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        })
+        .build(app)
+        .map_err(|error| format!("No se pudo crear el ícono de la bandeja: {error}"))?;
+
+    let state = app.state::<AppState>();
+    *state
+        .tray_clipboard_item
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(clipboard_item);
+    Ok(())
+}
+
+fn start_clipboard_monitor(app: AppHandle) {
+    std::thread::spawn(move || {
+        let mut deduper = ClipboardUrlDeduper::new();
+        let mut clipboard: Option<arboard::Clipboard> = None;
+        loop {
+            std::thread::sleep(Duration::from_millis(800));
+            let enabled = {
+                let state = app.state::<AppState>();
+                state.clipboard_enabled.load(Ordering::Relaxed)
+            };
+            if !enabled {
+                continue;
+            }
+            if clipboard.is_none() {
+                clipboard = arboard::Clipboard::new().ok();
+            }
+            let Some(board) = clipboard.as_mut() else {
+                continue;
+            };
+            let Ok(text) = board.get_text() else {
+                continue;
+            };
+            let detected = {
+                let state = app.state::<AppState>();
+                deduper.observe(&text, |candidate| {
+                    state.registry.provider_for(candidate).is_some()
+                })
+            };
+            let Some(url) = detected else {
+                continue;
+            };
+            let platform = {
+                let state = app.state::<AppState>();
+                state
+                    .registry
+                    .detect(&url)
+                    .unwrap_or("Desconocida")
+                    .to_string()
+            };
+            let auto_enqueue = {
+                let state = app.state::<AppState>();
+                state.clipboard_auto_enqueue.load(Ordering::Relaxed)
+            };
+            if auto_enqueue {
+                emit_log(
+                    &app,
+                    "info",
+                    format!(
+                        "Enlace detectado en el portapapeles ({platform}): {url}. Enviando al Capturador..."
+                    ),
+                    None,
+                );
+
+                let task_app = app.clone();
+                let task_url = url.clone();
+                let task_platform = platform.clone();
+                tauri::async_runtime::spawn(async move {
+                    let result = {
+                        let state = task_app.state::<AppState>();
+                        capture_url_to_linkgrabber(&task_app, state.inner(), &task_url, None).await
+                    };
+                    match result {
+                        Ok(package) => {
+                            let full_notice = format!(
+                                "MediaGlass — Enlace capturado ({}): listo en el Capturador",
+                                package.platform
+                            );
+                            let notifications_enabled = {
+                                let state = task_app.state::<AppState>();
+                                state.notifications_enabled.load(Ordering::Relaxed)
+                            };
+                            if notifications_enabled {
+                                show_native_notification(
+                                    &task_app,
+                                    &format!(
+                                        "MediaGlass — Enlace capturado ({})",
+                                        package.platform
+                                    ),
+                                    "listo en el Capturador",
+                                );
+                            }
+                            emit_log(&task_app, "info", full_notice.clone(), None);
+                            let _ = task_app.emit(
+                                EVENT_LINKGRABBER_CAPTURE_RESULT,
+                                ClipboardAutoEnqueueEvent {
+                                    success: true,
+                                    message: format!(
+                                        "Enlace capturado ({}): listo en el Capturador.",
+                                        package.platform
+                                    ),
+                                    platform: package.platform.clone(),
+                                },
+                            );
+                        }
+                        Err(error) => {
+                            let message = format!("No se pudo capturar el enlace: {error}");
+                            emit_log(
+                                &task_app,
+                                "warn",
+                                format!("Portapapeles ({task_platform}): {message}"),
+                                None,
+                            );
+                            let _ = task_app.emit(
+                                EVENT_LINKGRABBER_CAPTURE_RESULT,
+                                ClipboardAutoEnqueueEvent {
+                                    success: false,
+                                    message,
+                                    platform: task_platform.clone(),
+                                },
+                            );
+                        }
+                    }
+                });
+            } else {
+                let _ = app.emit(
+                    EVENT_CLIPBOARD_URL_DETECTED,
+                    ClipboardUrlEvent {
+                        url: url.clone(),
+                        platform: platform.clone(),
+                    },
+                );
+                emit_log(
+                    &app,
+                    "info",
+                    format!("Enlace detectado en el portapapeles ({platform}): {url}"),
+                    None,
+                );
+            }
+        }
+    });
+}
+
+/// Toma el canal de resultado una sola vez (inicio de sesión o cierre de ventana).
+fn take_login_signal(slot: &LoginSignalSlot) -> Option<oneshot::Sender<LoginSignal>> {
+    slot.lock().ok().and_then(|mut guard| guard.take())
+}
+
+/// Cierra la ventana de inicio de sesión si todavía sigue abierta.
+fn close_login_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window(PIXIV_LOGIN_LABEL) {
+        let _ = window.close();
+    }
+}
+
+/// Cierra la ventana de inicio de sesión de X si sigue abierta.
+fn close_x_login_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window(X_LOGIN_LABEL) {
+        let _ = window.close();
+    }
+}
+
+/// Valida y normaliza cookies de X introducidas manualmente.
+fn normalize_manual_x_cookies(auth_token: &str, ct0: &str) -> Result<XSession, String> {
+    let auth_token = auth_token.trim();
+    let ct0 = ct0.trim();
+    if auth_token.is_empty() || ct0.is_empty() {
+        return Err("Pega auth_token y ct0 para guardar la sesión de X.".to_string());
+    }
+    let is_valid_cookie_value = |value: &str| {
+        value
+            .chars()
+            .all(|ch| !ch.is_control() && !ch.is_whitespace() && ch != ';' && ch != ',')
+    };
+    if !is_valid_cookie_value(auth_token) || !is_valid_cookie_value(ct0) {
+        return Err("Las cookies de X contienen caracteres no válidos.".to_string());
+    }
+    Ok(XSession {
+        auth_token: auth_token.to_string(),
+        ct0: ct0.to_string(),
+    })
+}
+
+fn is_x_home_url(url: &Url) -> bool {
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    let valid_host = matches!(
+        host.as_str(),
+        "x.com"
+            | "www.x.com"
+            | "mobile.x.com"
+            | "twitter.com"
+            | "www.twitter.com"
+            | "mobile.twitter.com"
+    );
+    valid_host && (url.path() == "/home" || url.path().starts_with("/home/"))
+}
+
+/// Extrae auth_token y ct0 de las cookies de x.com / twitter.com.
+fn extract_x_session_cookies(
+    cookies: &[tauri::webview::Cookie<'static>],
+) -> Option<(String, String)> {
+    let mut auth_token: Option<(u8, String)> = None;
+    let mut ct0: Option<(u8, String)> = None;
+
+    for cookie in cookies {
+        let domain = cookie
+            .domain()
+            .unwrap_or("")
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        let priority = if domain == "x.com" || domain.ends_with(".x.com") {
+            2
+        } else if domain == "twitter.com" || domain.ends_with(".twitter.com") {
+            1
+        } else {
+            continue;
+        };
+
+        let value = cookie.value().trim();
+        if value.is_empty() {
+            continue;
+        }
+        let slot = match cookie.name() {
+            "auth_token" => &mut auth_token,
+            "ct0" => &mut ct0,
+            _ => continue,
+        };
+        if slot.as_ref().is_none_or(|(best, _)| priority > *best) {
+            *slot = Some((priority, value.to_string()));
+        }
+    }
+
+    Some((auth_token?.1, ct0?.1))
+}
+
+/// Extrae auth_token y ct0 de un cookies.txt en formato Netscape.
+///
+/// Acepta líneas de .x.com y .twitter.com, incluyendo el prefijo #HttpOnly_.
+fn parse_netscape_x_cookies(content: &str) -> Result<XSession, String> {
+    let mut auth_token: Option<(u8, String)> = None;
+    let mut ct0: Option<(u8, String)> = None;
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let line = if let Some(rest) = line.strip_prefix("#HttpOnly_") {
+            rest
+        } else if line.starts_with('#') {
+            continue;
+        } else {
+            line
+        };
+        let fields: Vec<&str> = if line.contains('\t') {
+            line.split('\t').collect()
+        } else {
+            line.split_whitespace().collect()
+        };
+        if fields.len() < 7 {
+            continue;
+        }
+        let domain = fields[0]
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase();
+        let priority = if domain == "x.com" || domain.ends_with(".x.com") {
+            2u8
+        } else if domain == "twitter.com" || domain.ends_with(".twitter.com") {
+            1u8
+        } else {
+            continue;
+        };
+        let name = fields[5].trim();
+        let value = fields[6].trim();
+        if value.is_empty() {
+            continue;
+        }
+        let slot = match name {
+            "auth_token" => &mut auth_token,
+            "ct0" => &mut ct0,
+            _ => continue,
+        };
+        if slot.as_ref().is_none_or(|(best, _)| priority >= *best) {
+            *slot = Some((priority, value.to_string()));
+        }
+    }
+
+    let auth_token = auth_token.map(|(_, value)| value).ok_or_else(|| {
+        "No se encontró auth_token de x.com o twitter.com en cookies.txt.".to_string()
+    })?;
+    let ct0 = ct0
+        .map(|(_, value)| value)
+        .ok_or_else(|| "No se encontró ct0 de x.com o twitter.com en cookies.txt.".to_string())?;
+    normalize_manual_x_cookies(&auth_token, &ct0)
+}
+
+fn build_pixiv_oauth_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+/// Configuración expuesta al frontend. El refresh_token nunca se envía.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PublicConfig {
+    download_dir: String,
+    has_pixiv_token: bool,
+    has_x_session: bool,
+    max_concurrent_downloads: u8,
+    speed_limit_kbps: Option<u64>,
+    organize_by_platform: bool,
+    minimize_to_tray: bool,
+    clipboard_monitor: bool,
+    clipboard_auto_enqueue: bool,
+    notifications_enabled: bool,
+    default_youtube_quality: String,
+    youtube_cookies_browser: Option<String>,
+    start_with_windows: bool,
+    window_width: u32,
+    window_height: u32,
+    window_maximized: bool,
+}
+
+impl PublicConfig {
+    fn from_config(config: &AppConfig) -> Self {
+        Self {
+            download_dir: config.download_dir.clone(),
+            has_pixiv_token: config.pixiv_token_for().is_some(),
+            has_x_session: config.x_session().is_some(),
+            max_concurrent_downloads: normalize_max_concurrent(config.max_concurrent_downloads),
+            speed_limit_kbps: normalize_speed_limit(config.speed_limit_kbps),
+            organize_by_platform: config.organize_by_platform,
+            minimize_to_tray: config.minimize_to_tray,
+            clipboard_monitor: config.clipboard_monitor,
+            clipboard_auto_enqueue: config.clipboard_auto_enqueue,
+            notifications_enabled: config.notifications_enabled,
+            default_youtube_quality: normalize_default_youtube_quality(
+                &config.default_youtube_quality,
+            ),
+            youtube_cookies_browser: config.youtube_cookies_browser.clone(),
+            start_with_windows: config.start_with_windows,
+            window_width: normalize_window_size(config.window_width, config.window_height).0,
+            window_height: normalize_window_size(config.window_width, config.window_height).1,
+            window_maximized: config.window_maximized,
+        }
+    }
+}
+
+/// Estado inicial que consume la interfaz al arrancar.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InitialState {
+    config: PublicConfig,
+    tasks: Vec<DownloadTask>,
+    link_packages: Vec<LinkPackage>,
+    control: QueueControl,
+}
+
+/// Sustituye cualquier aparición del refresh_token antes de registrar o
+/// devolver un error al frontend.
+fn redact_secret(message: &str, secret: Option<&str>) -> String {
+    match secret.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(secret) => message.replace(secret, "[redactado]"),
+        None => message.to_string(),
+    }
+}
+
+#[cfg(target_os = "windows")]
+/// Redacta todas las credenciales locales (Pixiv y X) de un mensaje.
+fn redact_config_secrets(message: &str, config: &AppConfig) -> String {
+    let mut redacted = redact_secret(message, config.pixiv_token_for());
+    redacted = redact_secret(&redacted, config.x_auth_token.as_deref());
+    redacted = redact_secret(&redacted, config.x_ct0.as_deref());
+    redacted
+}
+
+fn acrylic_tint(dark: bool) -> (u8, u8, u8, u8) {
+    if dark {
+        (20, 26, 42, 140)
+    } else {
+        (244, 247, 255, 178)
+    }
+}
+
+/// Aplica Mica (Windows 11) con Acrylic como respaldo (Windows 10).
+#[cfg(target_os = "windows")]
+fn apply_window_effect(window: &tauri::WebviewWindow, dark: bool) {
+    use window_vibrancy::{apply_acrylic, apply_mica};
+
+    if apply_mica(window, Some(dark)).is_err() {
+        let _ = apply_acrylic(window, Some(acrylic_tint(dark)));
+    }
+}
+
+/// Carga la cola; si queue.json está corrupto lo respalda y empieza vacío.
+fn load_queue_or_recover(queue_path: &Path) -> Result<QueueManager, String> {
+    match QueueManager::load(QueueStore::new(queue_path)) {
+        Ok(queue) => Ok(queue),
+        Err(error) => {
+            eprintln!(
+                "[MediaGlass] No se pudo cargar '{}': {error}. Se respaldará el archivo y se iniciará una cola vacía.",
+                queue_path.display()
+            );
+            if queue_path.exists() {
+                let backup =
+                    queue_path.with_file_name(format!("queue.corrupt-{}.json", now_unix_secs()));
+                match std::fs::rename(queue_path, &backup) {
+                    Ok(()) => eprintln!(
+                        "[MediaGlass] Respaldo de la cola corrupta creado en '{}'.",
+                        backup.display()
+                    ),
+                    Err(rename_error) => {
+                        eprintln!("[MediaGlass] No se pudo respaldar queue.json: {rename_error}")
+                    }
+                }
+            }
+            Ok(QueueManager::empty(QueueStore::new(queue_path)))
+        }
+    }
+}
+
+#[tauri::command]
+async fn get_initial_state(state: State<'_, AppState>) -> Result<InitialState, String> {
+    let public_config = {
+        let config = state.config.lock().await;
+        PublicConfig::from_config(&config)
+    };
+    let tasks = state.queue.snapshot().await;
+    let link_packages = state.linkgrabber.snapshot().await;
+    let control = *state.control_tx.borrow();
+    Ok(InitialState {
+        config: public_config,
+        tasks,
+        link_packages,
+        control,
+    })
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn save_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    download_dir: String,
+    refresh_token: Option<String>,
+    clear_refresh_token: Option<bool>,
+    max_concurrent_downloads: Option<u8>,
+    speed_limit_kbps: Option<u64>,
+    organize_by_platform: Option<bool>,
+    minimize_to_tray: Option<bool>,
+    clipboard_monitor: Option<bool>,
+    clipboard_auto_enqueue: Option<bool>,
+    notifications_enabled: Option<bool>,
+    default_youtube_quality: Option<String>,
+    start_with_windows: Option<bool>,
+) -> Result<PublicConfig, String> {
+    let dir = download_dir.trim();
+    if dir.is_empty() {
+        return Err("Selecciona una carpeta de destino válida.".to_string());
+    }
+
+    let directory = Path::new(dir);
+    if directory.exists() {
+        if !directory.is_dir() {
+            return Err("La ruta de destino existe y no es una carpeta.".to_string());
+        }
+    } else {
+        std::fs::create_dir_all(directory).map_err(|error| {
+            format!("No se pudo crear la carpeta de destino seleccionada: {error}")
+        })?;
+    }
+
+    let mut config = state.config.lock().await;
+    let mut updated = config.clone();
+    updated.download_dir = directory.to_string_lossy().into_owned();
+
+    if clear_refresh_token == Some(true) {
+        updated.pixiv_refresh_token.clear();
+    } else if let Some(token) = refresh_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    {
+        updated.pixiv_refresh_token = token.to_string();
+    }
+
+    if let Some(value) = max_concurrent_downloads {
+        updated.max_concurrent_downloads = normalize_max_concurrent(value);
+    }
+    if let Some(value) = speed_limit_kbps {
+        updated.speed_limit_kbps = normalize_speed_limit(Some(value));
+    }
+    if let Some(value) = organize_by_platform {
+        updated.organize_by_platform = value;
+    }
+    if let Some(value) = minimize_to_tray {
+        updated.minimize_to_tray = value;
+    }
+    if let Some(value) = clipboard_monitor {
+        updated.clipboard_monitor = value;
+    }
+    if let Some(value) = clipboard_auto_enqueue {
+        updated.clipboard_auto_enqueue = value;
+    }
+    if let Some(value) = notifications_enabled {
+        updated.notifications_enabled = value;
+    }
+    if let Some(value) = default_youtube_quality {
+        updated.default_youtube_quality = normalize_default_youtube_quality(&value);
+    }
+    if let Some(value) = start_with_windows {
+        apply_start_with_windows(value)?;
+        updated.start_with_windows = value;
+    }
+
+    state.config_store.save(&updated).map_err(|error| {
+        let safe_error = redact_config_secrets(&error, &updated);
+        emit_log(
+            &app,
+            "error",
+            format!("No se pudo guardar la configuración local: {safe_error}"),
+            None,
+        );
+        safe_error
+    })?;
+    *config = updated.clone();
+    let public_config = PublicConfig::from_config(&config);
+    drop(config);
+    sync_runtime_preferences(&app, &state, &updated);
+    emit_config_updated(&app, &updated);
+    emit_log(&app, "info", "Configuración guardada.", None);
+    Ok(public_config)
+}
+
+#[tauri::command]
+async fn pick_folder() -> Result<Option<String>, String> {
+    let selected = tauri::async_runtime::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .set_title("Selecciona la carpeta de destino")
+            .pick_folder()
+    })
+    .await
+    .map_err(|error| format!("No se pudo abrir el selector de carpetas: {error}"))?;
+
+    Ok(selected.map(|path| path.to_string_lossy().into_owned()))
+}
+
+#[tauri::command]
+fn detect_platform(state: State<'_, AppState>, url: String) -> Option<String> {
+    state.registry.detect(url.trim()).map(str::to_string)
+}
+
+/// Extrae URLs HTTP/HTTPS de un pegado masivo (una por línea).
+fn parse_bulk_urls(text: &str) -> Vec<String> {
+    text.lines()
+        .map(|line| line.trim().trim_start_matches('\u{feff}'))
+        .filter(|line| {
+            let lower = line.to_ascii_lowercase();
+            !line.is_empty()
+                && !line.starts_with('#')
+                && (lower.starts_with("http://") || lower.starts_with("https://"))
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct BulkEnqueueResult {
+    added: usize,
+    urls_added: usize,
+    failed: usize,
+}
+
+async fn resolve_url_tasks(
+    app: &AppHandle,
+    state: &AppState,
+    url: &str,
+    quality: Option<String>,
+) -> Result<(AppConfig, String, Vec<DownloadTask>), String> {
+    let config_snapshot = state.config.lock().await.clone();
+    let download_dir = config_snapshot.download_dir.clone();
+    let token = config_snapshot.pixiv_token_for().map(str::to_string);
+    let x_session = config_snapshot.x_session();
+    if download_dir.trim().is_empty() {
+        return Err("Selecciona una carpeta de destino en Configuración.".to_string());
+    }
+
+    let youtube_quality = quality.unwrap_or_else(|| {
+        normalize_default_youtube_quality(&config_snapshot.default_youtube_quality)
+    });
+    let context = ResolveContext {
+        app: app.clone(),
+        youtube_quality: Some(youtube_quality),
+        youtube_cookies_browser: config_snapshot.youtube_cookies_browser.clone(),
+    };
+    let mut tasks = match state
+        .registry
+        .resolve_with_context(
+            url,
+            &download_dir,
+            token.as_deref(),
+            x_session.as_ref(),
+            &context,
+        )
+        .await
+    {
+        Ok(tasks) => tasks,
+        Err(error) => {
+            let safe_error = redact_config_secrets(&error, &config_snapshot);
+            emit_log(
+                app,
+                "error",
+                format!("No se pudo resolver la URL: {safe_error}"),
+                None,
+            );
+            return Err(safe_error);
+        }
+    };
+    if tasks.is_empty() {
+        return Err("El enlace no produjo ninguna descarga.".to_string());
+    }
+    organize_tasks_by_platform(
+        &mut tasks,
+        &download_dir,
+        config_snapshot.organize_by_platform,
+    );
+    Ok((config_snapshot, download_dir, tasks))
+}
+
+async fn enqueue_url_internal(
+    app: &AppHandle,
+    state: &AppState,
+    url: &str,
+    quality: Option<String>,
+) -> Result<usize, String> {
+    let url = url.trim().to_string();
+    if url.is_empty() {
+        return Err(
+            "Pega un enlace de Pixiv, X, YouTube o un archivo directo antes de agregar la descarga."
+                .to_string(),
+        );
+    }
+    let (config_snapshot, _download_dir, tasks) =
+        resolve_url_tasks(app, state, &url, quality).await?;
+    let provider = tasks[0].provider.clone();
+    let added = match state.queue.add_tasks(tasks).await {
+        Ok(added) => added,
+        Err(error) => {
+            let safe_error = redact_config_secrets(&error, &config_snapshot);
+            emit_log(
+                app,
+                "error",
+                format!("No se pudo guardar la cola: {safe_error}"),
+                None,
+            );
+            return Err(safe_error);
+        }
+    };
+
+    let snapshot = state.queue.snapshot().await;
+    emit_queue(app, &snapshot);
+    let noun = if added.len() == 1 {
+        "tarea agregada"
+    } else {
+        "tareas agregadas"
+    };
+    emit_log(
+        app,
+        "info",
+        format!("{} {noun} a la cola ({provider}).", added.len()),
+        None,
+    );
+    Ok(added.len())
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LinkGrabberUpdatedEvent {
+    packages: Vec<LinkPackage>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct BulkCaptureResult {
+    packages: usize,
+    failed: usize,
+}
+
+fn emit_linkgrabber_updated(app: &AppHandle, packages: &[LinkPackage]) {
+    let _ = app.emit(
+        EVENT_LINKGRABBER_UPDATED,
+        LinkGrabberUpdatedEvent {
+            packages: packages.to_vec(),
+        },
+    );
+}
+
+async fn capture_url_to_linkgrabber(
+    app: &AppHandle,
+    state: &AppState,
+    url: &str,
+    quality: Option<String>,
+) -> Result<LinkPackage, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("El enlace está vacío.".to_string());
+    }
+    let requested_quality = quality.clone();
+    let (config_snapshot, download_dir, tasks) =
+        resolve_url_tasks(app, state, trimmed, quality).await?;
+    let platform = tasks[0].provider.clone();
+    let quality_value = if is_ytdlp_platform(&platform) {
+        Some(
+            requested_quality
+                .as_deref()
+                .map(normalize_default_youtube_quality)
+                .unwrap_or_else(|| {
+                    normalize_default_youtube_quality(&config_snapshot.default_youtube_quality)
+                }),
+        )
+    } else {
+        None
+    };
+    let title = tasks
+        .iter()
+        .find_map(|task| {
+            let title = task.group_title.trim();
+            (!title.is_empty()).then(|| title.to_string())
+        })
+        .or_else(|| tasks.first().map(|task| task.title.clone()))
+        .unwrap_or_else(|| platform.clone());
+    let package = LinkPackage::new(
+        trimmed.to_string(),
+        platform.clone(),
+        title.clone(),
+        download_dir,
+        quality_value,
+        tasks,
+    );
+    let packages = state
+        .linkgrabber
+        .add_package(package.clone())
+        .await
+        .map_err(|error| redact_config_secrets(&error, &config_snapshot))?;
+    emit_linkgrabber_updated(app, &packages);
+    emit_log(
+        app,
+        "info",
+        format!("Enlace capturado en el Capturador ({platform}): {title}"),
+        None,
+    );
+    Ok(package)
+}
+
+#[tauri::command]
+async fn capture_urls(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    text: String,
+    quality: Option<String>,
+) -> Result<BulkCaptureResult, String> {
+    let urls = parse_bulk_urls(&text);
+    if urls.is_empty() {
+        return Err("No hay enlaces HTTP/HTTPS válidos en el texto.".to_string());
+    }
+    let mut packages = 0usize;
+    let mut failed = 0usize;
+    for url in urls {
+        match capture_url_to_linkgrabber(&app, state.inner(), &url, quality.clone()).await {
+            Ok(_) => packages += 1,
+            Err(error) => {
+                failed += 1;
+                emit_log(
+                    &app,
+                    "warn",
+                    format!("No se pudo capturar el enlace: {error}"),
+                    None,
+                );
+            }
+        }
+    }
+    Ok(BulkCaptureResult { packages, failed })
+}
+
+#[tauri::command]
+async fn update_linkgrabber_package(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    package_id: String,
+    title: Option<String>,
+    dest_dir: Option<String>,
+    quality: Option<String>,
+) -> Result<Vec<LinkPackage>, String> {
+    if let Some(directory) = dest_dir.as_deref().map(str::trim) {
+        if directory.is_empty() {
+            return Err("Selecciona una carpeta de destino válida.".to_string());
+        }
+        let path = Path::new(directory);
+        if path.exists() {
+            if !path.is_dir() {
+                return Err("La ruta de destino existe y no es una carpeta.".to_string());
+            }
+        } else {
+            std::fs::create_dir_all(path).map_err(|error| {
+                format!("No se pudo crear la carpeta de destino seleccionada: {error}")
+            })?;
+        }
+    }
+    let packages = state
+        .linkgrabber
+        .update_package(
+            package_id.trim(),
+            title.as_deref(),
+            dest_dir.as_deref().map(str::trim),
+            quality.as_deref(),
+        )
+        .await?;
+    emit_linkgrabber_updated(&app, &packages);
+    Ok(packages)
+}
+
+#[tauri::command]
+async fn remove_linkgrabber_package(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    package_id: String,
+) -> Result<Vec<LinkPackage>, String> {
+    let packages = state.linkgrabber.remove_package(package_id.trim()).await?;
+    emit_linkgrabber_updated(&app, &packages);
+    Ok(packages)
+}
+
+#[tauri::command]
+async fn remove_linkgrabber_task(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    package_id: String,
+    task_id: String,
+) -> Result<Vec<LinkPackage>, String> {
+    let packages = state
+        .linkgrabber
+        .remove_task(package_id.trim(), task_id.trim())
+        .await?;
+    emit_linkgrabber_updated(&app, &packages);
+    Ok(packages)
+}
+
+#[tauri::command]
+async fn clear_linkgrabber(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<LinkPackage>, String> {
+    let packages = state.linkgrabber.clear().await?;
+    emit_linkgrabber_updated(&app, &packages);
+    emit_log(&app, "info", "Capturador limpiado.", None);
+    Ok(packages)
+}
+
+#[tauri::command]
+async fn start_linkgrabber_package(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    package_id: String,
+) -> Result<usize, String> {
+    let Some(package) = state.linkgrabber.take_package(package_id.trim()).await? else {
+        return Err("El paquete ya no existe en el Capturador.".to_string());
+    };
+    let package_title = package.title.clone();
+    let added = match state.queue.add_tasks(package.tasks.clone()).await {
+        Ok(added) => added,
+        Err(error) => {
+            let _ = state.linkgrabber.add_package(package).await;
+            emit_log(
+                &app,
+                "error",
+                format!("No se pudo mover el paquete a Descargas: {error}"),
+                None,
+            );
+            return Err(error);
+        }
+    };
+    let queue_snapshot = state.queue.snapshot().await;
+    emit_queue(&app, &queue_snapshot);
+    let packages = state.linkgrabber.snapshot().await;
+    emit_linkgrabber_updated(&app, &packages);
+    emit_log(
+        &app,
+        "info",
+        format!(
+            "Paquete iniciado: {package_title} ({} archivos).",
+            added.len()
+        ),
+        None,
+    );
+    Ok(added.len())
+}
+
+#[tauri::command]
+async fn start_all_linkgrabber(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<usize, String> {
+    let packages = state.linkgrabber.take_all().await?;
+    if packages.is_empty() {
+        return Ok(0);
+    }
+    let mut all_tasks = Vec::new();
+    for package in &packages {
+        all_tasks.extend(package.tasks.iter().cloned());
+    }
+    let added = match state.queue.add_tasks(all_tasks).await {
+        Ok(added) => added,
+        Err(error) => {
+            for package in packages {
+                let _ = state.linkgrabber.add_package(package).await;
+            }
+            emit_log(
+                &app,
+                "error",
+                format!("No se pudieron mover los paquetes a Descargas: {error}"),
+                None,
+            );
+            return Err(error);
+        }
+    };
+    let queue_snapshot = state.queue.snapshot().await;
+    emit_queue(&app, &queue_snapshot);
+    let remaining = state.linkgrabber.snapshot().await;
+    emit_linkgrabber_updated(&app, &remaining);
+    emit_log(
+        &app,
+        "info",
+        format!("{} descargas movidas a Descargas.", added.len()),
+        None,
+    );
+    Ok(added.len())
+}
+
+#[tauri::command]
+async fn enqueue_url(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    url: String,
+    quality: Option<String>,
+) -> Result<usize, String> {
+    enqueue_url_internal(&app, state.inner(), &url, quality).await
+}
+
+#[tauri::command]
+async fn enqueue_urls(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    text: String,
+    quality: Option<String>,
+) -> Result<BulkEnqueueResult, String> {
+    let urls = parse_bulk_urls(&text);
+    if urls.is_empty() {
+        return Err("No hay enlaces HTTP/HTTPS válidos en el texto.".to_string());
+    }
+    let mut added = 0usize;
+    let mut urls_added = 0usize;
+    let mut failed = 0usize;
+    for url in urls {
+        match enqueue_url_internal(&app, state.inner(), &url, quality.clone()).await {
+            Ok(count) if count > 0 => {
+                added += count;
+                urls_added += 1;
+            }
+            Ok(_) => {
+                failed += 1;
+            }
+            Err(error) => {
+                failed += 1;
+                emit_log(&app, "warn", format!("Enlace omitido: {error}"), None);
+            }
+        }
+    }
+    Ok(BulkEnqueueResult {
+        added,
+        urls_added,
+        failed,
+    })
+}
+
+#[tauri::command]
+async fn pause_queue(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<DownloadTask>, String> {
+    // El watch se actualiza primero para que el motor deje de tomar tareas.
+    state.control_tx.send_replace(QueueControl::Paused);
+    let tasks = state.queue.pause_active().await.map_err(|error| {
+        emit_log(
+            &app,
+            "error",
+            format!("No se pudo guardar la cola: {error}"),
+            None,
+        );
+        error
+    })?;
+    emit_queue(&app, &tasks);
+    emit_log(
+        &app,
+        "info",
+        "Cola pausada. Las descargas activas se detienen entre bloques.",
+        None,
+    );
+    Ok(tasks)
+}
+
+#[tauri::command]
+async fn resume_queue(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<DownloadTask>, String> {
+    let tasks = state.queue.resume_paused().await.map_err(|error| {
+        emit_log(
+            &app,
+            "error",
+            format!("No se pudo guardar la cola: {error}"),
+            None,
+        );
+        error
+    })?;
+    emit_queue(&app, &tasks);
+    state.control_tx.send_replace(QueueControl::Running);
+    emit_log(&app, "info", "Cola reanudada.", None);
+    Ok(tasks)
+}
+
+#[tauri::command]
+async fn retry_failed(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<DownloadTask>, String> {
+    let failed_count = state
+        .queue
+        .snapshot()
+        .await
+        .iter()
+        .filter(|task| task.status.is_failed())
+        .count();
+    let tasks = state.queue.retry_failed().await.map_err(|error| {
+        emit_log(
+            &app,
+            "error",
+            format!("No se pudo guardar la cola: {error}"),
+            None,
+        );
+        error
+    })?;
+    emit_queue(&app, &tasks);
+    if failed_count > 0 {
+        let noun = if failed_count == 1 {
+            "tarea fallida devuelta"
+        } else {
+            "tareas fallidas devueltas"
+        };
+        emit_log(
+            &app,
+            "info",
+            format!("{failed_count} {noun} a la cola."),
+            None,
+        );
+    }
+    Ok(tasks)
+}
+
+#[tauri::command]
+async fn clear_completed(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<DownloadTask>, String> {
+    let completed_count = state
+        .queue
+        .snapshot()
+        .await
+        .iter()
+        .filter(|task| matches!(task.status, TaskStatus::Completed))
+        .count();
+    let tasks = state.queue.clear_completed().await.map_err(|error| {
+        emit_log(
+            &app,
+            "error",
+            format!("No se pudo guardar la cola: {error}"),
+            None,
+        );
+        error
+    })?;
+    emit_queue(&app, &tasks);
+    if completed_count > 0 {
+        let noun = if completed_count == 1 {
+            "tarea completada eliminada"
+        } else {
+            "tareas completadas eliminadas"
+        };
+        emit_log(
+            &app,
+            "info",
+            format!("{completed_count} {noun} de la cola."),
+            None,
+        );
+    }
+    Ok(tasks)
+}
+
+/// Pausa solo las tareas seleccionadas sin detener el resto de la cola.
+#[tauri::command]
+async fn pause_tasks(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+) -> Result<Vec<DownloadTask>, String> {
+    let tasks = state.queue.pause_tasks(&ids).await.map_err(|error| {
+        emit_log(
+            &app,
+            "error",
+            format!("No se pudo guardar la cola: {error}"),
+            None,
+        );
+        error
+    })?;
+    emit_queue(&app, &tasks);
+    if !ids.is_empty() {
+        emit_log(
+            &app,
+            "info",
+            format!(
+                "Pausa solicitada para {} {} seleccionada(s).",
+                ids.len(),
+                if ids.len() == 1 { "tarea" } else { "tareas" }
+            ),
+            None,
+        );
+    }
+    Ok(tasks)
+}
+
+/// Reanuda las pausadas seleccionadas y reintenta las fallidas seleccionadas.
+#[tauri::command]
+async fn resume_tasks(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+) -> Result<Vec<DownloadTask>, String> {
+    let tasks = state.queue.resume_tasks(&ids).await.map_err(|error| {
+        emit_log(
+            &app,
+            "error",
+            format!("No se pudo guardar la cola: {error}"),
+            None,
+        );
+        error
+    })?;
+    state.control_tx.send_replace(QueueControl::Running);
+    emit_control_event(&app, QueueControl::Running);
+    emit_queue(&app, &tasks);
+    if !ids.is_empty() {
+        emit_log(
+            &app,
+            "info",
+            format!(
+                "{} {} seleccionada(s) devuelta(s) a la cola.",
+                ids.len(),
+                if ids.len() == 1 { "tarea" } else { "tareas" }
+            ),
+            None,
+        );
+    }
+    Ok(tasks)
+}
+
+/// Cancela las tareas seleccionadas activas o en cola y las deja pausadas.
+#[tauri::command]
+async fn cancel_tasks(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+) -> Result<Vec<DownloadTask>, String> {
+    let tasks = state.queue.cancel_tasks(&ids).await.map_err(|error| {
+        emit_log(
+            &app,
+            "error",
+            format!("No se pudo guardar la cola: {error}"),
+            None,
+        );
+        error
+    })?;
+    emit_queue(&app, &tasks);
+    if !ids.is_empty() {
+        emit_log(
+            &app,
+            "info",
+            format!(
+                "Cancelación solicitada para {} {} seleccionada(s).",
+                ids.len(),
+                if ids.len() == 1 { "tarea" } else { "tareas" }
+            ),
+            None,
+        );
+    }
+    Ok(tasks)
+}
+
+/// Detiene todas las descargas activas y en cola, dejándolas pausadas.
+#[tauri::command]
+async fn stop_queue(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Vec<DownloadTask>, String> {
+    // Primero se pausa el motor para que no reclame tareas nuevas.
+    state.control_tx.send_replace(QueueControl::Paused);
+    emit_control_event(&app, QueueControl::Paused);
+    let tasks = state.queue.stop_all().await.map_err(|error| {
+        emit_log(
+            &app,
+            "error",
+            format!("No se pudo guardar la cola: {error}"),
+            None,
+        );
+        error
+    })?;
+    emit_queue(&app, &tasks);
+    emit_log(
+        &app,
+        "info",
+        "Descargas detenidas. Puedes reanudarlas cuando quieras.",
+        None,
+    );
+    Ok(tasks)
+}
+
+/// Abre una carpeta existente en el Explorador de Windows.
+#[tauri::command]
+fn open_folder(path: String) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("La ruta de la carpeta está vacía.".to_string());
+    }
+    let folder = Path::new(trimmed);
+    if !folder.is_dir() {
+        return Err("La carpeta del lote no existe o aún no se ha creado.".to_string());
+    }
+    let absolute = std::path::absolute(folder).unwrap_or_else(|_| folder.to_path_buf());
+    open_folder_with_system(&absolute)
+        .map_err(|error| format!("No se pudo abrir la carpeta en el Explorador: {error}"))
+}
+
+#[cfg(target_os = "windows")]
+fn open_folder_with_system(folder: &Path) -> std::io::Result<()> {
+    // explorer.exe devuelve códigos de salida distintos de 0 incluso cuando
+    // abre la carpeta correctamente; basta con que el proceso se lance.
+    std::process::Command::new("explorer.exe")
+        .arg(folder)
+        .spawn()
+        .map(|_| ())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn open_folder_with_system(folder: &Path) -> std::io::Result<()> {
+    let command = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(command)
+        .arg(folder)
+        .spawn()
+        .map(|_| ())
+}
+
+/// Quita de la cola las tareas indicadas y, si se pide, sus archivos del disco.
+#[tauri::command]
+async fn remove_tasks(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+    delete_from_disk: bool,
+) -> Result<usize, String> {
+    let removed = state
+        .queue
+        .remove_tasks(&ids, delete_from_disk)
+        .await
+        .map_err(|error| {
+            emit_log(
+                &app,
+                "error",
+                format!("No se pudo guardar la cola: {error}"),
+                None,
+            );
+            error
+        })?;
+
+    let snapshot = state.queue.snapshot().await;
+    emit_queue(&app, &snapshot);
+    if removed > 0 {
+        let noun = if removed == 1 {
+            "tarea eliminada"
+        } else {
+            "tareas eliminadas"
+        };
+        let suffix = if delete_from_disk {
+            " (incluidos sus archivos del disco)"
+        } else {
+            ""
+        };
+        emit_log(
+            &app,
+            "info",
+            format!("{removed} {noun} de la cola{suffix}."),
+            None,
+        );
+    }
+    Ok(removed)
+}
+
+/// Quita de la cola todas las tareas de un lote y cancela su descarga activa.
+#[tauri::command]
+async fn remove_group(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+    delete_from_disk: bool,
+) -> Result<(), String> {
+    let group_id = group_id.trim();
+    if group_id.is_empty() {
+        return Err("El identificador del lote no es válido.".to_string());
+    }
+
+    let removed = state
+        .queue
+        .remove_group(group_id, delete_from_disk)
+        .await
+        .map_err(|error| {
+            emit_log(
+                &app,
+                "error",
+                format!("No se pudo guardar la cola: {error}"),
+                None,
+            );
+            error
+        })?;
+
+    let snapshot = state.queue.snapshot().await;
+    emit_queue(&app, &snapshot);
+    if removed > 0 {
+        let noun = if removed == 1 {
+            "tarea eliminada"
+        } else {
+            "tareas eliminadas"
+        };
+        let suffix = if delete_from_disk {
+            " (incluidos sus archivos del disco)"
+        } else {
+            ""
+        };
+        emit_log(
+            &app,
+            "info",
+            format!("Lote quitado de la cola: {removed} {noun}{suffix}."),
+            None,
+        );
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn start_pixiv_login(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<PublicConfig, String> {
+    if app.get_webview_window(PIXIV_LOGIN_LABEL).is_some() {
+        return Err("Ya hay un inicio de sesión de Pixiv en curso.".to_string());
+    }
+
+    let (code_verifier, code_challenge) = generate_pkce_pair();
+    let login_url = Url::parse(&build_login_url(&code_challenge))
+        .map_err(|error| format!("No se pudo preparar la URL de inicio de sesión: {error}"))?;
+
+    let (signal_tx, signal_rx) = oneshot::channel::<LoginSignal>();
+    let signal_slot: LoginSignalSlot = Arc::new(StdMutex::new(Some(signal_tx)));
+
+    // on_navigation intercepta la redirección pixiv://account/login, entrega el
+    // code por el canal oneshot, cierra la ventana y bloquea la navegación.
+    let nav_slot = Arc::clone(&signal_slot);
+    let nav_app = app.clone();
+    let login_window =
+        WebviewWindowBuilder::new(&app, PIXIV_LOGIN_LABEL, WebviewUrl::External(login_url))
+            .title("Iniciar sesión en Pixiv")
+            .inner_size(480.0, 680.0)
+            .min_inner_size(400.0, 560.0)
+            .center()
+            .resizable(true)
+            .on_navigation(move |url| {
+                if let Some(code) = extract_auth_code(url.as_str()) {
+                    if let Some(sender) = take_login_signal(&nav_slot) {
+                        let _ = sender.send(Ok(code));
+                    }
+                    if let Some(window) = nav_app.get_webview_window(PIXIV_LOGIN_LABEL) {
+                        let _ = window.close();
+                    }
+                    false
+                } else {
+                    true
+                }
+            })
+            .build()
+            .map_err(|error| {
+                format!("No se pudo abrir la ventana de inicio de sesión de Pixiv: {error}")
+            })?;
+
+    // Si el usuario cierra la ventana antes de completar el login, se cancela.
+    let close_slot = Arc::clone(&signal_slot);
+    login_window.on_window_event(move |event| {
+        if matches!(
+            event,
+            WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed
+        ) {
+            if let Some(sender) = take_login_signal(&close_slot) {
+                let _ = sender.send(Err("Inicio de sesión cancelado".to_string()));
+            }
+        }
+    });
+
+    let code = match signal_rx.await {
+        Ok(Ok(code)) => code,
+        Ok(Err(message)) => {
+            close_login_window(&app);
+            emit_log(&app, "info", "Inicio de sesión de Pixiv cancelado.", None);
+            return Err(message);
+        }
+        Err(_) => {
+            close_login_window(&app);
+            emit_log(&app, "info", "Inicio de sesión de Pixiv cancelado.", None);
+            return Err("Inicio de sesión cancelado".to_string());
+        }
+    };
+
+    // La redirección ya solicitó cerrar la ventana; se asegura el cierre limpio.
+    close_login_window(&app);
+
+    let client = build_pixiv_oauth_client();
+    let refresh_token = match exchange_code_for_refresh_token(&client, &code, &code_verifier).await
+    {
+        Ok(token) => token,
+        Err(error) => {
+            // El code es efímero, pero tampoco debe filtrarse en logs ni errores.
+            let safe_error = redact_secret(&error, Some(code.as_str()));
+            emit_log(
+                &app,
+                "error",
+                format!("No se pudo completar el inicio de sesión de Pixiv: {safe_error}"),
+                None,
+            );
+            return Err(safe_error);
+        }
+    };
+
+    let mut config = state.config.lock().await;
+    let mut updated = config.clone();
+    updated.pixiv_refresh_token = refresh_token;
+    state.config_store.save(&updated).map_err(|error| {
+        let safe_error = redact_config_secrets(&error, &updated);
+        emit_log(
+            &app,
+            "error",
+            format!("No se pudo guardar la sesión de Pixiv: {safe_error}"),
+            None,
+        );
+        safe_error
+    })?;
+    *config = updated;
+    let public_config = PublicConfig::from_config(&config);
+    drop(config);
+
+    emit_log(
+        &app,
+        "info",
+        "Inicio de sesión de Pixiv completado. Token guardado de forma local.",
+        None,
+    );
+    Ok(public_config)
+}
+
+#[tauri::command]
+async fn start_x_login(app: AppHandle, state: State<'_, AppState>) -> Result<PublicConfig, String> {
+    if app.get_webview_window(X_LOGIN_LABEL).is_some() {
+        return Err("Ya hay un inicio de sesión de X en curso.".to_string());
+    }
+
+    let login_url = Url::parse(X_LOGIN_URL)
+        .map_err(|error| format!("No se pudo preparar la URL de inicio de sesión de X: {error}"))?;
+    let x_data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("No se pudo obtener la carpeta de datos: {error}"))?
+        .join("webview-x");
+    std::fs::create_dir_all(&x_data_dir)
+        .map_err(|error| format!("No se pudo preparar el perfil persistente de X: {error}"))?;
+
+    let reached_home = Arc::new(AtomicBool::new(false));
+    let home_flag = Arc::clone(&reached_home);
+
+    // La ventana de login no está en capabilities: la página remota de X no
+    // recibe permisos de Tauri. Solo se leen sus cookies desde el backend.
+    // Se usa el User-Agent nativo de WebView2 (sin falsificarlo) para que las
+    // cabeceras Sec-CH-UA sean coherentes y X no bloquee el inicio de sesión.
+    // Los popups OAuth de Google/Apple se delegan a WebView2 con Allow para
+    // conservar window.opener y el data_directory persistentes.
+    let login_window =
+        WebviewWindowBuilder::new(&app, X_LOGIN_LABEL, WebviewUrl::External(login_url))
+            .title("Iniciar sesión en X")
+            .inner_size(480.0, 700.0)
+            .min_inner_size(400.0, 560.0)
+            .center()
+            .resizable(true)
+            .data_directory(x_data_dir)
+            .on_navigation(move |url| {
+                if is_x_home_url(url) {
+                    home_flag.store(true, Ordering::Relaxed);
+                }
+                true
+            })
+            .on_new_window(|_url, _features| NewWindowResponse::Allow)
+            .build()
+            .map_err(|error| {
+                format!("No se pudo abrir la ventana de inicio de sesión de X: {error}")
+            })?;
+
+    emit_log(
+        &app,
+        "info",
+        "Ventana de inicio de sesión de X abierta.",
+        None,
+    );
+
+    let session = loop {
+        if app.get_webview_window(X_LOGIN_LABEL).is_none() {
+            break None;
+        }
+
+        // En Windows la lectura de cookies debe hacerse fuera del hilo principal.
+        let cookie_window = login_window.clone();
+        if let Ok(Ok(cookies)) =
+            tauri::async_runtime::spawn_blocking(move || cookie_window.cookies()).await
+        {
+            if let Some((auth_token, ct0)) = extract_x_session_cookies(&cookies) {
+                break Some((auth_token, ct0));
+            }
+        }
+
+        let poll_ms = if reached_home.load(Ordering::Relaxed) {
+            350
+        } else {
+            700
+        };
+        tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+    };
+
+    let Some((auth_token, ct0)) = session else {
+        emit_log(&app, "info", "Inicio de sesión de X cancelado.", None);
+        return Err("Inicio de sesión cancelado".to_string());
+    };
+
+    let mut config = state.config.lock().await;
+    let mut updated = config.clone();
+    updated.x_auth_token = Some(auth_token);
+    updated.x_ct0 = Some(ct0);
+    if let Err(error) = state.config_store.save(&updated) {
+        let safe_error = redact_config_secrets(&error, &updated);
+        close_x_login_window(&app);
+        emit_log(
+            &app,
+            "error",
+            format!("No se pudo guardar la sesión de X: {safe_error}"),
+            None,
+        );
+        return Err(safe_error);
+    }
+    *config = updated;
+    let public_config = PublicConfig::from_config(&config);
+    drop(config);
+    close_x_login_window(&app);
+
+    emit_log(
+        &app,
+        "info",
+        "Inicio de sesión de X completado. Sesión guardada de forma local.",
+        None,
+    );
+    Ok(public_config)
+}
+
+async fn persist_x_session(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    session: XSession,
+    success_message: &str,
+) -> Result<PublicConfig, String> {
+    let mut config = state.config.lock().await;
+    let mut updated = config.clone();
+    updated.x_auth_token = Some(session.auth_token);
+    updated.x_ct0 = Some(session.ct0);
+
+    if let Err(error) = state.config_store.save(&updated) {
+        let safe_error = redact_config_secrets(&error, &updated);
+        emit_log(
+            app,
+            "error",
+            format!("No se pudo guardar la sesión de X: {safe_error}"),
+            None,
+        );
+        return Err(safe_error);
+    }
+    *config = updated;
+    let public_config = PublicConfig::from_config(&config);
+    drop(config);
+    emit_log(app, "info", success_message, None);
+    Ok(public_config)
+}
+
+#[tauri::command]
+async fn save_x_session_manual(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    auth_token: String,
+    ct0: String,
+) -> Result<PublicConfig, String> {
+    let session = normalize_manual_x_cookies(&auth_token, &ct0)?;
+    persist_x_session(&app, &state, session, "Sesión de X guardada manualmente.").await
+}
+
+#[tauri::command]
+async fn import_x_cookies_txt(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    content: String,
+) -> Result<PublicConfig, String> {
+    if content.len() > 2 * 1024 * 1024 {
+        return Err("El archivo cookies.txt es demasiado grande.".to_string());
+    }
+    let session = parse_netscape_x_cookies(&content)?;
+    persist_x_session(
+        &app,
+        &state,
+        session,
+        "Cookies de X importadas desde cookies.txt.",
+    )
+    .await
+}
+
+#[tauri::command]
+async fn clear_x_session(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<PublicConfig, String> {
+    let mut config = state.config.lock().await;
+    let mut updated = config.clone();
+    updated.x_auth_token = None;
+    updated.x_ct0 = None;
+
+    if let Err(error) = state.config_store.save(&updated) {
+        let safe_error = redact_config_secrets(&error, &updated);
+        emit_log(
+            &app,
+            "error",
+            format!("No se pudo guardar la configuración local: {safe_error}"),
+            None,
+        );
+        return Err(safe_error);
+    }
+    *config = updated;
+    let public_config = PublicConfig::from_config(&config);
+    drop(config);
+    emit_log(&app, "info", "Sesión de X olvidada.", None);
+    Ok(public_config)
+}
+
+#[tauri::command]
+async fn save_pixiv_token_manual(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    refresh_token: Option<String>,
+    clear: Option<bool>,
+) -> Result<PublicConfig, String> {
+    let mut config = state.config.lock().await;
+    let mut updated = config.clone();
+    let clearing = clear == Some(true);
+    if clearing {
+        updated.pixiv_refresh_token.clear();
+    } else if let Some(token) = refresh_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    {
+        updated.pixiv_refresh_token = token.to_string();
+    } else {
+        return Err("Pega un refresh_token de Pixiv válido.".to_string());
+    }
+    state.config_store.save(&updated).map_err(|error| {
+        let safe_error = redact_config_secrets(&error, &updated);
+        emit_log(
+            &app,
+            "error",
+            format!("No se pudo guardar el token de Pixiv: {safe_error}"),
+            None,
+        );
+        safe_error
+    })?;
+    *config = updated.clone();
+    let public_config = PublicConfig::from_config(&config);
+    drop(config);
+    emit_config_updated(&app, &updated);
+    emit_log(
+        &app,
+        "info",
+        if clearing {
+            "Token de Pixiv olvidado."
+        } else {
+            "Token de Pixiv guardado manualmente."
+        },
+        None,
+    );
+    Ok(public_config)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn save_preferences(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    max_concurrent_downloads: Option<u8>,
+    speed_limit_kbps: Option<u64>,
+    organize_by_platform: Option<bool>,
+    minimize_to_tray: Option<bool>,
+    clipboard_monitor: Option<bool>,
+    clipboard_auto_enqueue: Option<bool>,
+    notifications_enabled: Option<bool>,
+    default_youtube_quality: Option<String>,
+    start_with_windows: Option<bool>,
+) -> Result<PublicConfig, String> {
+    let mut config = state.config.lock().await;
+    let mut updated = config.clone();
+    if let Some(value) = max_concurrent_downloads {
+        updated.max_concurrent_downloads = normalize_max_concurrent(value);
+    }
+    if let Some(value) = speed_limit_kbps {
+        updated.speed_limit_kbps = normalize_speed_limit(Some(value));
+    }
+    if let Some(value) = organize_by_platform {
+        updated.organize_by_platform = value;
+    }
+    if let Some(value) = minimize_to_tray {
+        updated.minimize_to_tray = value;
+    }
+    if let Some(value) = clipboard_monitor {
+        updated.clipboard_monitor = value;
+    }
+    if let Some(value) = clipboard_auto_enqueue {
+        updated.clipboard_auto_enqueue = value;
+    }
+    if let Some(value) = notifications_enabled {
+        updated.notifications_enabled = value;
+    }
+    if let Some(value) = default_youtube_quality {
+        updated.default_youtube_quality = normalize_default_youtube_quality(&value);
+    }
+    if let Some(value) = start_with_windows {
+        apply_start_with_windows(value)?;
+        updated.start_with_windows = value;
+    }
+
+    state.config_store.save(&updated).map_err(|error| {
+        let safe_error = redact_config_secrets(&error, &updated);
+        emit_log(
+            &app,
+            "error",
+            format!("No se pudieron guardar las preferencias: {safe_error}"),
+            None,
+        );
+        safe_error
+    })?;
+    *config = updated.clone();
+    let public_config = PublicConfig::from_config(&config);
+    drop(config);
+    sync_runtime_preferences(&app, &state, &updated);
+    emit_config_updated(&app, &updated);
+    emit_log(&app, "info", "Preferencias guardadas.", None);
+    Ok(public_config)
+}
+
+#[tauri::command]
+async fn set_youtube_cookies_browser(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    browser: Option<String>,
+) -> Result<PublicConfig, String> {
+    let normalized = normalize_cookie_browser(browser.as_deref())?;
+    let mut config = state.config.lock().await;
+    let mut updated = config.clone();
+    updated.youtube_cookies_browser = normalized;
+    state.config_store.save(&updated).map_err(|error| {
+        let safe_error = redact_config_secrets(&error, &updated);
+        emit_log(
+            &app,
+            "error",
+            format!("No se pudo guardar el navegador de cookies de YouTube: {safe_error}"),
+            None,
+        );
+        safe_error
+    })?;
+    *config = updated.clone();
+    let public_config = PublicConfig::from_config(&config);
+    drop(config);
+    emit_config_updated(&app, &updated);
+    let browser_label = updated
+        .youtube_cookies_browser
+        .clone()
+        .unwrap_or_else(|| "Ninguno".to_string());
+    emit_log(
+        &app,
+        "info",
+        format!("Navegador de cookies para YouTube: {browser_label}."),
+        None,
+    );
+    Ok(public_config)
+}
+
+#[tauri::command]
+async fn update_yt_dlp(app: AppHandle) -> Result<String, String> {
+    match update_yt_dlp_binary(&app).await {
+        Ok(version) => Ok(version),
+        Err(error) => {
+            emit_log(
+                &app,
+                "error",
+                format!("No se pudo actualizar yt-dlp: {error}"),
+                None,
+            );
+            Err(error)
+        }
+    }
+}
+
+#[tauri::command]
+async fn get_yt_dlp_version(app: AppHandle) -> Result<Option<String>, String> {
+    youtube_yt_dlp_version(&app).await
+}
+
+#[tauri::command]
+async fn open_pixiv_login_in_browser(app: AppHandle) -> Result<(), String> {
+    let (_code_verifier, code_challenge) = generate_pkce_pair();
+    let login_url = build_login_url(&code_challenge);
+    open_external_url(&login_url)?;
+    emit_log(
+        &app,
+        "info",
+        "Inicio de sesión de Pixiv abierto en el navegador predeterminado.",
+        None,
+    );
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateInfo {
+    current_version: String,
+    latest_version: String,
+    update_available: bool,
+    release_url: String,
+    release_name: Option<String>,
+}
+
+#[tauri::command]
+async fn check_for_updates(app: AppHandle) -> Result<UpdateInfo, String> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(25))
+        .build()
+        .map_err(|error| format!("No se pudo preparar la consulta de actualizaciones: {error}"))?;
+    let response = client
+        .get(GITHUB_LATEST_RELEASE_API_URL)
+        .header(reqwest::header::USER_AGENT, "MediaGlass")
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|error| {
+            format!(
+                "No se pudo consultar GitHub para buscar actualizaciones: {}",
+                error.without_url()
+            )
+        })?;
+    let status = response.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Err("Todavía no hay versiones publicadas en GitHub.".to_string());
+    }
+    if !status.is_success() {
+        let message = if matches!(
+            status,
+            reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::TOO_MANY_REQUESTS
+        ) {
+            "GitHub limitó temporalmente las consultas. Inténtalo de nuevo en unos minutos."
+                .to_string()
+        } else {
+            format!("GitHub respondió HTTP {}.", status.as_u16())
+        };
+        emit_log(&app, "warn", message.clone(), None);
+        return Err(message);
+    }
+    let payload: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|error| format!("GitHub devolvió una respuesta inválida: {error}"))?;
+    let tag_name = payload
+        .get("tag_name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+        .ok_or_else(|| "GitHub no devolvió una etiqueta de versión.".to_string())?;
+    if parse_semver(tag_name).is_none() {
+        return Err(format!("GitHub devolvió una versión no válida: {tag_name}"));
+    }
+    let release_url = payload
+        .get("html_url")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|url| is_allowed_external_url(url))
+        .unwrap_or(GITHUB_RELEASES_URL)
+        .to_string();
+    let release_name = payload
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string);
+    let latest_version = tag_name.trim_start_matches(['v', 'V']).to_string();
+    let update_available = is_update_available(APP_VERSION, tag_name);
+    emit_log(
+        &app,
+        "info",
+        format!("Comprobación de actualizaciones: última versión v{latest_version}."),
+        None,
+    );
+    Ok(UpdateInfo {
+        current_version: APP_VERSION.to_string(),
+        latest_version,
+        update_available,
+        release_url,
+        release_name,
+    })
+}
+
+#[tauri::command]
+async fn open_external_link(app: AppHandle, url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !is_allowed_external_url(trimmed) {
+        return Err("Enlace externo no permitido.".to_string());
+    }
+    open_external_url(trimmed)?;
+    emit_log(
+        &app,
+        "info",
+        "Enlace abierto en el navegador predeterminado.",
+        None,
+    );
+    Ok(())
+}
+
+#[tauri::command]
+async fn quit_app(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("main") {
+        save_window_state_now(&window);
+    }
+    state.exit_requested.store(true, Ordering::Relaxed);
+    emit_log(&app, "info", "MediaGlass cerrado desde Acerca de.", None);
+    app.exit(0);
+    Ok(())
+}
+
+#[tauri::command]
+async fn copy_diagnostic_info(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let config_snapshot = state.config.lock().await.clone();
+    let total_tasks = state.queue.metrics_snapshot().await.total_count;
+    let yt_dlp_version = youtube_yt_dlp_version(&app).await.ok().flatten();
+    let text = build_diagnostics_text(&config_snapshot, yt_dlp_version.as_deref(), total_tasks);
+    let clipboard_text = text.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(clipboard_text))
+    })
+    .await
+    .map_err(|error| format!("No se pudo copiar la información de diagnóstico: {error}"))?
+    .map_err(|error| format!("No se pudo copiar la información de diagnóstico: {error}"))?;
+    emit_log(
+        &app,
+        "info",
+        "Información de diagnóstico copiada al portapapeles.",
+        None,
+    );
+    Ok(text)
+}
+
+#[tauri::command]
+fn open_file(path: String) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("La ruta del archivo está vacía.".to_string());
+    }
+    let file = Path::new(trimmed);
+    if !file.is_file() {
+        return Err("El archivo ya no existe o aún no está disponible.".to_string());
+    }
+    open_file_with_system(file).map_err(|error| format!("No se pudo abrir el archivo: {error}"))
+}
+
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
+        .setup(|app| {
+            let window = app
+                .get_webview_window("main")
+                .ok_or("no se encontro la ventana principal 'main'")?;
+
+            #[cfg(target_os = "windows")]
+            {
+                let dark = window
+                    .theme()
+                    .map(|theme| theme == tauri::Theme::Dark)
+                    .unwrap_or(false);
+                apply_window_effect(&window, dark);
+            }
+
+            let app_data_dir = app
+                .path()
+                .app_data_dir()
+                .map_err(|error| format!("No se pudo obtener la carpeta de datos: {error}"))?;
+            if let Err(error) = std::fs::create_dir_all(&app_data_dir) {
+                eprintln!(
+                    "[MediaGlass] No se pudo crear '{}': {error}",
+                    app_data_dir.display()
+                );
+            }
+
+            let config_store = ConfigStore::new(app_data_dir.join("config.json"));
+            let mut config = match config_store.load() {
+                Ok(config) => config,
+                Err(error) => {
+                    eprintln!("[MediaGlass] {error}. Se usará la configuración predeterminada.");
+                    AppConfig::default()
+                }
+            };
+            if config.download_dir.trim().is_empty() {
+                config.download_dir = AppConfig::default_download_dir();
+            }
+            normalize_loaded_config(&mut config);
+
+            // Restaura el último tamaño lógico y estado maximizado antes de mostrar.
+            restore_window_state(&window, &config);
+            let start_minimized = std::env::args()
+                .any(|argument| argument.eq_ignore_ascii_case("--minimized") || argument == "-m");
+            if start_minimized {
+                let _ = window.hide();
+            } else {
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+
+            let startup_concurrency = config.max_concurrent_downloads;
+            let startup_speed_limit = config.speed_limit_kbps.unwrap_or(0);
+            let startup_clipboard = config.clipboard_monitor;
+            let startup_clipboard_auto = config.clipboard_auto_enqueue;
+            let notifications_enabled = Arc::new(AtomicBool::new(config.notifications_enabled));
+
+            let queue = Arc::new(load_queue_or_recover(&app_data_dir.join("queue.json"))?);
+            let linkgrabber_store = LinkGrabberStore::new(app_data_dir.join("linkgrabber.json"));
+            let linkgrabber = Arc::new(
+                LinkGrabberManager::load(LinkGrabberStore::new(
+                    app_data_dir.join("linkgrabber.json"),
+                ))
+                .unwrap_or_else(|error| {
+                    eprintln!("[MediaGlass] {error}. Se iniciará un Capturador vacío.");
+                    LinkGrabberManager::empty(linkgrabber_store)
+                }),
+            );
+            let (control_tx, control_rx) = watch::channel(QueueControl::Running);
+            let (concurrency_tx, concurrency_rx) = watch::channel(startup_concurrency);
+            let speed_limit_kbps = Arc::new(AtomicU64::new(startup_speed_limit));
+            app.manage(AppState {
+                queue: Arc::clone(&queue),
+                linkgrabber,
+                config_store,
+                config: Mutex::new(config.clone()),
+                registry: ProviderRegistry::with_defaults(),
+                control_tx,
+                concurrency_tx,
+                speed_limit_kbps: Arc::clone(&speed_limit_kbps),
+                minimize_to_tray: AtomicBool::new(config.minimize_to_tray),
+                clipboard_enabled: AtomicBool::new(startup_clipboard),
+                clipboard_auto_enqueue: AtomicBool::new(startup_clipboard_auto),
+                notifications_enabled: Arc::clone(&notifications_enabled),
+                exit_requested: AtomicBool::new(false),
+                window_save_pending: AtomicBool::new(false),
+                window_save_scheduled: AtomicBool::new(false),
+                tray_clipboard_item: StdMutex::new(None),
+            });
+
+            setup_system_tray(app, startup_clipboard)?;
+            start_clipboard_monitor(app.handle().clone());
+
+            set_notifications_enabled(config.notifications_enabled);
+            let app_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                run_download_worker(
+                    queue,
+                    control_rx,
+                    app_handle,
+                    concurrency_rx,
+                    speed_limit_kbps,
+                )
+                .await;
+            });
+
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                let main_webview = window.app_handle().get_webview_window("main");
+                match event {
+                    WindowEvent::Resized(_) => {
+                        if let Some(webview) = main_webview.as_ref() {
+                            update_window_state_in_memory(webview);
+                        }
+                        schedule_window_state_save(window.app_handle());
+                    }
+                    WindowEvent::CloseRequested { api, .. } => {
+                        if let Some(webview) = main_webview.as_ref() {
+                            save_window_state_now(webview);
+                        }
+                        let minimize = {
+                            let state = window.app_handle().state::<AppState>();
+                            !state.exit_requested.load(Ordering::Relaxed)
+                                && state.minimize_to_tray.load(Ordering::Relaxed)
+                        };
+                        if minimize {
+                            api.prevent_close();
+                            let _ = window.hide();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            #[cfg(target_os = "windows")]
+            if let tauri::WindowEvent::ThemeChanged(theme) = event {
+                use window_vibrancy::{apply_acrylic, apply_mica};
+
+                let dark = *theme == tauri::Theme::Dark;
+                if apply_mica(window, Some(dark)).is_err() {
+                    let _ = apply_acrylic(window, Some(acrylic_tint(dark)));
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            let _ = (window, event);
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_initial_state,
+            save_config,
+            pick_folder,
+            detect_platform,
+            enqueue_url,
+            enqueue_urls,
+            capture_urls,
+            update_linkgrabber_package,
+            remove_linkgrabber_package,
+            remove_linkgrabber_task,
+            clear_linkgrabber,
+            start_linkgrabber_package,
+            start_all_linkgrabber,
+            pause_queue,
+            resume_queue,
+            retry_failed,
+            clear_completed,
+            pause_tasks,
+            resume_tasks,
+            cancel_tasks,
+            stop_queue,
+            open_folder,
+            remove_tasks,
+            remove_group,
+            start_pixiv_login,
+            start_x_login,
+            save_x_session_manual,
+            import_x_cookies_txt,
+            save_pixiv_token_manual,
+            clear_x_session,
+            save_preferences,
+            set_youtube_cookies_browser,
+            update_yt_dlp,
+            get_yt_dlp_version,
+            open_pixiv_login_in_browser,
+            check_for_updates,
+            open_external_link,
+            quit_app,
+            copy_diagnostic_info,
+            open_file
+        ])
+        .run(tauri::generate_context!())
+        .expect("error al iniciar MediaGlass");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loaded_config_normalizes_v030_preferences() {
+        let mut config = AppConfig {
+            max_concurrent_downloads: 0,
+            speed_limit_kbps: Some(0),
+            youtube_cookies_browser: Some("OPERA".to_string()),
+            clipboard_monitor: true,
+            ..AppConfig::default()
+        };
+        normalize_loaded_config(&mut config);
+        assert_eq!(config.max_concurrent_downloads, 1);
+        assert_eq!(config.speed_limit_kbps, None);
+        assert_eq!(config.youtube_cookies_browser, None);
+        assert!(config.clipboard_monitor);
+
+        config.max_concurrent_downloads = 9;
+        config.speed_limit_kbps = Some(500);
+        config.youtube_cookies_browser = Some("Chrome".to_string());
+        config.default_youtube_quality = "720p".to_string();
+        normalize_loaded_config(&mut config);
+        assert_eq!(config.max_concurrent_downloads, 4);
+        assert_eq!(config.speed_limit_kbps, Some(500));
+        assert_eq!(config.youtube_cookies_browser.as_deref(), Some("chrome"));
+        assert_eq!(config.default_youtube_quality, "720");
+
+        config.default_youtube_quality = "invalida".to_string();
+        normalize_loaded_config(&mut config);
+        assert_eq!(config.default_youtube_quality, "best");
+    }
+
+    #[test]
+    fn window_size_config_is_clamped_to_safe_minimums() {
+        let mut config = AppConfig {
+            window_width: 200,
+            window_height: 100,
+            ..AppConfig::default()
+        };
+        normalize_loaded_config(&mut config);
+        assert_eq!(config.window_width, 900);
+        assert_eq!(config.window_height, 600);
+
+        config.window_width = 1366;
+        config.window_height = 768;
+        config.window_maximized = true;
+        normalize_loaded_config(&mut config);
+        assert_eq!(config.window_width, 1366);
+        assert_eq!(config.window_height, 768);
+        assert!(config.window_maximized);
+        assert_eq!(normalize_window_size(50_000, 50_000), (10_000, 10_000));
+        assert_eq!(normalize_window_size(1280, 720), (1280, 720));
+    }
+
+    #[test]
+    fn compares_semver_versions_for_updates() {
+        assert_eq!(parse_semver("0.4.0"), Some((0, 4, 0)));
+        assert_eq!(parse_semver("v0.4.0"), Some((0, 4, 0)));
+        assert_eq!(parse_semver("1.2.3-beta.1"), Some((1, 2, 3)));
+        assert!(parse_semver("no-version").is_none());
+
+        assert!(is_update_available("0.3.0", "0.3.1"));
+        assert!(is_update_available("0.3.0", "v0.4.0"));
+        assert!(!is_update_available("0.4.0", "v0.4.0"));
+        assert!(!is_update_available("0.4.0", "0.3.9"));
+    }
+
+    #[test]
+    fn diagnostics_text_includes_status_but_never_credentials() {
+        let config = AppConfig {
+            pixiv_refresh_token: "pixiv-refresh-super-secreto".to_string(),
+            x_auth_token: Some("x-auth-token-super-secreto".to_string()),
+            x_ct0: Some("x-ct0-super-secreto".to_string()),
+            ..AppConfig::default()
+        };
+        let diagnostics = build_diagnostics_text(&config, Some("2026.12.01"), 7);
+        assert!(diagnostics.contains("MediaGlass v"));
+        assert!(diagnostics.contains("Pixiv: Sí"));
+        assert!(diagnostics.contains("X / Twitter: Sí"));
+        assert!(diagnostics.contains("yt-dlp: 2026.12.01"));
+        assert!(diagnostics.contains("Tareas en cola: 7"));
+        assert!(!diagnostics.contains("pixiv-refresh-super-secreto"));
+        assert!(!diagnostics.contains("x-auth-token-super-secreto"));
+        assert!(!diagnostics.contains("x-ct0-super-secreto"));
+    }
+
+    #[test]
+    fn parses_bulk_urls_skipping_empty_comments_and_invalid_lines() {
+        let text = "\u{feff}https://www.pixiv.net/artworks/123\r\n\n  https://www.youtube.com/watch?v=dQw4w9WgXcQ  \n# comentario\nno es una url\nhttps://example.com/archivo.zip\n";
+        let urls = parse_bulk_urls(text);
+        assert_eq!(
+            urls,
+            vec![
+                "https://www.pixiv.net/artworks/123".to_string(),
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string(),
+                "https://example.com/archivo.zip".to_string()
+            ]
+        );
+        assert!(parse_bulk_urls("   \n# solo comentario\n").is_empty());
+    }
+
+    #[test]
+    fn redacts_refresh_token_from_frontend_errors() {
+        let token = "refresh-token-super-secreto";
+        let safe = redact_secret(&format!("Pixiv rechazó {token} al autenticar"), Some(token));
+        assert!(!safe.contains(token));
+        assert!(safe.contains("[redactado]"));
+    }
+
+    #[test]
+    fn public_config_never_exposes_token() {
+        let config = AppConfig {
+            pixiv_refresh_token: "token-secreto".to_string(),
+            download_dir: "C:\\Descargas".to_string(),
+            x_auth_token: Some("x-auth-secreto".to_string()),
+            x_ct0: Some("x-ct0-secreto".to_string()),
+            ..AppConfig::default()
+        };
+        let public = PublicConfig::from_config(&config);
+        assert!(public.has_pixiv_token);
+        assert!(public.has_x_session);
+        let json = serde_json::to_string(&public).unwrap();
+        assert!(!json.contains("token-secreto"));
+        assert!(!json.contains("x-auth-secreto"));
+        assert!(!json.contains("x-ct0-secreto"));
+        assert!(json.contains("hasPixivToken"));
+        assert!(json.contains("hasXSession"));
+    }
+
+    #[test]
+    fn redacts_x_cookies_from_frontend_errors() {
+        let config = AppConfig {
+            pixiv_refresh_token: "pixiv-secreto".to_string(),
+            download_dir: "C:\\Descargas".to_string(),
+            x_auth_token: Some("x-auth-secreto".to_string()),
+            x_ct0: Some("x-ct0-secreto".to_string()),
+            ..AppConfig::default()
+        };
+        let safe = redact_config_secrets(
+            "Fallo con x-auth-secreto, x-ct0-secreto y pixiv-secreto",
+            &config,
+        );
+        assert!(!safe.contains("x-auth-secreto"));
+        assert!(!safe.contains("x-ct0-secreto"));
+        assert!(!safe.contains("pixiv-secreto"));
+        assert!(safe.contains("[redactado]"));
+    }
+
+    #[test]
+    fn manual_x_cookies_are_validated_and_debug_redacts_them() {
+        let session = normalize_manual_x_cookies("  auth-token-123  ", " ct0-456 ").unwrap();
+        assert_eq!(session.auth_token, "auth-token-123");
+        assert_eq!(session.ct0, "ct0-456");
+        let debug = format!("{session:?}");
+        assert!(!debug.contains("auth-token-123"));
+        assert!(!debug.contains("ct0-456"));
+        assert!(debug.contains("redactado"));
+
+        assert!(normalize_manual_x_cookies("", "ct0").is_err());
+        assert!(normalize_manual_x_cookies("auth", "  ").is_err());
+        assert!(normalize_manual_x_cookies("auth token", "ct0").is_err());
+        assert!(normalize_manual_x_cookies("auth;token", "ct0").is_err());
+        assert!(normalize_manual_x_cookies("auth\ntoken", "ct0").is_err());
+    }
+
+    #[test]
+    fn parses_netscape_cookies_txt_for_x_and_twitter() {
+        let content = "# Netscape HTTP Cookie File\n\
+.x.com\tTRUE\t/\tTRUE\t0\tauth_token\tx-auth-desde-x\n\
+#HttpOnly_.x.com\tTRUE\t/\tTRUE\t0\tct0\tct0-desde-x\n\
+.twitter.com\tTRUE\t/\tTRUE\t0\tauth_token\tx-auth-viejo\n\
+.example.com\tTRUE\t/\tTRUE\t0\tauth_token\tignorar\n";
+        let session = parse_netscape_x_cookies(content).unwrap();
+        assert_eq!(session.auth_token, "x-auth-desde-x");
+        assert_eq!(session.ct0, "ct0-desde-x");
+        let debug = format!("{session:?}");
+        assert!(!debug.contains("x-auth-desde-x"));
+        assert!(!debug.contains("ct0-desde-x"));
+
+        // Si solo existe en twitter.com también se acepta.
+        let twitter_only = ".twitter.com\tTRUE\t/\tTRUE\t0\tauth_token\tauth-tw\n.twitter.com\tTRUE\t/\tTRUE\t0\tct0\tct0-tw\n";
+        let session = parse_netscape_x_cookies(twitter_only).unwrap();
+        assert_eq!(session.auth_token, "auth-tw");
+        assert_eq!(session.ct0, "ct0-tw");
+    }
+
+    #[test]
+    fn rejects_incomplete_or_invalid_netscape_cookies_txt() {
+        let missing_ct0 = ".x.com\tTRUE\t/\tTRUE\t0\tauth_token\tabc\n";
+        assert!(parse_netscape_x_cookies(missing_ct0)
+            .unwrap_err()
+            .contains("ct0"));
+
+        let wrong_domain = ".example.com\tTRUE\t/\tTRUE\t0\tauth_token\tabc\n.example.com\tTRUE\t/\tTRUE\t0\tct0\tdef\n";
+        assert!(parse_netscape_x_cookies(wrong_domain).is_err());
+
+        let invalid_value =
+            ".x.com\tTRUE\t/\tTRUE\t0\tauth_token\tabc def\n.x.com\tTRUE\t/\tTRUE\t0\tct0\tdef\n";
+        assert!(parse_netscape_x_cookies(invalid_value).is_err());
+    }
+
+    #[test]
+    fn x_home_detection_requires_exact_x_host_and_home_path() {
+        assert!(is_x_home_url(&Url::parse("https://x.com/home").unwrap()));
+        assert!(is_x_home_url(
+            &Url::parse("https://twitter.com/home?lang=es").unwrap()
+        ));
+        assert!(!is_x_home_url(&Url::parse("https://x.com/homex").unwrap()));
+        assert!(!is_x_home_url(
+            &Url::parse("https://x.com.evil.example/home").unwrap()
+        ));
+        assert!(!is_x_home_url(
+            &Url::parse("https://x.com/i/flow/login").unwrap()
+        ));
+    }
+}

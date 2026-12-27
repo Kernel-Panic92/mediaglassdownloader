@@ -1,0 +1,51 @@
+# Rust / Tauri
+target/
+/src-tauri/target/
+/src-tauri/gen/schemas/
+Cargo.lock.tmp
+
+# Build outputs / installers / partial downloads
+dist/
+/dist/
+*.exe
+*.msi
+*.msix
+*.nsis
+*.part
+*.pdb
+*.tmp
+*.temp
+*.bak
+
+# Runtime data & secrets (never commit local profiles or config)
+config.json
+queue.json
+linkgrabber.json
+cookies.txt
+.env
+.env.*
+*.log
+*.pem
+*.key
+
+# WebView2 / test / browser profiles & temporary folders
+EBWebView/
+**/EBWebView/
+webview-x/
+**/webview-x/
+**/mediaglass-chrome-profile*/
+**/mediaglass-ui-preview/
+**/chrome-profile*/
+**/playwright-report/
+**/test-results/
+**/.cache/
+**/tmp/
+**/.tmp/
+node_modules/
+
+# OS / editor junk
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
