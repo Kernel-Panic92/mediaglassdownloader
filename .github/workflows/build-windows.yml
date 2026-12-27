@@ -78,7 +78,7 @@ jobs:
           $config = Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
           $version = [string]$config.version
           $tag = if ($env:GITHUB_REF -like "refs/tags/*") { $env:GITHUB_REF_NAME } else { "v$version" }
-          $notes = "MediaGlass v$version: actualizaciones en vivo verificadas criptográficamente, política de seguridad (SECURITY.md) y mejoras de interfaz Liquid Glass Pro."
+          $notes = "MediaGlass v$($version): actualizaciones en vivo verificadas criptográficamente, política de seguridad (SECURITY.md) y mejoras de interfaz Liquid Glass Pro."
           $tagNotes = git for-each-ref --format="%(contents)" "refs/tags/$tag" 2>$null
           if ($LASTEXITCODE -eq 0 -and $tagNotes) {
             $notes = ($tagNotes -join [char]10).Trim()
