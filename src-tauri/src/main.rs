@@ -85,6 +85,7 @@ impl Drop for AppState {
     }
 }
 
+const TRAY_ICON_ID: &str = "mediaglass-tray";
 const TRAY_OPEN_ID: &str = "tray-open";
 const TRAY_PAUSE_ID: &str = "tray-pause-resume";
 const TRAY_CLIPBOARD_ID: &str = "tray-clipboard";
@@ -208,6 +209,23 @@ fn update_window_state_in_memory(window: &tauri::WebviewWindow) -> bool {
         changed = true;
     }
     changed
+}
+
+/// Cierra MediaGlass de forma limpia: guarda la ventana, elimina explícitamente
+/// el ícono de la bandeja (evitando íconos fantasma en Windows) y llama a app.exit.
+fn exit_application_cleanly(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        save_window_state_now(&window);
+    }
+    if let Some(tray) = app.remove_tray_by_id(TRAY_ICON_ID) {
+        drop(tray);
+    }
+    if let Some(state) = app.try_state::<AppState>() {
+        if let Ok(mut item) = state.tray_clipboard_item.lock() {
+            *item = None;
+        }
+    }
+    app.exit(0);
 }
 
 /// Guarda de inmediato el tamaño y estado de la ventana en config.json.
@@ -584,7 +602,7 @@ fn setup_system_tray(app: &tauri::App, clipboard_enabled: bool) -> Result<(), St
     )
     .map_err(|error| format!("No se pudo crear el menú de la bandeja: {error}"))?;
 
-    TrayIconBuilder::with_id("mediaglass-tray")
+    TrayIconBuilder::with_id(TRAY_ICON_ID)
         .icon(
             app.default_window_icon()
                 .cloned()
@@ -605,7 +623,8 @@ fn setup_system_tray(app: &tauri::App, clipboard_enabled: bool) -> Result<(), St
             TRAY_QUIT_ID => {
                 let state = app.state::<AppState>();
                 state.exit_requested.store(true, Ordering::Relaxed);
-                app.exit(0);
+                emit_log(app, "info", "MediaGlass cerrado desde la bandeja.", None);
+                exit_application_cleanly(app);
             }
             _ => {}
         })
@@ -2600,12 +2619,9 @@ async fn open_external_link(app: AppHandle, url: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn quit_app(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    if let Some(window) = app.get_webview_window("main") {
-        save_window_state_now(&window);
-    }
     state.exit_requested.store(true, Ordering::Relaxed);
     emit_log(&app, "info", "MediaGlass cerrado desde Acerca de.", None);
-    app.exit(0);
+    exit_application_cleanly(&app);
     Ok(())
 }
 
@@ -2649,6 +2665,11 @@ fn open_file(path: String) -> Result<(), String> {
 
 fn main() {
     tauri::Builder::default()
+        // Debe registrarse antes que el resto de plugins: una segunda instancia
+        // restaura y enfoca la ventana existente en lugar de crear otro proceso/ícono.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main_window(app);
+        }))
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let window = app

@@ -2131,7 +2131,7 @@ details[open] > .panel-summary .chevron {
 
 
 /* ==========================================================================
-   Layout de escritorio por paneles (estilo Motrix), modal y barra de estado
+   Layout de escritorio por paneles Liquid Glass, modal y barra de estado
    ========================================================================== */
 
 :root {
@@ -4131,7 +4131,7 @@ body {
   align-items: flex-end;
 }
 
-/* ---------- Panel Acerca de (estilo Argus / Liquid Glass) ---------- */
+/* ---------- Panel Acerca de (Liquid Glass) ---------- */
 
 .view-about {
   display: flex;
