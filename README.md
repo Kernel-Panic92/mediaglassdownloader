@@ -1,4 +1,4 @@
-# MediaGlass v0.7.1
+# MediaGlass v0.7.2
 
 Descargador de escritorio ultraliviano para Windows con diseño por paneles **Liquid Glass**, tema claro/oscuro sincronizado con Windows y descargas pausables/reanudables. Construido con **Rust (edition 2021) + Tauri v2** y una interfaz **HTML/CSS/JS Vanilla**.
 
@@ -6,7 +6,7 @@ Descargador de escritorio ultraliviano para Windows con diseño por paneles **Li
 
 **No necesitas instalar Rust, Node.js ni ningún paquete adicional.** MediaGlass se distribuye como aplicación lista para usar:
 
-1. Descarga el instalador **`MediaGlass_0.7.1_x64-setup.exe`** o el ejecutable portable **`MediaGlass-portable.exe`** desde **[GitHub Releases](https://github.com/Kernel-Panic92/mediaglassdownloader/releases/latest)**.
+1. Descarga el instalador **`MediaGlass_0.7.2_x64-setup.exe`** o el ejecutable portable **`MediaGlass-portable.exe`** desde **[GitHub Releases](https://github.com/Kernel-Panic92/mediaglassdownloader/releases/latest)**.
 2. Ejecuta el archivo descargado:
    - El **instalador** instala MediaGlass y crea los accesos directos.
    - El **portable** se ejecuta directamente sin instalación.
@@ -74,6 +74,14 @@ src-tauri/src/providers/             Trait PlatformProvider, registro y proveedo
 - `linkgrabber.json`: paquetes pendientes del Capturador.
 
 Los secretos se guardan en texto plano dentro del perfil de usuario de Windows; no se muestran en la interfaz después de guardarlos y pueden eliminarse desde **Cuentas** o **Configuración**.
+
+## Seguridad
+
+- **CSP estricta** en Tauri v2: `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'`.
+- **Integridad de yt-dlp.exe**: antes de instalarlo se descarga `SHA2-256SUMS` del release oficial, se verifica su SHA-256 con `sha2` y se elimina el temporal si no coincide. Las consultas de metadatos pasan `--` antes de la URL y la búsqueda de `yt-dlp.exe` ignora entradas relativas del `PATH`.
+- **Hosters**: MediaFire solo acepta enlaces directos HTTPS de `mediafire.com`; Gofile solo adjunta su cookie a enlaces HTTPS de `gofile.io` y limita la profundidad de carpetas a 16 niveles.
+- **Archivos y enlaces**: `open_external_link` solo acepta URLs `https://`; `open_file` valida archivos regulares con `symlink_metadata` y bloquea extensiones ejecutables (`.exe`, `.msi`, `.bat`, `.cmd`, `.ps1`, `.vbs`, `.scr`, `.com`, `.pif`, `.lnk`), abriendo la carpeta contenedora en su lugar. Las ventanas de login solo navegan por HTTPS a dominios de autenticación legítimos (`pixiv.net`, `x.com`, `twitter.com`, `accounts.google.com`, `appleid.apple.com`).
+- **ZIP / Ugoira**: cada frame se lee con un límite de 32 MiB para mitigar ZIP bombs; los errores de red omiten la URL para no filtrar tokens. La dependencia `zip` se mantiene en 2.6.1 (rama 2.x) con esta mitigación como control compensatorio.
 
 ## Licencia
 

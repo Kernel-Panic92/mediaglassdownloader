@@ -339,20 +339,35 @@ fn open_external_url(url: &str) -> Result<(), String> {
 }
 
 fn is_allowed_external_url(raw: &str) -> bool {
+    // Solo URLs HTTPS válidas: se rechazan file://, cmd:, javascript:, http://, etc.
     let Ok(url) = Url::parse(raw.trim()) else {
         return false;
     };
+    url.scheme() == "https" && url.host_str().is_some_and(|host| !host.trim().is_empty())
+}
+
+/// Dominios legítimos a los que pueden navegar las ventanas de inicio de sesión.
+const LOGIN_ALLOWED_DOMAINS: &[&str] = &[
+    "pixiv.net",
+    "x.com",
+    "twitter.com",
+    "accounts.google.com",
+    "appleid.apple.com",
+];
+
+fn is_allowed_login_url(url: &Url) -> bool {
     if url.scheme() != "https" {
         return false;
     }
-    let Some(host) = url.host_str() else {
+    let Some(host) = url.host_str().map(str::to_ascii_lowercase) else {
         return false;
     };
-    host.eq_ignore_ascii_case("github.com")
-        && url
-            .path()
-            .to_ascii_lowercase()
-            .starts_with("/kernel-panic92/mediaglassdownloader")
+    LOGIN_ALLOWED_DOMAINS.iter().any(|domain| {
+        host == *domain
+            || host
+                .strip_suffix(domain)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+    })
 }
 
 /// Convierte una etiqueta semver (con o sin prefijo v) en una tupla comparable.
@@ -474,6 +489,64 @@ fn open_file_with_system(file: &Path) -> std::io::Result<()> {
         .arg(file)
         .spawn()
         .map(|_| ())
+}
+
+const BLOCKED_OPEN_FILE_EXTENSIONS: &[&str] = &[
+    "exe", "msi", "bat", "cmd", "ps1", "vbs", "scr", "com", "pif", "lnk",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenFileDecision {
+    Open,
+    BlockedExecutable,
+}
+
+fn has_blocked_executable_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            BLOCKED_OPEN_FILE_EXTENSIONS
+                .iter()
+                .any(|blocked| extension.eq_ignore_ascii_case(blocked))
+        })
+}
+
+/// Valida que la ruta sea un archivo regular existente (sin seguir symlinks) y
+/// decide si es seguro abrirla directamente o si es una extensión ejecutable.
+fn classify_open_file_path(path: &Path) -> Result<OpenFileDecision, String> {
+    if path.as_os_str().is_empty() {
+        return Err("La ruta del archivo está vacía.".to_string());
+    }
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|_| "El archivo ya no existe o aún no está disponible.".to_string())?;
+    if !metadata.file_type().is_file() {
+        return Err("La ruta no corresponde a un archivo regular.".to_string());
+    }
+    if has_blocked_executable_extension(path) {
+        Ok(OpenFileDecision::BlockedExecutable)
+    } else {
+        Ok(OpenFileDecision::Open)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn open_folder_selecting_file_with_system(file: &Path) -> std::io::Result<()> {
+    std::process::Command::new("explorer.exe")
+        .arg("/select,")
+        .arg(file)
+        .spawn()
+        .map(|_| ())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn open_folder_selecting_file_with_system(file: &Path) -> std::io::Result<()> {
+    match file.parent() {
+        Some(parent) => open_folder_with_system(parent),
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "La carpeta contenedora no existe.",
+        )),
+    }
 }
 
 async fn toggle_queue_from_tray(app: AppHandle) {
@@ -2052,7 +2125,8 @@ async fn start_pixiv_login(
                     }
                     false
                 } else {
-                    true
+                    // Solo se permite navegar por HTTPS a dominios de autenticación.
+                    is_allowed_login_url(url)
                 }
             })
             .build()
@@ -2167,12 +2241,21 @@ async fn start_x_login(app: AppHandle, state: State<'_, AppState>) -> Result<Pub
             .resizable(true)
             .data_directory(x_data_dir)
             .on_navigation(move |url| {
+                if !is_allowed_login_url(url) {
+                    return false;
+                }
                 if is_x_home_url(url) {
                     home_flag.store(true, Ordering::Relaxed);
                 }
                 true
             })
-            .on_new_window(|_url, _features| NewWindowResponse::Allow)
+            .on_new_window(|url, _features| {
+                if is_allowed_login_url(&url) {
+                    NewWindowResponse::Allow
+                } else {
+                    NewWindowResponse::Deny
+                }
+            })
             .build()
             .map_err(|error| {
                 format!("No se pudo abrir la ventana de inicio de sesión de X: {error}")
@@ -2657,10 +2740,17 @@ fn open_file(path: String) -> Result<(), String> {
         return Err("La ruta del archivo está vacía.".to_string());
     }
     let file = Path::new(trimmed);
-    if !file.is_file() {
-        return Err("El archivo ya no existe o aún no está disponible.".to_string());
+    match classify_open_file_path(file)? {
+        OpenFileDecision::Open => open_file_with_system(file)
+            .map_err(|error| format!("No se pudo abrir el archivo: {error}")),
+        OpenFileDecision::BlockedExecutable => {
+            let _ = open_folder_selecting_file_with_system(file);
+            Err(
+                "Por seguridad, MediaGlass no abre archivos ejecutables o accesos directos (.exe, .msi, .bat, .cmd, .ps1, .vbs, .scr, .com, .pif, .lnk). Se abrió la carpeta contenedora para que lo revises manualmente."
+                    .to_string(),
+            )
+        }
     }
-    open_file_with_system(file).map_err(|error| format!("No se pudo abrir el archivo: {error}"))
 }
 
 fn main() {
@@ -3079,5 +3169,95 @@ mod tests {
         assert!(!is_x_home_url(
             &Url::parse("https://x.com/i/flow/login").unwrap()
         ));
+    }
+
+    #[test]
+    fn open_external_link_accepts_only_valid_https_urls() {
+        assert!(is_allowed_external_url(
+            "https://www.gnu.org/licenses/gpl-3.0.html"
+        ));
+        assert!(is_allowed_external_url(
+            "https://github.com/Kernel-Panic92/mediaglassdownloader/releases/latest"
+        ));
+        for url in [
+            "http://www.gnu.org/licenses/gpl-3.0.html",
+            "file:///C:/Windows/win.ini",
+            "file://server/share/archivo.exe",
+            "cmd:/c calc",
+            "cmd.exe",
+            "javascript:alert(1)",
+            "data:text/html,hola",
+            "mailto:alguien@example.com",
+            "https://",
+            "",
+        ] {
+            assert!(
+                !is_allowed_external_url(url),
+                "no debería aceptar el enlace: {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn open_file_blocks_executables_and_non_regular_files() {
+        let dir =
+            std::env::temp_dir().join(format!("mediaglass-open-file-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let image = dir.join("foto.png");
+        std::fs::write(&image, b"png").unwrap();
+        assert_eq!(classify_open_file_path(&image), Ok(OpenFileDecision::Open));
+
+        for extension in [
+            "exe", "msi", "bat", "cmd", "ps1", "vbs", "scr", "com", "pif", "lnk", "EXE", "Lnk",
+        ] {
+            let blocked = dir.join(format!("peligroso.{extension}"));
+            std::fs::write(&blocked, b"x").unwrap();
+            assert_eq!(
+                classify_open_file_path(&blocked),
+                Ok(OpenFileDecision::BlockedExecutable),
+                "extensión {extension} debe bloquearse"
+            );
+        }
+
+        assert!(classify_open_file_path(&dir).is_err());
+        assert!(classify_open_file_path(&dir.join("no-existe.png")).is_err());
+        assert!(classify_open_file_path(Path::new("   ")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn login_windows_only_navigate_to_legitimate_auth_domains() {
+        for allowed in [
+            "https://app-api.pixiv.net/web/v1/login",
+            "https://accounts.pixiv.net/login",
+            "https://x.com/i/flow/login",
+            "https://twitter.com/i/flow/login",
+            "https://api.x.com/2/oauth2/authorize",
+            "https://accounts.google.com/o/oauth2/v2/auth",
+            "https://appleid.apple.com/auth/authorize",
+        ] {
+            assert!(
+                is_allowed_login_url(&Url::parse(allowed).unwrap()),
+                "debería permitir: {allowed}"
+            );
+        }
+        for blocked in [
+            "http://x.com/i/flow/login",
+            "http://accounts.pixiv.net/login",
+            "https://x.com.evil.example/i/flow/login",
+            "https://accounts.google.com.evil.example/",
+            "https://evil.example/login",
+            "https://evilpixiv.net/login",
+            "https://example.com/https://x.com",
+            "file:///C:/Windows/win.ini",
+            "javascript:alert(1)",
+            "pixiv://account/login?code=abc",
+        ] {
+            assert!(
+                !is_allowed_login_url(&Url::parse(blocked).unwrap()),
+                "no debería permitir: {blocked}"
+            );
+        }
     }
 }

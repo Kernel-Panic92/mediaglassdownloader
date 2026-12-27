@@ -466,8 +466,9 @@ fn build_http_client() -> reqwest::Client {
         .unwrap_or_else(|_| reqwest::Client::new())
 }
 
-fn reqwest_error_text(error: &reqwest::Error) -> String {
-    error.to_string().replace('\n', " ")
+fn reqwest_error_text(error: reqwest::Error) -> String {
+    // without_url evita filtrar tokens/query params de la URL en logs y errores.
+    error.without_url().to_string().replace('\n', " ")
 }
 
 fn is_retryable_status(status: StatusCode) -> bool {
@@ -1067,7 +1068,7 @@ async fn download_once(
                     Err(error) => {
                         return Err(DownloadError::retryable(format!(
                             "No se pudo conectar con el servidor: {}",
-                            reqwest_error_text(&error)
+                            reqwest_error_text(error)
                         )));
                     }
                 }
@@ -1323,7 +1324,7 @@ async fn download_once(
                         }
                         return Err(DownloadError::retryable(format!(
                             "Corte de red durante la descarga: {}",
-                            reqwest_error_text(&error)
+                            reqwest_error_text(error)
                         )));
                     }
                     None => break,
@@ -1812,14 +1813,22 @@ pub(crate) fn convert_ugoira_zip_to_gif(
             return Err("La animación Ugoira contiene un frame sin nombre.".to_string());
         }
 
-        let mut entry = archive.by_name(name).map_err(|error| {
+        let entry = archive.by_name(name).map_err(|error| {
             format!("No se encontró el frame '{name}' dentro del ZIP de Ugoira: {error}")
         })?;
+        // Defensa contra ZIP bombs: nunca se descomprimen más de 32 MiB por frame.
+        const MAX_UGOIRA_FRAME_BYTES: u64 = 32 * 1024 * 1024;
+        let mut limited = entry.take(MAX_UGOIRA_FRAME_BYTES + 1);
         let mut bytes = Vec::new();
-        entry.read_to_end(&mut bytes).map_err(|error| {
+        limited.read_to_end(&mut bytes).map_err(|error| {
             format!("No se pudo leer el frame '{name}' del ZIP de Ugoira: {error}")
         })?;
-        drop(entry);
+        if bytes.len() as u64 > MAX_UGOIRA_FRAME_BYTES {
+            return Err(format!(
+                "El frame '{name}' de Ugoira supera el límite de seguridad de 32 MiB."
+            ));
+        }
+        drop(limited);
 
         let image = image::load_from_memory(&bytes).map_err(|error| {
             format!("No se pudo decodificar el frame '{name}' de Ugoira: {error}")
@@ -2125,6 +2134,35 @@ mod tests {
                 .unwrap_err();
         assert!(error.contains("no contiene frames"));
         assert!(!dir.join("salida.gif").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_ugoira_frame_over_32_mib() {
+        let dir =
+            std::env::temp_dir().join(format!("mediaglass-ugoira-bomb-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip_path = dir.join("bomb.zip");
+        let gif_path = dir.join("salida.gif");
+        {
+            let file = StdFile::create(&zip_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zip.start_file("bomb.bin", options).unwrap();
+            let chunk = vec![0u8; 1024 * 1024];
+            for _ in 0..33 {
+                zip.write_all(&chunk).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        let frames = vec![UgoiraFrame {
+            file: "bomb.bin".to_string(),
+            delay_ms: 100,
+        }];
+        let error = convert_ugoira_zip_to_gif(&zip_path, &gif_path, &frames).unwrap_err();
+        assert!(error.contains("32 MiB"), "error inesperado: {error}");
+        assert!(!gif_path.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

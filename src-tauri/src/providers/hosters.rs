@@ -231,9 +231,19 @@ fn extract_html_attr(tag: &str, attribute: &str) -> Option<String> {
     None
 }
 
+/// Solo acepta enlaces directos HTTPS alojados en MediaFire (incluidos sus
+/// subdominios de descarga como download123.mediafire.com).
 fn is_direct_download_href(href: &str) -> bool {
-    let lower = href.to_ascii_lowercase();
-    lower.starts_with("https://download") || lower.starts_with("http://download")
+    let Ok(parsed) = Url::parse(href.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    host_matches(&host, &["mediafire.com"])
 }
 
 /// Extrae el href del botón #downloadButton del HTML de MediaFire.
@@ -630,6 +640,24 @@ impl PlatformProvider for PixeldrainProvider {
 
 /* --------------------------------- Gofile ------------------------------- */
 
+/// Límite de anidamiento para evitar stack overflow con JSON malformados.
+const GOFILE_MAX_DEPTH: usize = 16;
+
+/// Los enlaces de descarga de Gofile solo son confiables si usan HTTPS y
+/// pertenecen a gofile.io (el dominio que recibe la cookie accountToken).
+fn is_trusted_gofile_link(link: &str) -> bool {
+    let Ok(parsed) = Url::parse(link.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    host_matches(&host, &["gofile.io"])
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GofileFile {
     pub id: String,
@@ -681,7 +709,15 @@ pub fn parse_gofile_account_token(json: &str) -> Result<String, String> {
         .ok_or_else(|| "Gofile no devolvió un token temporal.".to_string())
 }
 
-fn collect_gofile_node(node: &Value, fallback_id: Option<&str>, out: &mut Vec<GofileFile>) {
+fn collect_gofile_node(
+    node: &Value,
+    fallback_id: Option<&str>,
+    out: &mut Vec<GofileFile>,
+    depth: usize,
+) {
+    if depth > GOFILE_MAX_DEPTH {
+        return;
+    }
     let Some(object) = node.as_object() else {
         return;
     };
@@ -692,7 +728,7 @@ fn collect_gofile_node(node: &Value, fallback_id: Option<&str>, out: &mut Vec<Go
         .to_ascii_lowercase();
     if node_type == "folder" || object.get("children").is_some() {
         if let Some(children) = object.get("children") {
-            collect_gofile_children(Some(children), out);
+            collect_gofile_children(Some(children), out, depth + 1);
         }
         return;
     }
@@ -707,25 +743,30 @@ fn collect_gofile_node(node: &Value, fallback_id: Option<&str>, out: &mut Vec<Go
         .get("name")
         .and_then(value_as_string)
         .unwrap_or_else(|| format!("gofile_{id}"));
+    // Un enlace ajeno o sin HTTPS se descarta: la tarea usará el espejo oficial
+    // de Gofile y nunca enviará la cookie accountToken a otro dominio.
     let link = object
         .get("link")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|link| link.starts_with("http://") || link.starts_with("https://"))
+        .filter(|link| is_trusted_gofile_link(link))
         .map(str::to_string);
     out.push(GofileFile { id, name, link });
 }
 
-fn collect_gofile_children(children: Option<&Value>, out: &mut Vec<GofileFile>) {
+fn collect_gofile_children(children: Option<&Value>, out: &mut Vec<GofileFile>, depth: usize) {
+    if depth > GOFILE_MAX_DEPTH {
+        return;
+    }
     match children {
         Some(Value::Object(map)) => {
             for (key, child) in map {
-                collect_gofile_node(child, Some(key.as_str()), out);
+                collect_gofile_node(child, Some(key.as_str()), out, depth);
             }
         }
         Some(Value::Array(items)) => {
             for child in items {
-                collect_gofile_node(child, None, out);
+                collect_gofile_node(child, None, out, depth);
             }
         }
         _ => {}
@@ -748,7 +789,7 @@ pub fn parse_gofile_contents(json: &str) -> Result<GofileFolder, String> {
         .filter(|name| !name.is_empty())
         .map(str::to_string);
     let mut files = Vec::new();
-    collect_gofile_children(data.get("children"), &mut files);
+    collect_gofile_children(data.get("children"), &mut files, 0);
     if files.is_empty() {
         return Err("La carpeta de Gofile no contiene archivos descargables.".to_string());
     }
@@ -756,7 +797,11 @@ pub fn parse_gofile_contents(json: &str) -> Result<GofileFolder, String> {
 }
 
 fn gofile_direct_url(file: &GofileFile) -> String {
-    if let Some(link) = file.link.as_deref() {
+    if let Some(link) = file
+        .link
+        .as_deref()
+        .filter(|link| is_trusted_gofile_link(link))
+    {
         return link.to_string();
     }
     format!(
@@ -1362,5 +1407,95 @@ mod tests {
 
         let without_dl = parse_dropbox_url("https://www.dropbox.com/s/abc123/video.mp4").unwrap();
         assert!(without_dl.direct_url.contains("dl=1"));
+    }
+
+    #[test]
+    fn rejects_non_https_and_foreign_hosts_in_mediafire_and_gofile() {
+        assert!(is_direct_download_href(
+            "https://download123.mediafire.com/abc/file.zip?token=1"
+        ));
+        assert!(is_direct_download_href(
+            "https://mediafire.com/download/abc"
+        ));
+        for href in [
+            "http://download123.mediafire.com/abc/file.zip",
+            "https://download123.mediafire.com.evil.example/file.zip",
+            "https://evil.example/download123.mediafire.com/file.zip",
+            "https://notmediafire.com/file.zip",
+            "javascript:alert(1)",
+            "file:///C:/Windows/win.ini",
+        ] {
+            assert!(!is_direct_download_href(href), "no debería aceptar: {href}");
+        }
+        let html =
+            r#"<a id="downloadButton" href="https://evil.example/archivo.exe">Descargar</a>"#;
+        assert!(parse_mediafire_download_url(html).is_none());
+
+        assert!(is_trusted_gofile_link(
+            "https://store.gofile.io/download/web/file/foto.png"
+        ));
+        assert!(is_trusted_gofile_link("https://gofile.io/d/abc123"));
+        for link in [
+            "http://store.gofile.io/download/web/file/foto.png",
+            "https://store.gofile.io.evil.example/download/web/file/foto.png",
+            "https://evil.example/gofile.io/foto.png",
+            "https://evilgofile.io/foto.png",
+            "javascript:alert(1)",
+        ] {
+            assert!(!is_trusted_gofile_link(link), "no debería aceptar: {link}");
+        }
+
+        let json = r#"{
+            "status": "ok",
+            "data": {
+                "name": "Carpeta mixta",
+                "children": {
+                    "foreign": { "id": "f1", "name": "payload.exe", "type": "file", "link": "https://evil.example/payload.exe" },
+                    "insecure": { "id": "f2", "name": "foto.png", "type": "file", "link": "http://store.gofile.io/download/web/f2/foto.png" },
+                    "ok": { "id": "f3", "name": "video.mp4", "type": "file", "link": "https://store.gofile.io/download/web/f3/video.mp4" }
+                }
+            }
+        }"#;
+        let folder = parse_gofile_contents(json).unwrap();
+        let foreign = folder.files.iter().find(|file| file.id == "f1").unwrap();
+        let insecure = folder.files.iter().find(|file| file.id == "f2").unwrap();
+        let trusted = folder.files.iter().find(|file| file.id == "f3").unwrap();
+        assert_eq!(foreign.link, None);
+        assert_eq!(insecure.link, None);
+        assert_eq!(
+            gofile_direct_url(foreign),
+            "https://store.gofile.io/download/f1/payload.exe"
+        );
+        assert_eq!(
+            gofile_direct_url(insecure),
+            "https://store.gofile.io/download/f2/foto.png"
+        );
+        assert_eq!(
+            gofile_direct_url(trusted),
+            "https://store.gofile.io/download/web/f3/video.mp4"
+        );
+    }
+
+    #[test]
+    fn caps_gofile_folder_depth() {
+        let levels = 40;
+        let mut json = String::from(
+            r#"{"status":"ok","data":{"name":"Raíz","type":"folder","children":{"shallow":{"id":"s1","name":"ok.txt","type":"file","link":"https://store.gofile.io/download/web/s1/ok.txt"},"deep":"#,
+        );
+        for level in 0..levels {
+            json.push_str(&format!(
+                r#"{{"id":"deep{level}","name":"deep","type":"folder","children":{{"next":"#
+            ));
+        }
+        json.push_str(
+            r#"{"id":"leaf","name":"leaf.txt","type":"file","link":"https://store.gofile.io/download/web/leaf/leaf.txt"}"#,
+        );
+        for _ in 0..levels {
+            json.push_str("}}");
+        }
+        json.push_str("}}}");
+        let folder = parse_gofile_contents(&json).unwrap();
+        assert_eq!(folder.files.len(), 1);
+        assert_eq!(folder.files[0].name, "ok.txt");
     }
 }

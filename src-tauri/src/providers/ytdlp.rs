@@ -12,8 +12,9 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Manager};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use url::Url;
 use uuid::Uuid;
 
@@ -25,6 +26,8 @@ use crate::providers::{PlatformProvider, ResolveContext};
 const YT_DLP_FILENAME: &str = "yt-dlp.exe";
 const YT_DLP_DOWNLOAD_URL: &str =
     "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
+const YT_DLP_CHECKSUMS_URL: &str =
+    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS";
 const YT_DLP_DOWNLOAD_USER_AGENT: &str =
     "MediaGlass/0.2 (Windows desktop downloader; yt-dlp bootstrap)";
 const METADATA_TIMEOUT: Duration = Duration::from_secs(90);
@@ -836,11 +839,122 @@ fn build_ytdlp_tasks(
     }
 }
 
-fn find_in_path(name: &str) -> Option<PathBuf> {
-    let paths = std::env::var_os("PATH")?;
-    std::env::split_paths(&paths)
+fn find_in_path_in(paths: &std::ffi::OsStr, name: &str) -> Option<PathBuf> {
+    std::env::split_paths(paths)
+        // Ignora entradas relativas (".", "") para no ejecutar un yt-dlp.exe
+        // arbitrario colocado en el directorio actual.
+        .filter(|directory| directory.is_absolute())
         .map(|directory| directory.join(name))
         .find(|candidate| candidate.is_file())
+}
+
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    find_in_path_in(&paths, name)
+}
+
+/// Extrae el SHA-256 esperado para `file_name` desde el archivo SHA2-256SUMS.
+fn parse_sha256_for_file(checksums: &str, file_name: &str) -> Option<String> {
+    for line in checksums.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        let Some(name) = parts.next() else {
+            continue;
+        };
+        let name = name.trim_start_matches('*');
+        if name == file_name
+            && hash.len() == 64
+            && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+async fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    let mut file = tokio::fs::File::open(path).await.map_err(|error| {
+        format!(
+            "No se pudo abrir '{}' para verificar su SHA-256: {error}",
+            path.display()
+        )
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer).await.map_err(|error| {
+            format!(
+                "No se pudo leer '{}' para verificar su SHA-256: {error}",
+                path.display()
+            )
+        })?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hex_encode(&hasher.finalize()))
+}
+
+/// Verifica el SHA-256 de un archivo contra el hash hexadecimal esperado.
+async fn verify_sha256_file(path: &Path, expected_hex: &str) -> Result<(), String> {
+    let expected = expected_hex.trim().to_ascii_lowercase();
+    if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("El hash SHA-256 esperado no tiene un formato válido.".to_string());
+    }
+    let actual = sha256_file_hex(path).await?;
+    if actual != expected {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("archivo");
+        return Err(format!(
+            "El SHA-256 de '{name}' no coincide (esperado {expected}, obtenido {actual})."
+        ));
+    }
+    Ok(())
+}
+
+async fn fetch_yt_dlp_expected_sha256(client: &Client) -> Result<String, String> {
+    let response = client
+        .get(YT_DLP_CHECKSUMS_URL)
+        .header(reqwest::header::USER_AGENT, YT_DLP_DOWNLOAD_USER_AGENT)
+        .send()
+        .await
+        .map_err(|error| {
+            format!(
+                "No se pudo descargar SHA2-256SUMS de yt-dlp: {}",
+                error.without_url()
+            )
+        })?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!(
+            "No se pudo descargar SHA2-256SUMS de yt-dlp (HTTP {}).",
+            status.as_u16()
+        ));
+    }
+    let body = response.text().await.map_err(|error| {
+        format!(
+            "No se pudo leer SHA2-256SUMS de yt-dlp: {}",
+            error.without_url()
+        )
+    })?;
+    parse_sha256_for_file(&body, YT_DLP_FILENAME).ok_or_else(|| {
+        "SHA2-256SUMS no contiene un hash SHA-256 válido para yt-dlp.exe.".to_string()
+    })
 }
 
 /// Localiza yt-dlp.exe en app_data_dir/bin o en PATH; si falta, lo descarga.
@@ -893,6 +1007,9 @@ async fn download_yt_dlp_to(
         .timeout(Duration::from_secs(300))
         .build()
         .map_err(|error| format!("No se pudo preparar la descarga de yt-dlp: {error}"))?;
+
+    // Obtiene primero el hash oficial publicado por el release de yt-dlp.
+    let expected_sha256 = fetch_yt_dlp_expected_sha256(&client).await?;
 
     let response = client
         .get(YT_DLP_DOWNLOAD_URL)
@@ -954,6 +1071,19 @@ async fn download_yt_dlp_to(
         ));
     }
     drop(file);
+
+    if let Err(error) = verify_sha256_file(&temp_path, &expected_sha256).await {
+        let _ = tokio::fs::remove_file(&temp_path).await;
+        return Err(format!(
+            "No se pudo verificar la integridad de yt-dlp.exe: {error} Se eliminó el temporal y no se instaló."
+        ));
+    }
+    emit_log(
+        app,
+        "info",
+        "SHA-256 de yt-dlp.exe verificado correctamente.",
+        None,
+    );
 
     if target.exists() {
         if let Err(error) = tokio::fs::remove_file(target).await {
@@ -1151,6 +1281,7 @@ async fn run_yt_dlp_metadata_command(
     if let Some(browser) = cookies_browser {
         command.arg("--cookies-from-browser").arg(browser);
     }
+    command.arg("--");
     command.arg(&target.url);
     command.kill_on_drop(true);
 
@@ -1729,5 +1860,44 @@ mod tests {
         assert_eq!(tasks[0].group_id, "tiktok-video-7312345678901234567");
         assert_eq!(tasks[0].group_title, "Video TikTok");
         assert!(Path::new(&tasks[0].dest_path).starts_with(Path::new("C:/Descargas/TikTok")));
+    }
+
+    #[test]
+    fn parses_yt_dlp_sha256_checksum_and_ignores_other_files() {
+        let sums = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA  yt-dlp_linux\n                    0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef *yt-dlp.exe\n                    ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff  other.exe\n";
+        assert_eq!(
+            parse_sha256_for_file(sums, YT_DLP_FILENAME).as_deref(),
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+        assert!(parse_sha256_for_file("no-es-un-hash  yt-dlp.exe\n", "yt-dlp.exe").is_none());
+        assert!(parse_sha256_for_file("", "yt-dlp.exe").is_none());
+    }
+
+    #[tokio::test]
+    async fn verifies_yt_dlp_sha256_and_rejects_mismatch() {
+        let path =
+            std::env::temp_dir().join(format!("mediaglass-ytdlp-sha-{}.bin", uuid::Uuid::new_v4()));
+        tokio::fs::write(&path, b"abc").await.unwrap();
+        let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        verify_sha256_file(&path, expected).await.unwrap();
+        let error = verify_sha256_file(&path, &"0".repeat(64))
+            .await
+            .unwrap_err();
+        assert!(error.contains("no coincide"));
+        assert!(verify_sha256_file(&path, "hash-invalido").await.is_err());
+        let _ = tokio::fs::remove_file(&path).await;
+    }
+
+    #[test]
+    fn path_lookup_ignores_relative_entries() {
+        let dir =
+            std::env::temp_dir().join(format!("mediaglass-ytdlp-path-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let expected = dir.join(YT_DLP_FILENAME);
+        std::fs::write(&expected, b"placeholder").unwrap();
+        let joined = std::env::join_paths([Path::new("."), dir.as_path()]).unwrap();
+        assert_eq!(find_in_path_in(&joined, YT_DLP_FILENAME), Some(expected));
+        assert!(find_in_path_in(std::ffi::OsStr::new(".;relative"), YT_DLP_FILENAME).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
