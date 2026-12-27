@@ -15,6 +15,7 @@
   const GITHUB_REPO_URL = "https://github.com/Kernel-Panic92/mediaglassdownloader";
   const GITHUB_RELEASES_URL = GITHUB_REPO_URL + "/releases";
   const GITHUB_ISSUES_URL = GITHUB_REPO_URL + "/issues";
+  const GPL_LICENSE_URL = "https://www.gnu.org/licenses/gpl-3.0.html";
   const DOWNLOADS_FILTER_KEY = "mediaglass.downloads.filter";
   const HOSTER_CLASS_MAP = {
     mediafire: "mediafire",
@@ -295,6 +296,7 @@
       "about-copy-diagnostics-btn",
       "about-diagnostics-status",
       "about-show-license-btn",
+      "about-open-gpl-link",
       "about-license-text",
     ];
     for (const id of ids) {
@@ -734,6 +736,12 @@
     els.aboutOpenReleasesBtn.addEventListener("click", () => openExternalUrl(GITHUB_RELEASES_URL));
     els.aboutCopyDiagnosticsBtn.addEventListener("click", handleCopyDiagnostics);
     els.aboutShowLicenseBtn.addEventListener("click", handleToggleLicense);
+    if (els.aboutOpenGplLink) {
+      els.aboutOpenGplLink.addEventListener("click", (event) => {
+        event.preventDefault();
+        openExternalUrl(GPL_LICENSE_URL);
+      });
+    }
     els.openDownloadsFolderBtn.addEventListener("click", handleOpenDownloadsFolder);
     els.saveTokenBtn.addEventListener("click", handleSavePixivToken);
     els.forgetTokenBtn.addEventListener("click", handleForgetToken);

@@ -4,6 +4,7 @@ version = "0.7.0"
 description = "Descargador de escritorio ultraliviano con estetica Liquid Glass"
 authors = ["MediaGlass"]
 edition = "2021"
+license = "GPL-3.0-or-later"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

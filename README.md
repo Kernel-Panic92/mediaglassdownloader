@@ -90,4 +90,6 @@ Los secretos se guardan en texto plano dentro del perfil de usuario de Windows; 
 
 ## Licencia
 
-MIT © 2026 Kernel-Panic92. Consulta [LICENSE](LICENSE).
+MediaGlass se distribuye bajo la **GNU General Public License v3.0 o posterior (GPL-3.0-or-later)**. Puedes usar, estudiar, compartir y modificar el software libremente; si lo redistribuyes, debes hacerlo bajo la misma licencia y poner el código fuente a disposición de los usuarios.
+
+Consulta el texto completo en [LICENSE](LICENSE) o en https://www.gnu.org/licenses/gpl-3.0.html.
