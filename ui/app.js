@@ -137,6 +137,13 @@
     updatingCheck: false,
     updateInfo: null,
     updateError: null,
+    liveUpdate: null,
+    liveUpdateInstalling: false,
+    liveUpdateStage: "",
+    liveUpdateDownloaded: 0,
+    liveUpdateTotal: null,
+    liveUpdatePercent: 0,
+    liveUpdateError: "",
     detectSeq: 0,
     detectTimer: null,
   };
@@ -316,7 +323,9 @@
       "update-banner",
       "update-banner-text",
       "update-banner-open",
+      "update-banner-install",
       "update-banner-dismiss",
+      "about-install-update-btn",
     ];
     for (const id of ids) {
       els[camel(id)] = document.getElementById(id);
@@ -381,6 +390,9 @@
     });
     await listen("metrics-updated", (event) => {
       routeBackendEvent({ type: "metrics-updated", payload: event ? event.payload : null });
+    });
+    await listen("update-progress", (event) => {
+      routeBackendEvent({ type: "update-progress", payload: event ? event.payload : null });
     });
     await listen("clipboard-url-detected", (event) => {
       routeBackendEvent({ type: "clipboard-url-detected", payload: event ? event.payload : null });
@@ -584,6 +596,10 @@
       applyMetricsUpdated(event.payload);
       return;
     }
+    if (event.type === "update-progress") {
+      handleUpdateProgress(event.payload);
+      return;
+    }
     if (event.type === "clipboard-url-detected") {
       handleClipboardUrlDetected(event.payload);
       return;
@@ -762,8 +778,14 @@
     if (els.updateBannerOpen) {
       els.updateBannerOpen.addEventListener("click", handleUpdateBannerOpen);
     }
+    if (els.updateBannerInstall) {
+      els.updateBannerInstall.addEventListener("click", handleInstallLiveUpdate);
+    }
     if (els.updateBannerDismiss) {
       els.updateBannerDismiss.addEventListener("click", handleUpdateBannerDismiss);
+    }
+    if (els.aboutInstallUpdateBtn) {
+      els.aboutInstallUpdateBtn.addEventListener("click", handleInstallLiveUpdate);
     }
     if (els.aboutOpenGplLink) {
       els.aboutOpenGplLink.addEventListener("click", (event) => {
@@ -2562,6 +2584,16 @@
     let showPanel = false;
     let text = "";
     let showRelease = false;
+    let showInstall = false;
+    const liveInfo = state.liveUpdate;
+    const canLiveInstall = Boolean(
+      state.updateInfo &&
+        state.updateInfo.updateAvailable &&
+        liveInfo &&
+        liveInfo.available &&
+        liveInfo.canInstall &&
+        !isUpdateDismissed(state.updateInfo)
+    );
     if (state.updatingCheck) {
       showPanel = true;
       text = "Consultando GitHub...";
@@ -2577,7 +2609,15 @@
           " (actual v" +
           state.updateInfo.currentVersion +
           ").";
-        showRelease = true;
+        if (liveInfo && liveInfo.portable) {
+          text +=
+            " Estás en modo portable: descarga el instalador desde GitHub Releases.";
+        }
+        if (canLiveInstall) {
+          showInstall = true;
+        } else {
+          showRelease = true;
+        }
       } else {
         text = "Ya tienes la última versión (v" + state.updateInfo.currentVersion + ").";
       }
@@ -2585,6 +2625,10 @@
     setHidden(els.aboutUpdatePanel, !showPanel);
     setText(els.aboutUpdateText, text);
     setHidden(els.aboutOpenReleaseBtn, !showRelease);
+    if (els.aboutInstallUpdateBtn) {
+      setHidden(els.aboutInstallUpdateBtn, !showInstall);
+      els.aboutInstallUpdateBtn.disabled = state.liveUpdateInstalling;
+    }
     applyUpdateNotification(state.updateInfo);
   }
 
@@ -2625,6 +2669,8 @@
   function applyUpdateNotification(info) {
     const available = Boolean(info && info.updateAvailable && info.latestVersion);
     const show = available && !isUpdateDismissed(info);
+    const live = state.liveUpdate;
+    const canInstall = show && Boolean(live && live.available && live.canInstall);
     if (els.navAboutBadge) {
       setHidden(els.navAboutBadge, !show);
     }
@@ -2636,6 +2682,104 @@
           "MediaGlass v" + normalizeUpdateVersionLabel(info.latestVersion) + " disponible"
         );
       }
+      if (els.updateBannerOpen) {
+        setHidden(els.updateBannerOpen, canInstall);
+      }
+      if (els.updateBannerInstall) {
+        setHidden(els.updateBannerInstall, !canInstall);
+        els.updateBannerInstall.disabled = state.liveUpdateInstalling;
+      }
+      if (els.updateBannerDismiss) {
+        els.updateBannerDismiss.disabled = state.liveUpdateInstalling;
+      }
+    }
+    updateLiveUpdateProgressUi();
+  }
+
+  function updateLiveUpdateProgressUi() {
+    const labels = {
+      downloading: "Descargando actualización...",
+      verifying: "Verificando firma e instalando...",
+      restarting: "Reiniciando MediaGlass...",
+    };
+    const visible = state.liveUpdateInstalling;
+    const stageLabel = labels[state.liveUpdateStage] || labels.downloading;
+    const percentValue = Math.max(0, Math.min(100, Math.round(state.liveUpdatePercent || 0)));
+    for (const block of document.querySelectorAll("[data-update-progress]")) {
+      setHidden(block, !visible);
+      if (!visible) {
+        continue;
+      }
+      setText(block.querySelector("[data-update-status]"), stageLabel);
+      setText(block.querySelector("[data-update-percent]"), percentValue + "%");
+      const track = block.querySelector(".update-progress-track");
+      setAttr(track, "aria-valuenow", String(percentValue));
+      const fill = block.querySelector("[data-update-fill]");
+      if (fill) {
+        fill.style.transform = "scaleX(" + (percentValue / 100).toFixed(4) + ")";
+      }
+    }
+  }
+
+  function handleUpdateProgress(payload) {
+    if (!payload || typeof payload !== "object") {
+      return;
+    }
+    const stage = typeof payload.stage === "string" ? payload.stage : "downloading";
+    const downloaded = Number(payload.downloadedBytes);
+    const total = payload.totalBytes === null || payload.totalBytes === undefined
+      ? null
+      : Number(payload.totalBytes);
+    let percent = Number(payload.percent);
+    if (!Number.isFinite(percent)) {
+      percent =
+        Number.isFinite(total) && total > 0 && Number.isFinite(downloaded)
+          ? (downloaded / total) * 100
+          : 0;
+    }
+    if (stage === "verifying" || stage === "restarting") {
+      percent = 100;
+    }
+    state.liveUpdateStage = stage;
+    state.liveUpdateDownloaded = Number.isFinite(downloaded) ? downloaded : 0;
+    state.liveUpdateTotal = Number.isFinite(total) && total > 0 ? total : null;
+    state.liveUpdatePercent = Math.max(0, Math.min(100, percent));
+    if (state.liveUpdateInstalling) {
+      updateLiveUpdateProgressUi();
+    }
+  }
+
+  async function handleInstallLiveUpdate() {
+    if (state.liveUpdateInstalling) {
+      return;
+    }
+    const live = state.liveUpdate;
+    if (!state.updateInfo || !state.updateInfo.updateAvailable || !live || !live.canInstall) {
+      showToast(
+        "La actualización en vivo no está disponible; descarga la nueva versión desde GitHub Releases.",
+        "info"
+      );
+      return;
+    }
+    state.liveUpdateInstalling = true;
+    state.liveUpdateError = "";
+    state.liveUpdateStage = "downloading";
+    state.liveUpdateDownloaded = 0;
+    state.liveUpdateTotal = null;
+    state.liveUpdatePercent = 0;
+    updateAboutUi();
+    try {
+      await invoke("install_live_update");
+      state.liveUpdateStage = "restarting";
+      state.liveUpdatePercent = 100;
+      updateLiveUpdateProgressUi();
+    } catch (error) {
+      state.liveUpdateInstalling = false;
+      state.liveUpdateStage = "";
+      state.liveUpdatePercent = 0;
+      state.liveUpdateError = normalizeError(error);
+      updateAboutUi();
+      showToast(state.liveUpdateError, "error");
     }
   }
 
@@ -2654,7 +2798,7 @@
   }
 
   function handleUpdateBannerDismiss() {
-    if (!state.updateInfo || !state.updateInfo.latestVersion) {
+    if (state.liveUpdateInstalling || !state.updateInfo || !state.updateInfo.latestVersion) {
       return;
     }
     const version = normalizeUpdateVersionLabel(state.updateInfo.latestVersion);
@@ -2676,12 +2820,26 @@
     writeStorageValue(LAST_UPDATE_CHECK_KEY, String(Date.now()));
   }
 
+  async function fetchLiveUpdateInfo() {
+    try {
+      const live = await invoke("check_live_update");
+      return live && typeof live === "object" ? live : null;
+    } catch (_error) {
+      return null;
+    }
+  }
+
   async function fetchUpdateInfo() {
     const info = await invoke("check_for_updates", {
       dismissedVersion: state.dismissedUpdateVersion || null,
     });
     if (!info || typeof info !== "object") {
       throw new Error("Respuesta de actualizaciones inválida.");
+    }
+    if (info.updateAvailable) {
+      state.liveUpdate = await fetchLiveUpdateInfo();
+    } else {
+      state.liveUpdate = null;
     }
     return info;
   }
@@ -2743,6 +2901,7 @@
       }
     } catch (error) {
       state.updateInfo = null;
+      state.liveUpdate = null;
       state.updateError = normalizeError(error);
       applyUpdateNotification(null);
       showToast(state.updateError, "error");

@@ -20,6 +20,7 @@ use tauri::{
     WindowEvent, Wry,
 };
 use tauri_plugin_notification::NotificationExt;
+use tauri_plugin_updater::UpdaterExt;
 use tokio::sync::{oneshot, watch, Mutex};
 use url::Url;
 
@@ -76,6 +77,7 @@ struct AppState {
     clipboard_auto_enqueue: AtomicBool,
     notifications_enabled: Arc<AtomicBool>,
     exit_requested: AtomicBool,
+    update_installing: AtomicBool,
     window_save_pending: AtomicBool,
     window_save_scheduled: AtomicBool,
     tray_clipboard_item: StdMutex<Option<MenuItem<Wry>>>,
@@ -2773,6 +2775,187 @@ async fn check_for_updates(
     })
 }
 
+/// Detecta si la app corre como portable (sin desinstalador NSIS junto al .exe).
+fn detect_portable_mode_for(exe_path: &Path) -> bool {
+    !exe_path
+        .parent()
+        .map(|dir| dir.join("uninstall.exe").is_file())
+        .unwrap_or(false)
+}
+
+fn detect_portable_mode() -> bool {
+    std::env::current_exe()
+        .map(|exe| detect_portable_mode_for(&exe))
+        .unwrap_or(true)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LiveUpdateInfo {
+    available: bool,
+    current_version: String,
+    latest_version: Option<String>,
+    notes: Option<String>,
+    portable: bool,
+    can_install: bool,
+    release_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateProgressEvent {
+    stage: String,
+    downloaded_bytes: u64,
+    total_bytes: Option<u64>,
+    percent: Option<f64>,
+}
+
+fn emit_update_progress(
+    app: &AppHandle,
+    stage: &str,
+    downloaded_bytes: u64,
+    total_bytes: Option<u64>,
+) {
+    let percent = total_bytes
+        .filter(|total| *total > 0)
+        .map(|total| ((downloaded_bytes as f64 / total as f64) * 100.0).clamp(0.0, 100.0));
+    let _ = app.emit(
+        "update-progress",
+        UpdateProgressEvent {
+            stage: stage.to_string(),
+            downloaded_bytes,
+            total_bytes,
+            percent,
+        },
+    );
+}
+
+/// Consulta el manifiesto latest.json firmado mediante tauri-plugin-updater.
+#[tauri::command]
+async fn check_live_update(app: AppHandle) -> Result<LiveUpdateInfo, String> {
+    let portable = detect_portable_mode();
+    let updater = app
+        .updater()
+        .map_err(|error| format!("No se pudo inicializar el actualizador: {error}"))?;
+    let update = updater
+        .check()
+        .await
+        .map_err(|error| format!("No se pudo consultar la actualización en vivo: {error}"))?;
+    match update {
+        Some(update) => {
+            let latest = update.version.trim_start_matches(['v', 'V']).to_string();
+            let candidate_url = format!("{GITHUB_RELEASES_URL}/tag/v{latest}");
+            let release_url = if is_allowed_release_url(&candidate_url) {
+                candidate_url
+            } else {
+                GITHUB_RELEASES_URL.to_string()
+            };
+            Ok(LiveUpdateInfo {
+                available: true,
+                current_version: update.current_version,
+                latest_version: Some(latest),
+                notes: update.body.filter(|notes| !notes.trim().is_empty()),
+                portable,
+                can_install: !portable,
+                release_url: Some(release_url),
+            })
+        }
+        None => Ok(LiveUpdateInfo {
+            available: false,
+            current_version: APP_VERSION.to_string(),
+            latest_version: None,
+            notes: None,
+            portable,
+            can_install: false,
+            release_url: None,
+        }),
+    }
+}
+
+/// Descarga, verifica la firma e instala la actualización; emite update-progress.
+#[tauri::command]
+async fn install_live_update(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    if detect_portable_mode() {
+        return Err(
+            "La versión portable no admite instalación automática. Descarga el instalador desde GitHub Releases."
+                .to_string(),
+        );
+    }
+    if state.update_installing.swap(true, Ordering::SeqCst) {
+        return Err("Ya hay una actualización instalándose.".to_string());
+    }
+
+    let result: Result<(), String> = async {
+        let updater = app
+            .updater()
+            .map_err(|error| format!("No se pudo inicializar el actualizador: {error}"))?;
+        let Some(update) = updater
+            .check()
+            .await
+            .map_err(|error| format!("No se pudo consultar la actualización en vivo: {error}"))?
+        else {
+            return Err("No hay actualizaciones disponibles para instalar.".to_string());
+        };
+
+        let downloaded = Arc::new(AtomicU64::new(0));
+        let total = Arc::new(AtomicU64::new(0));
+        let progress_app = app.clone();
+        let chunk_downloaded = Arc::clone(&downloaded);
+        let chunk_total = Arc::clone(&total);
+        let finish_app = app.clone();
+        let finish_downloaded = Arc::clone(&downloaded);
+        let finish_total = Arc::clone(&total);
+
+        emit_update_progress(&app, "downloading", 0, None);
+        update
+            .download_and_install(
+                move |chunk_length, content_length| {
+                    let received = chunk_length as u64;
+                    let downloaded_now =
+                        chunk_downloaded.fetch_add(received, Ordering::Relaxed) + received;
+                    if let Some(value) = content_length {
+                        chunk_total.store(value, Ordering::Relaxed);
+                    }
+                    let known_total = chunk_total.load(Ordering::Relaxed);
+                    emit_update_progress(
+                        &progress_app,
+                        "downloading",
+                        downloaded_now,
+                        (known_total > 0).then_some(known_total),
+                    );
+                },
+                move || {
+                    let known_total = finish_total.load(Ordering::Relaxed);
+                    emit_update_progress(
+                        &finish_app,
+                        "verifying",
+                        finish_downloaded.load(Ordering::Relaxed),
+                        (known_total > 0).then_some(known_total),
+                    );
+                },
+            )
+            .await
+            .map_err(|error| {
+                format!("No se pudo descargar e instalar la actualización: {error}")
+            })?;
+
+        let final_total = total.load(Ordering::Relaxed);
+        emit_update_progress(
+            &app,
+            "restarting",
+            downloaded.load(Ordering::Relaxed),
+            (final_total > 0).then_some(final_total),
+        );
+        app.restart();
+    }
+    .await;
+
+    if result.is_err() {
+        state.update_installing.store(false, Ordering::SeqCst);
+    }
+    result
+}
+
 #[tauri::command]
 async fn open_external_link(app: AppHandle, url: String) -> Result<(), String> {
     let trimmed = url.trim();
@@ -2850,6 +3033,8 @@ fn main() {
             show_main_window(app);
         }))
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .setup(|app| {
             let window = app
                 .get_webview_window("main")
@@ -2934,6 +3119,7 @@ fn main() {
                 clipboard_auto_enqueue: AtomicBool::new(startup_clipboard_auto),
                 notifications_enabled: Arc::clone(&notifications_enabled),
                 exit_requested: AtomicBool::new(false),
+                update_installing: AtomicBool::new(false),
                 window_save_pending: AtomicBool::new(false),
                 window_save_scheduled: AtomicBool::new(false),
                 tray_clipboard_item: StdMutex::new(None),
@@ -3034,6 +3220,8 @@ fn main() {
             get_yt_dlp_version,
             open_pixiv_login_in_browser,
             check_for_updates,
+            check_live_update,
+            install_live_update,
             open_external_link,
             quit_app,
             copy_diagnostic_info,
@@ -3416,5 +3604,17 @@ mod tests {
         assert!(!is_update_available("0.7.2", "v0.7.1"));
         assert_eq!(parse_semver("2.10.3"), Some((2, 10, 3)));
         assert!(parse_semver("v0.7.2+meta").is_some());
+    }
+
+    #[test]
+    fn portable_mode_requires_absence_of_uninstaller() {
+        let dir =
+            std::env::temp_dir().join(format!("mediaglass-portable-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("MediaGlass-portable.exe");
+        assert!(detect_portable_mode_for(&exe));
+        std::fs::write(dir.join("uninstall.exe"), b"nsis").unwrap();
+        assert!(!detect_portable_mode_for(&exe));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

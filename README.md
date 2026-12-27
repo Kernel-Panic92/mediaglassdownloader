@@ -1,4 +1,4 @@
-# MediaGlass v0.9.1
+# MediaGlass v1.0.0
 
 Descargador de escritorio ultraliviano para Windows con diseño por paneles **Liquid Glass**, tema claro/oscuro sincronizado con Windows y descargas pausables/reanudables. Construido con **Rust (edition 2021) + Tauri v2** y una interfaz **HTML/CSS/JS Vanilla**.
 
@@ -6,7 +6,7 @@ Descargador de escritorio ultraliviano para Windows con diseño por paneles **Li
 
 **No necesitas instalar Rust, Node.js ni ningún paquete adicional.** MediaGlass se distribuye como aplicación lista para usar:
 
-1. Descarga el instalador **`MediaGlass_0.9.1_x64-setup.exe`** o el ejecutable portable **`MediaGlass-portable.exe`** desde **[GitHub Releases](https://github.com/Kernel-Panic92/mediaglassdownloader/releases/latest)**.
+1. Descarga el instalador **`MediaGlass_1.0.0_x64-setup.exe`** o el ejecutable portable **`MediaGlass-portable.exe`** desde **[GitHub Releases](https://github.com/Kernel-Panic92/mediaglassdownloader/releases/latest)**.
 2. Ejecuta el archivo descargado:
    - El **instalador** instala MediaGlass y crea los accesos directos.
    - El **portable** se ejecuta directamente sin instalación.
@@ -48,7 +48,7 @@ Descargador de escritorio ultraliviano para Windows con diseño por paneles **Li
 - **Ventana e instancia única**: recuerda el último tamaño lógico (`window_width`, `window_height`, mínimos seguros 900×600) y el estado maximizado (`window_maximized`), restaurándolos antes de mostrar la ventana. Si MediaGlass ya está abierto en la bandeja, abrir de nuevo el ejecutable restaura y enfoca la ventana existente sin crear otra instancia ni otro ícono. Minimizar a la bandeja es opcional.
 - **Bandeja del sistema limpia**: al salir desde el menú de la bandeja o desde **Acerca de → Salir de MediaGlass**, se elimina explícitamente el ícono de la bandeja antes de cerrar la aplicación para evitar íconos fantasma en Windows.
 - **Liquid Glass Pro (v0.9.0)**: rediseño visual con paleta neutra (grafito profundo en oscuro y alabastro cálido en claro), un solo acento azul sistema (`#007AFF` / `#0A84FF`), tipografía nativa del sistema con cifras tabulares, superficies translúcidas con bordes *hairline*, sidebar minimalista de 216 px con **Omnibar** superior para pegar un enlace y pulsar Enter (destino Capturador o Descargas), listas planas sin cajas anidadas en Descargas y Capturador, acciones fantasma con tooltips, badges de plataforma con punto de color, barras de progreso de 3 px, píldora flotante de selección múltiple, toasts discretos y gráfica de velocidad estilo Monitor de Actividad. Mica en Windows 11 con Acrylic de respaldo en Windows 10, modo oscuro automático con `prefers-color-scheme`, notificaciones nativas y bandeja del sistema.
-- **Actualizaciones automáticas**: al iniciar se consulta GitHub como máximo una vez cada 12 horas si `auto_check_updates` está activo (interruptor **Buscar actualizaciones automáticamente al iniciar** en Configuración). Si hay una versión SemVer más nueva muestra el badge **Nueva** en Acerca de y un aviso discreto con **Ver actualización** y **Más tarde** (la versión descartada se guarda en `localStorage`); si la app está en la bandeja también envía una notificación nativa de Windows. La URL de la Release se valida estrictamente contra `https://github.com/Kernel-Panic92/mediaglassdownloader/releases/`.
+- **Actualizaciones en vivo verificadas (v1.0.0)**: al iniciar se consulta GitHub como máximo una vez cada 12 horas si `auto_check_updates` está activo (interruptor **Buscar actualizaciones automáticamente al iniciar** en Configuración). Si hay una versión SemVer más nueva muestra el badge **Nueva** en Acerca de y un aviso discreto con **Ver actualización**, **Más tarde** (la versión descartada se guarda en `localStorage`) y, en instalaciones NSIS, **Actualizar ahora**. Las actualizaciones en vivo usan `tauri-plugin-updater` contra `latest.json` de GitHub Releases con firma minisign verificada criptográficamente, muestran progreso de descarga/verificación/instalación en tiempo real y se reinician al finalizar. La versión **portable** no instala automáticamente y conserva el enlace a la Release oficial. Si la app está en la bandeja también envía una notificación nativa de Windows. La URL de la Release se valida estrictamente contra `https://github.com/Kernel-Panic92/mediaglassdownloader/releases/`.
 - **Panel Acerca de**: versión, actualizaciones, repositorio, diagnóstico seguro, licencia y cierre de la aplicación.
 - **Licencia GPL v3.0**: software libre bajo **GNU General Public License v3.0 o posterior (GPL-3.0-or-later)**.
 - **Privacidad de credenciales**: tokens y cookies solo se usan en el backend. `pixiv_refresh_token`, `x_auth_token` y `x_ct0` se guardan en el **Administrador de Credenciales de Windows** (servicio `com.mediaglass.downloader`) y nunca se escriben en `config.json` ni se envían al frontend o al registro. La información de diagnóstico redacta secretos.
@@ -87,6 +87,10 @@ Si un `config.json` antiguo contiene credenciales en texto plano, al cargarse se
 - **ZIP / Ugoira**: cada frame se lee con un límite de 32 MiB para mitigar ZIP bombs; los errores de red omiten la URL para no filtrar tokens. La dependencia `zip` se actualizó a 9.x (9.0.5 o superior, resuelto en 9.10.1) para cerrar las alertas de Dependabot (GHSA-8hxf-qr8p-62x4, GHSA-q7v9-x93c-xqv3, GHSA-m665-v7pm-7grj), manteniendo el límite de 32 MiB por frame y la lectura en memoria.
 - **Credenciales**: `pixiv_refresh_token`, `x_auth_token` y `x_ct0` se guardan en el Administrador de Credenciales de Windows mediante `keyring`; `AppConfig` usa `skip_serializing` para esos campos, nunca se escriben en `config.json` y las credenciales legadas en claro se migran y eliminan automáticamente.
 
+## Seguridad y reporte de vulnerabilidades
+
+Consulta [SECURITY.md](SECURITY.md) para la política de seguridad, versiones soportadas y el canal privado de reporte mediante **GitHub Security Advisories** (sin abrir Issues públicos).
+
 ## Privacidad
 
 MediaGlass **no recolecta telemetría ni envía datos personales a servidores de terceros**. Las credenciales de Pixiv y X se guardan en el Administrador de Credenciales de Windows; el resto de la configuración y las cookies de YouTube se guardan en `config.json` dentro de tu perfil de usuario, y la cola y el Capturador en `queue.json` y `linkgrabber.json` locales. El monitor de portapapeles es opcional y funciona en local. Las descargas se conectan directamente a las plataformas que elijas.
@@ -104,8 +108,8 @@ Cada Release publica un archivo `SHA256SUMS.txt` con los hashes SHA-256 de los a
 1. Descarga `SHA256SUMS.txt` desde la misma Release que el instalador o el portable.
 2. Calcula el hash del archivo en PowerShell:
    ```powershell
-   Get-FileHash .\MediaGlass_0.9.1_x64-setup.exe -Algorithm SHA256
-   # o también: certutil -hashfile .\MediaGlass_0.9.1_x64-setup.exe SHA256
+   Get-FileHash .\MediaGlass_1.0.0_x64-setup.exe -Algorithm SHA256
+   # o también: certutil -hashfile .\MediaGlass_1.0.0_x64-setup.exe SHA256
    ```
 3. Compara el resultado con la línea correspondiente en `SHA256SUMS.txt`; deben coincidir exactamente (sin distinguir mayúsculas/minúsculas). Si no coincide, no ejecutes el archivo y vuelve a descargarlo desde la Release oficial.
 

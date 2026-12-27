@@ -7025,3 +7025,70 @@ input[type="checkbox"] {
 body:has(#batch-bar:not([hidden])) .toast-stack {
   bottom: 96px;
 }
+
+/* ---------- v1.0.0: actualización en vivo (progreso de 3 px) ---------- */
+
+.update-banner {
+  flex-wrap: wrap;
+}
+
+.update-progress {
+  flex: 1 1 100%;
+  min-width: 190px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.update-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 11px;
+  line-height: 1.2;
+}
+
+.update-progress-status {
+  min-width: 0;
+  font-weight: 600;
+  color: var(--text-soft);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.update-progress-percent {
+  flex: 0 0 auto;
+  font-weight: 650;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.update-progress-track {
+  height: 3px;
+  border-radius: 999px;
+  background: var(--track-bg);
+  overflow: hidden;
+}
+
+.update-progress-fill {
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transform: scaleX(0);
+  transform-origin: left center;
+  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.about-update-panel {
+  flex-wrap: wrap;
+}
+
+.about-update-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}

@@ -1,6 +1,6 @@
 [package]
 name = "media-glass"
-version = "0.9.1"
+version = "1.0.0"
 description = "Descargador de escritorio ultraliviano con estetica Liquid Glass"
 authors = ["MediaGlass"]
 edition = "2021"
@@ -13,6 +13,8 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-notification = "2"
 tauri-plugin-single-instance = "2"
+tauri-plugin-updater = "2"
+tauri-plugin-process = "2"
 keyring = { version = "3", features = ["windows-native"] }
 arboard = "3"
 window-vibrancy = "0.6"

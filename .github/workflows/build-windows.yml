@@ -53,10 +53,12 @@ jobs:
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           args: --bundles nsis
 
-      - name: Stage artifacts and SHA-256 checksums
+      - name: Stage artifacts, updater manifest and SHA-256 checksums
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
@@ -65,14 +67,45 @@ jobs:
           if (-not $installers) {
             throw "No se encontró el instalador NSIS en src-tauri/target/release/bundle/nsis"
           }
-          Copy-Item $installers.FullName -Destination dist -Force
-          $checksumLines = Get-ChildItem dist -Filter *.exe | Sort-Object Name | ForEach-Object {
+          $installer = $installers | Select-Object -First 1
+          Copy-Item $installer.FullName -Destination dist -Force
+          $sigPath = "$($installer.FullName).sig"
+          if (-not (Test-Path $sigPath)) {
+            throw "No se encontró la firma del actualizador: $sigPath"
+          }
+          Copy-Item $sigPath -Destination dist -Force
+          $signature = ([System.IO.File]::ReadAllText($sigPath)).Trim()
+          $config = Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
+          $version = [string]$config.version
+          $tag = if ($env:GITHUB_REF -like "refs/tags/*") { $env:GITHUB_REF_NAME } else { "v$version" }
+          $notes = "MediaGlass v$version: actualizaciones en vivo verificadas criptográficamente, política de seguridad (SECURITY.md) y mejoras de interfaz Liquid Glass Pro."
+          $tagNotes = git for-each-ref --format="%(contents)" "refs/tags/$tag" 2>$null
+          if ($LASTEXITCODE -eq 0 -and $tagNotes) {
+            $notes = ($tagNotes -join [char]10).Trim()
+          }
+          $manifest = [ordered]@{
+            version = $version
+            notes = $notes
+            pub_date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            platforms = [ordered]@{
+              "windows-x86_64" = [ordered]@{
+                signature = $signature
+                url = "https://github.com/Kernel-Panic92/mediaglassdownloader/releases/download/$tag/$($installer.Name)"
+              }
+            }
+          }
+          $manifestPath = Join-Path (Get-Location) "dist/latest.json"
+          [System.IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 6), (New-Object System.Text.UTF8Encoding($false)))
+          $checksumLines = Get-ChildItem dist -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object Name | ForEach-Object {
             $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $($_.Name)"
           }
           $checksumText = ($checksumLines -join [char]10) + [char]10
           $checksumPath = Join-Path (Get-Location) "dist/SHA256SUMS.txt"
           [System.IO.File]::WriteAllText($checksumPath, $checksumText, (New-Object System.Text.UTF8Encoding($false)))
+          Write-Output "--- latest.json ---"
+          Get-Content "dist/latest.json"
+          Write-Output "--- SHA256SUMS.txt ---"
           Get-Content "dist/SHA256SUMS.txt"
           Get-ChildItem dist | Select-Object Name, Length
 
@@ -108,5 +141,7 @@ jobs:
           files: |
             dist/MediaGlass-portable.exe
             dist/MediaGlass_*_x64-setup.exe
+            dist/MediaGlass_*_x64-setup.exe.sig
+            dist/latest.json
             dist/SHA256SUMS.txt
           generate_release_notes: true
