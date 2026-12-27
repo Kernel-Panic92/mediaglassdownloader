@@ -34,18 +34,8 @@
           </div>
           <div class="brand-copy">
             <h1>MediaGlass</h1>
-            <p>Descargas ligeras</p>
           </div>
         </div>
-
-        <button id="new-download-btn" class="btn btn-primary new-download-btn" type="button" aria-label="Nueva descarga" title="Nueva descarga (Ctrl+N)">
-          <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
-            <path d="M12 5v14" />
-            <path d="M5 12h14" />
-          </svg>
-          <span class="sidebar-label">Nueva descarga</span>
-          <kbd class="new-download-kbd">Ctrl N</kbd>
-        </button>
 
         <nav class="sidebar-nav" aria-label="Vistas principales">
           <button class="nav-item is-active" type="button" data-view="dashboard" aria-label="Dashboard" aria-current="page" title="Dashboard">
@@ -129,17 +119,40 @@
         </nav>
 
         <div class="sidebar-foot">
-          <span class="sidebar-version">MediaGlass 0.8.0</span>
+          <span class="sidebar-version">MediaGlass 0.9.0</span>
         </div>
       </aside>
 
       <main class="main-pane">
         <header class="pane-header">
           <div class="pane-heading">
-            <p class="eyebrow">Panel</p>
             <h2 id="view-title" class="view-title">Dashboard</h2>
             <p id="view-subtitle" class="view-subtitle">Resumen en tiempo real de tu cola y actividad</p>
           </div>
+
+          <form id="omnibar-form" class="omnibar" role="search" aria-label="Captura rápida de enlaces" novalidate>
+            <svg class="omnibar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M10 13a5 5 0 0 0 7.07 0l2.12-2.12a5 5 0 0 0-7.07-7.07L11 4.93" />
+              <path d="M14 11a5 5 0 0 0-7.07 0L4.81 13.12a5 5 0 0 0 7.07 7.07L13 19.07" />
+            </svg>
+            <input id="omnibar-input" class="omnibar-input" type="text" placeholder="Pega un enlace o presiona Ctrl+N..." aria-label="Pega un enlace para enviarlo al Capturador o a Descargas" autocomplete="off" spellcheck="false" />
+            <div class="omnibar-targets" role="group" aria-label="Destino del enlace">
+              <button id="omnibar-target-grabber" class="omnibar-target is-active" type="button" data-omnibar-target="grabber" aria-pressed="true" title="Enviar al Capturador de enlaces">Capturador</button>
+              <button id="omnibar-target-downloads" class="omnibar-target" type="button" data-omnibar-target="downloads" aria-pressed="false" title="Agregar directamente a Descargas">Descargas</button>
+            </div>
+            <button id="new-download-btn" class="omnibar-icon-btn" type="button" aria-label="Nueva descarga" title="Nueva descarga (Ctrl+N)">
+              <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                <path d="M12 5v14" />
+                <path d="M5 12h14" />
+              </svg>
+            </button>
+            <button id="omnibar-submit" class="omnibar-icon-btn omnibar-submit" type="submit" aria-label="Enviar enlace" title="Enviar enlace (Enter)">
+              <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                <path d="M5 12h14" />
+                <path d="m13 6 6 6-6 6" />
+              </svg>
+            </button>
+          </form>
         </header>
 
         <div id="main-body" class="main-body">
@@ -299,7 +312,6 @@
           <section id="view-linkgrabber" class="view view-linkgrabber" data-view-panel="linkgrabber" aria-label="Capturador de enlaces" hidden>
             <div class="grabber-toolbar glass">
               <div class="grabber-toolbar-copy">
-                <p class="eyebrow">LinkGrabber</p>
                 <h3>Paquetes en espera</h3>
                 <p class="config-card-sub">Revisa y ajusta cada paquete antes de enviarlo a Descargas.</p>
               </div>
@@ -631,10 +643,9 @@
                   </svg>
                 </div>
                 <div class="about-brand-copy">
-                  <p class="eyebrow">Gestor de descargas</p>
                   <div class="about-title-row">
                     <h2 id="about-title">MediaGlass</h2>
-                    <span class="about-version-badge">v0.8.0 · Estable</span>
+                    <span class="about-version-badge">v0.9.0 · Estable</span>
                   </div>
                   <p class="about-description">Descargador de escritorio ultraliviano con interfaz Liquid Glass, proveedores múltiples y control total de tu cola.</p>
                   <div class="about-engine">
@@ -787,24 +798,24 @@ https://www.gnu.org/licenses/gpl-3.0.html</pre>
     <div id="batch-bar" class="batch-bar glass" role="region" aria-label="Acciones para la selección" hidden>
       <span id="batch-count" class="batch-count" aria-live="polite">0 seleccionados</span>
       <div class="batch-actions">
-        <button id="batch-pause-btn" class="batch-btn" type="button" title="Pausar las tareas seleccionadas activas o en cola">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M9 5v14" /><path d="M15 5v14" /></svg>
-          <span>Pausar seleccionados</span>
+        <button id="batch-pause-btn" class="batch-btn" type="button" aria-label="Pausar seleccionados" title="Pausar las tareas seleccionadas activas o en cola">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M9 5v14" /><path d="M15 5v14" /></svg>
+          <span>Pausar</span>
         </button>
-        <button id="batch-resume-btn" class="batch-btn" type="button" title="Reanudar las pausadas o reintentar las fallidas seleccionadas">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M20 12a8 8 0 1 1-2.34-5.66" /><path d="M20 4v5h-5" /></svg>
-          <span>Reanudar / Reintentar seleccionados</span>
+        <button id="batch-resume-btn" class="batch-btn" type="button" aria-label="Reanudar o reintentar seleccionados" title="Reanudar las pausadas o reintentar las fallidas seleccionadas">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M20 12a8 8 0 1 1-2.34-5.66" /><path d="M20 4v5h-5" /></svg>
+          <span>Reanudar</span>
         </button>
-        <button id="batch-cancel-btn" class="batch-btn" type="button" title="Detener y cancelar las tareas seleccionadas">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="8" /><path d="m9 9 6 6" /><path d="m15 9-6 6" /></svg>
-          <span>Cancelar seleccionados</span>
+        <button id="batch-cancel-btn" class="batch-btn" type="button" aria-label="Cancelar seleccionados" title="Detener y cancelar las tareas seleccionadas">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="8" /><path d="m9 9 6 6" /><path d="m15 9-6 6" /></svg>
+          <span>Cancelar</span>
         </button>
-        <button id="batch-delete-btn" class="batch-btn batch-btn-danger" type="button" title="Eliminar las tareas seleccionadas de la cola">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 7h16" /><path d="M10 11v6" /><path d="M14 11v6" /><path d="m6 7 1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12" /><path d="M9 7V4h6v3" /></svg>
-          <span>Eliminar seleccionados</span>
+        <button id="batch-delete-btn" class="batch-btn batch-btn-danger" type="button" aria-label="Eliminar seleccionados" title="Eliminar las tareas seleccionadas de la cola">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 7h16" /><path d="M10 11v6" /><path d="M14 11v6" /><path d="m6 7 1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12" /><path d="M9 7V4h6v3" /></svg>
+          <span>Eliminar</span>
         </button>
-        <button id="batch-clear-btn" class="batch-btn batch-btn-ghost" type="button" title="Quitar la selección actual">
-          <span>Limpiar selección</span>
+        <button id="batch-clear-btn" class="batch-btn batch-btn-ghost" type="button" aria-label="Limpiar selección" title="Quitar la selección actual">
+          <span>Limpiar</span>
         </button>
       </div>
     </div>
@@ -984,7 +995,16 @@ https://www.gnu.org/licenses/gpl-3.0.html</pre>
           </span>
           <span class="task-percent">0%</span>
           <button class="btn btn-ghost btn-tiny task-open-btn" type="button" hidden>Abrir archivo</button>
-          <button class="btn btn-ghost btn-tiny task-remove-btn" type="button" title="Eliminar esta tarea de la cola">Eliminar</button>
+          <button class="btn btn-ghost btn-tiny task-remove-btn" type="button" aria-label="Eliminar tarea" title="Eliminar esta tarea de la cola">
+            <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M4 7h16" />
+              <path d="M10 11v6" />
+              <path d="M14 11v6" />
+              <path d="m6 7 1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12" />
+              <path d="M9 7V4h6v3" />
+            </svg>
+            <span class="task-remove-label">Eliminar</span>
+          </button>
         </div>
       </li>
     </template>

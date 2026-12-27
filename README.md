@@ -1,4 +1,4 @@
-# MediaGlass v0.8.0
+# MediaGlass v0.9.0
 
 Descargador de escritorio ultraliviano para Windows con diseño por paneles **Liquid Glass**, tema claro/oscuro sincronizado con Windows y descargas pausables/reanudables. Construido con **Rust (edition 2021) + Tauri v2** y una interfaz **HTML/CSS/JS Vanilla**.
 
@@ -6,7 +6,7 @@ Descargador de escritorio ultraliviano para Windows con diseño por paneles **Li
 
 **No necesitas instalar Rust, Node.js ni ningún paquete adicional.** MediaGlass se distribuye como aplicación lista para usar:
 
-1. Descarga el instalador **`MediaGlass_0.8.0_x64-setup.exe`** o el ejecutable portable **`MediaGlass-portable.exe`** desde **[GitHub Releases](https://github.com/Kernel-Panic92/mediaglassdownloader/releases/latest)**.
+1. Descarga el instalador **`MediaGlass_0.9.0_x64-setup.exe`** o el ejecutable portable **`MediaGlass-portable.exe`** desde **[GitHub Releases](https://github.com/Kernel-Panic92/mediaglassdownloader/releases/latest)**.
 2. Ejecuta el archivo descargado:
    - El **instalador** instala MediaGlass y crea los accesos directos.
    - El **portable** se ejecuta directamente sin instalación.
@@ -47,7 +47,7 @@ Descargador de escritorio ultraliviano para Windows con diseño por paneles **Li
 - **Dashboard**: tarjetas KPI de progreso global, velocidad/ETA, total descargado y plataformas, gráfica de velocidad, progreso global y actividad reciente.
 - **Ventana e instancia única**: recuerda el último tamaño lógico (`window_width`, `window_height`, mínimos seguros 900×600) y el estado maximizado (`window_maximized`), restaurándolos antes de mostrar la ventana. Si MediaGlass ya está abierto en la bandeja, abrir de nuevo el ejecutable restaura y enfoca la ventana existente sin crear otra instancia ni otro ícono. Minimizar a la bandeja es opcional.
 - **Bandeja del sistema limpia**: al salir desde el menú de la bandeja o desde **Acerca de → Salir de MediaGlass**, se elimina explícitamente el ícono de la bandeja antes de cerrar la aplicación para evitar íconos fantasma en Windows.
-- **Diseño por paneles Liquid Glass**: superficies `backdrop-filter: blur(28px) saturate(180%)`, Mica en Windows 11 con Acrylic de respaldo en Windows 10, modo oscuro automático con `prefers-color-scheme`, notificaciones nativas y bandeja del sistema.
+- **Liquid Glass Pro (v0.9.0)**: rediseño visual con paleta neutra (grafito profundo en oscuro y alabastro cálido en claro), un solo acento azul sistema (`#007AFF` / `#0A84FF`), tipografía nativa del sistema con cifras tabulares, superficies translúcidas con bordes *hairline*, sidebar minimalista de 216 px con **Omnibar** superior para pegar un enlace y pulsar Enter (destino Capturador o Descargas), listas planas sin cajas anidadas en Descargas y Capturador, acciones fantasma con tooltips, badges de plataforma con punto de color, barras de progreso de 3 px, píldora flotante de selección múltiple, toasts discretos y gráfica de velocidad estilo Monitor de Actividad. Mica en Windows 11 con Acrylic de respaldo en Windows 10, modo oscuro automático con `prefers-color-scheme`, notificaciones nativas y bandeja del sistema.
 - **Actualizaciones automáticas**: al iniciar se consulta GitHub como máximo una vez cada 12 horas si `auto_check_updates` está activo (interruptor **Buscar actualizaciones automáticamente al iniciar** en Configuración). Si hay una versión SemVer más nueva muestra el badge **Nueva** en Acerca de y un aviso discreto con **Ver actualización** y **Más tarde** (la versión descartada se guarda en `localStorage`); si la app está en la bandeja también envía una notificación nativa de Windows. La URL de la Release se valida estrictamente contra `https://github.com/Kernel-Panic92/mediaglassdownloader/releases/`.
 - **Panel Acerca de**: versión, actualizaciones, repositorio, diagnóstico seguro, licencia y cierre de la aplicación.
 - **Licencia GPL v3.0**: software libre bajo **GNU General Public License v3.0 o posterior (GPL-3.0-or-later)**.
@@ -104,8 +104,8 @@ Cada Release publica un archivo `SHA256SUMS.txt` con los hashes SHA-256 de los a
 1. Descarga `SHA256SUMS.txt` desde la misma Release que el instalador o el portable.
 2. Calcula el hash del archivo en PowerShell:
    ```powershell
-   Get-FileHash .\MediaGlass_0.8.0_x64-setup.exe -Algorithm SHA256
-   # o también: certutil -hashfile .\MediaGlass_0.8.0_x64-setup.exe SHA256
+   Get-FileHash .\MediaGlass_0.9.0_x64-setup.exe -Algorithm SHA256
+   # o también: certutil -hashfile .\MediaGlass_0.9.0_x64-setup.exe SHA256
    ```
 3. Compara el resultado con la línea correspondiente en `SHA256SUMS.txt`; deben coincidir exactamente (sin distinguir mayúsculas/minúsculas). Si no coincide, no ejecutes el archivo y vuelve a descargarlo desde la Release oficial.
 

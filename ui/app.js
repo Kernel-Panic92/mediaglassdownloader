@@ -93,6 +93,7 @@
     pendingProgressTasks: new Set(),
     pendingProgressGroups: new Set(),
     filter: "all",
+    omnibarTarget: "grabber",
     activeView: "dashboard",
     recentLogs: [],
     config: {
@@ -264,6 +265,11 @@
       "forget-token-btn",
       "config-dirty",
       "new-download-modal",
+      "omnibar-form",
+      "omnibar-input",
+      "omnibar-target-grabber",
+      "omnibar-target-downloads",
+      "omnibar-submit",
       "modal-close-btn",
       "modal-config-btn",
       "modal-destination",
@@ -843,6 +849,15 @@
       });
     }
     els.newDownloadBtn.addEventListener("click", openNewDownloadModal);
+    if (els.omnibarForm) {
+      els.omnibarForm.addEventListener("submit", handleOmnibarSubmit);
+    }
+    if (els.omnibarTargetGrabber) {
+      els.omnibarTargetGrabber.addEventListener("click", () => setOmnibarTarget("grabber"));
+    }
+    if (els.omnibarTargetDownloads) {
+      els.omnibarTargetDownloads.addEventListener("click", () => setOmnibarTarget("downloads"));
+    }
     els.modalCloseBtn.addEventListener("click", closeNewDownloadModal);
     els.modalConfigBtn.addEventListener("click", () => {
       closeNewDownloadModal();
@@ -1010,6 +1025,127 @@
     if (els.newDownloadBtn) {
       els.newDownloadBtn.focus();
     }
+  }
+
+  function setOmnibarTarget(target) {
+    const value = target === "downloads" ? "downloads" : "grabber";
+    state.omnibarTarget = value;
+    for (const [button, key] of [
+      [els.omnibarTargetGrabber, "grabber"],
+      [els.omnibarTargetDownloads, "downloads"],
+    ]) {
+      if (!button) {
+        continue;
+      }
+      const active = key === value;
+      button.classList.toggle("is-active", active);
+      button.setAttribute("aria-pressed", active ? "true" : "false");
+    }
+  }
+
+  function handleOmnibarSubmit(event) {
+    if (event) {
+      event.preventDefault();
+    }
+    if (!els.omnibarInput) {
+      return;
+    }
+    const rawValue = els.omnibarInput.value.trim();
+    const urls = rawValue
+      .split(/\s+/)
+      .map((value) => value.trim())
+      .filter((value) => value.length > 0);
+    if (urls.length === 0) {
+      showToast("Pega un enlace para enviarlo al Capturador o a Descargas.", "info");
+      els.omnibarInput.focus();
+      return;
+    }
+
+    const target = state.omnibarTarget === "downloads" ? "downloads" : "grabber";
+    els.omnibarInput.value = "";
+    showToast("Resolviendo enlace en segundo plano...", "info");
+
+    void (async () => {
+      try {
+        if (isConfigDirty()) {
+          const saved = await persistConfig(true);
+          if (!saved) {
+            return;
+          }
+        }
+        if (target === "grabber") {
+          const result = await invoke("capture_urls", {
+            text: urls.join("\n"),
+            quality: null,
+          });
+          const packages = Number(result && result.packages) || 0;
+          const failed = Number(result && result.failed) || 0;
+          if (packages <= 0) {
+            showToast(
+              failed > 0
+                ? "No se pudo capturar ningún enlace (" + failed + " omitidos)."
+                : "No se pudo capturar ningún enlace.",
+              "error"
+            );
+            return;
+          }
+          showToast(
+            (packages === 1
+              ? "1 paquete enviado al Capturador"
+              : packages + " paquetes enviados al Capturador") +
+              (failed > 0 ? " · " + failed + " omitidos" : "") +
+              ".",
+            "success"
+          );
+        } else if (urls.length > 1) {
+          const result = await invoke("enqueue_urls", {
+            text: urls.join("\n"),
+            quality: null,
+          });
+          const added = Number(result && result.added) || 0;
+          const failed = Number(result && result.failed) || 0;
+          const urlsAdded = Number(result && result.urlsAdded) || 0;
+          if (added <= 0) {
+            showToast(
+              failed > 0
+                ? "No se pudo agregar ningún enlace (" + failed + " omitidos)."
+                : "No se pudo agregar ningún enlace.",
+              "error"
+            );
+            return;
+          }
+          showToast(
+            (added === 1 ? "1 descarga agregada" : added + " descargas agregadas") +
+              " de " +
+              urlsAdded +
+              (urlsAdded === 1 ? " enlace" : " enlaces") +
+              (failed > 0 ? " · " + failed + " omitidos" : "") +
+              ".",
+            "success"
+          );
+        } else {
+          const added = await invoke("enqueue_url", {
+            url: urls[0],
+            quality: null,
+          });
+          const count = typeof added === "number" ? added : Number(added) || 0;
+          showToast(
+            count === 1
+              ? "1 descarga agregada a la cola."
+              : count + " descargas agregadas a la cola.",
+            "success"
+          );
+        }
+      } catch (error) {
+        const message = normalizeError(error);
+        showToast(message, "error");
+        if (/refresh_token|token|iniciar sesión|sesión/i.test(message)) {
+          showView("accounts");
+        } else if (/carpeta de destino|configur/i.test(message)) {
+          showView("config");
+        }
+      }
+    })();
   }
 
   function handleGlobalKeydown(event) {
@@ -4743,9 +4879,15 @@
   }
 
   function removeToast(toast) {
-    if (toast && toast.isConnected) {
-      toast.remove();
+    if (!toast || !toast.isConnected || toast.classList.contains("is-leaving")) {
+      return;
     }
+    toast.classList.add("is-leaving");
+    window.setTimeout(() => {
+      if (toast.isConnected) {
+        toast.remove();
+      }
+    }, 160);
   }
 
   function normalizeError(error) {

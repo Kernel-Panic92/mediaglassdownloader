@@ -43,6 +43,10 @@ webview-x/
 **/.tmp/
 node_modules/
 
+# Skills / agent workspace (never versionar en el repositorio público)
+.opencode/
+**/.opencode/
+
 # OS / editor junk
 .DS_Store
 Thumbs.db
