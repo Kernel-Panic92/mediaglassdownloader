@@ -17,6 +17,10 @@
   const GITHUB_ISSUES_URL = GITHUB_REPO_URL + "/issues";
   const GPL_LICENSE_URL = "https://www.gnu.org/licenses/gpl-3.0.html";
   const DOWNLOADS_FILTER_KEY = "mediaglass.downloads.filter";
+  const AUTO_UPDATE_CHECK_DELAY_MS = 5000;
+  const AUTO_UPDATE_CHECK_INTERVAL_MS = 12 * 60 * 60 * 1000;
+  const LAST_UPDATE_CHECK_KEY = "mediaglass.lastUpdateCheck";
+  const DISMISSED_UPDATE_KEY = "dismissed_update_version";
   const HOSTER_CLASS_MAP = {
     mediafire: "mediafire",
     pixeldrain: "pixeldrain",
@@ -105,6 +109,7 @@
       defaultYoutubeQuality: "best",
       youtubeCookiesBrowser: "",
       startWithWindows: false,
+      autoCheckUpdates: true,
     },
     savedDownloadDir: "",
     control: "running",
@@ -115,6 +120,8 @@
     updatingYtDlp: false,
     ytDlpVersion: null,
     ytDlpVersionLoaded: false,
+    dismissedUpdateVersion: "",
+    autoUpdateTimer: null,
     pixivBrowserOpening: false,
     pixivLoggingIn: false,
     pixivLoginSaving: false,
@@ -298,6 +305,12 @@
       "about-show-license-btn",
       "about-open-gpl-link",
       "about-license-text",
+      "pref-auto-updates",
+      "nav-about-badge",
+      "update-banner",
+      "update-banner-text",
+      "update-banner-open",
+      "update-banner-dismiss",
     ];
     for (const id of ids) {
       els[camel(id)] = document.getElementById(id);
@@ -322,6 +335,7 @@
   async function init() {
     cacheElements();
     bindStaticEvents();
+    state.dismissedUpdateVersion = readDismissedUpdateVersion();
     state.filter = readStoredFilter() || "all";
     syncFilterPills();
     updateThemeLabel();
@@ -349,6 +363,7 @@
     flushPendingEvents();
     updateAllUi();
     refreshYtDlpVersion();
+    scheduleStartupUpdateCheck();
   }
 
   async function attachBackendListeners() {
@@ -679,6 +694,7 @@
       defaultYoutubeQuality,
       youtubeCookiesBrowser: browser,
       startWithWindows: Boolean(source.startWithWindows),
+      autoCheckUpdates: source.autoCheckUpdates !== false,
     };
   }
 
@@ -707,6 +723,7 @@
       els.prefOrganize,
       els.prefMinimizeTray,
       els.prefNotifications,
+      els.prefAutoUpdates,
       els.prefClipboard,
       els.prefStartWindows,
       els.prefClipboardMode,
@@ -736,6 +753,12 @@
     els.aboutOpenReleasesBtn.addEventListener("click", () => openExternalUrl(GITHUB_RELEASES_URL));
     els.aboutCopyDiagnosticsBtn.addEventListener("click", handleCopyDiagnostics);
     els.aboutShowLicenseBtn.addEventListener("click", handleToggleLicense);
+    if (els.updateBannerOpen) {
+      els.updateBannerOpen.addEventListener("click", handleUpdateBannerOpen);
+    }
+    if (els.updateBannerDismiss) {
+      els.updateBannerDismiss.addEventListener("click", handleUpdateBannerDismiss);
+    }
     if (els.aboutOpenGplLink) {
       els.aboutOpenGplLink.addEventListener("click", (event) => {
         event.preventDefault();
@@ -1320,6 +1343,7 @@
       clipboardAutoEnqueue: els.prefClipboardMode.value === "auto",
       defaultYoutubeQuality,
       startWithWindows: Boolean(els.prefStartWindows && els.prefStartWindows.checked),
+      autoCheckUpdates: Boolean(els.prefAutoUpdates && els.prefAutoUpdates.checked),
     };
   }
 
@@ -1337,7 +1361,8 @@
       prefs.clipboardMonitor !== Boolean(state.config.clipboardMonitor) ||
       prefs.clipboardAutoEnqueue !== Boolean(state.config.clipboardAutoEnqueue) ||
       prefs.defaultYoutubeQuality !== state.config.defaultYoutubeQuality ||
-      prefs.startWithWindows !== Boolean(state.config.startWithWindows)
+      prefs.startWithWindows !== Boolean(state.config.startWithWindows) ||
+      prefs.autoCheckUpdates !== (state.config.autoCheckUpdates !== false)
     );
   }
 
@@ -1509,6 +1534,7 @@
         notificationsEnabled: prefs.notificationsEnabled,
         defaultYoutubeQuality: prefs.defaultYoutubeQuality,
         startWithWindows: prefs.startWithWindows,
+        autoCheckUpdates: prefs.autoCheckUpdates,
       });
 
       state.config = normalizeConfig(result);
@@ -2268,6 +2294,9 @@
     els.prefOrganize.checked = Boolean(state.config.organizeByPlatform);
     els.prefMinimizeTray.checked = Boolean(state.config.minimizeToTray);
     els.prefNotifications.checked = Boolean(state.config.notificationsEnabled);
+    if (els.prefAutoUpdates) {
+      els.prefAutoUpdates.checked = state.config.autoCheckUpdates !== false;
+    }
     els.prefClipboard.checked = Boolean(state.config.clipboardMonitor);
     if (els.prefStartWindows) {
       els.prefStartWindows.checked = Boolean(state.config.startWithWindows);
@@ -2420,6 +2449,137 @@
     setHidden(els.aboutUpdatePanel, !showPanel);
     setText(els.aboutUpdateText, text);
     setHidden(els.aboutOpenReleaseBtn, !showRelease);
+    applyUpdateNotification(state.updateInfo);
+  }
+
+  function readStorageValue(key) {
+    try {
+      return window.localStorage.getItem(key);
+    } catch (_error) {
+      return null;
+    }
+  }
+
+  function writeStorageValue(key, value) {
+    try {
+      window.localStorage.setItem(key, String(value));
+    } catch (_error) {
+      // localStorage puede no estar disponible; el ajuste sigue activo en memoria.
+    }
+  }
+
+  function readDismissedUpdateVersion() {
+    const raw = readStorageValue(DISMISSED_UPDATE_KEY);
+    return typeof raw === "string" ? raw.trim() : "";
+  }
+
+  function normalizeUpdateVersionLabel(value) {
+    return String(value || "").trim().replace(/^[vV]/, "");
+  }
+
+  function isUpdateDismissed(info) {
+    if (!info || !info.updateAvailable || !info.latestVersion) {
+      return false;
+    }
+    const latest = normalizeUpdateVersionLabel(info.latestVersion);
+    const dismissed = normalizeUpdateVersionLabel(state.dismissedUpdateVersion);
+    return latest.length > 0 && latest === dismissed;
+  }
+
+  function applyUpdateNotification(info) {
+    const available = Boolean(info && info.updateAvailable && info.latestVersion);
+    const show = available && !isUpdateDismissed(info);
+    if (els.navAboutBadge) {
+      setHidden(els.navAboutBadge, !show);
+    }
+    if (els.updateBanner) {
+      setHidden(els.updateBanner, !show);
+      if (show) {
+        setText(
+          els.updateBannerText,
+          "MediaGlass v" + normalizeUpdateVersionLabel(info.latestVersion) + " disponible"
+        );
+      }
+    }
+  }
+
+  function updateReleaseUrl() {
+    const url =
+      state.updateInfo &&
+      typeof state.updateInfo.releaseUrl === "string" &&
+      state.updateInfo.releaseUrl.trim()
+        ? state.updateInfo.releaseUrl.trim()
+        : GITHUB_RELEASES_URL;
+    return url;
+  }
+
+  function handleUpdateBannerOpen() {
+    openExternalUrl(updateReleaseUrl());
+  }
+
+  function handleUpdateBannerDismiss() {
+    if (!state.updateInfo || !state.updateInfo.latestVersion) {
+      return;
+    }
+    const version = normalizeUpdateVersionLabel(state.updateInfo.latestVersion);
+    if (!version) {
+      return;
+    }
+    state.dismissedUpdateVersion = version;
+    writeStorageValue(DISMISSED_UPDATE_KEY, version);
+    applyUpdateNotification(state.updateInfo);
+    showToast("No se volverá a avisar de MediaGlass v" + version + ".", "info");
+  }
+
+  function readLastUpdateCheck() {
+    const value = Number(readStorageValue(LAST_UPDATE_CHECK_KEY));
+    return Number.isFinite(value) && value > 0 ? value : 0;
+  }
+
+  function markUpdateCheckNow() {
+    writeStorageValue(LAST_UPDATE_CHECK_KEY, String(Date.now()));
+  }
+
+  async function fetchUpdateInfo() {
+    const info = await invoke("check_for_updates", {
+      dismissedVersion: state.dismissedUpdateVersion || null,
+    });
+    if (!info || typeof info !== "object") {
+      throw new Error("Respuesta de actualizaciones inválida.");
+    }
+    return info;
+  }
+
+  async function performAutoUpdateCheck() {
+    try {
+      const info = await fetchUpdateInfo();
+      state.updateInfo = info;
+      applyUpdateNotification(info);
+      if (state.activeView === "about") {
+        updateAboutUi();
+      }
+    } catch (_error) {
+      // Los fallos de red o de la API se ignoran silenciosamente en segundo plano.
+    }
+  }
+
+  function scheduleStartupUpdateCheck() {
+    if (!state.config.autoCheckUpdates) {
+      return;
+    }
+    const now = Date.now();
+    const lastCheck = readLastUpdateCheck();
+    if (lastCheck > 0 && now - lastCheck < AUTO_UPDATE_CHECK_INTERVAL_MS) {
+      return;
+    }
+    state.autoUpdateTimer = window.setTimeout(() => {
+      state.autoUpdateTimer = null;
+      if (!state.config.autoCheckUpdates) {
+        return;
+      }
+      markUpdateCheckNow();
+      void performAutoUpdateCheck();
+    }, AUTO_UPDATE_CHECK_DELAY_MS);
   }
 
   async function handleCheckUpdates() {
@@ -2428,27 +2588,27 @@
     }
     state.updatingCheck = true;
     state.updateError = null;
+    markUpdateCheckNow();
     updateAboutUi();
     try {
-      const info = await invoke("check_for_updates");
-      state.updateInfo = info && typeof info === "object" ? info : null;
-      if (!state.updateInfo) {
-        throw new Error("Respuesta de actualizaciones inválida.");
-      }
-      if (state.updateInfo.updateAvailable) {
+      const info = await fetchUpdateInfo();
+      state.updateInfo = info;
+      applyUpdateNotification(info);
+      if (info.updateAvailable && !isUpdateDismissed(info)) {
         showToast(
-          "Nueva versión disponible: v" + state.updateInfo.latestVersion + ".",
+          "Nueva versión disponible: v" + info.latestVersion + ".",
           "info"
         );
-      } else {
+      } else if (!info.updateAvailable) {
         showToast(
-          "Ya tienes la última versión (v" + state.updateInfo.currentVersion + ").",
+          "Ya tienes la última versión (v" + info.currentVersion + ").",
           "success"
         );
       }
     } catch (error) {
       state.updateInfo = null;
       state.updateError = normalizeError(error);
+      applyUpdateNotification(null);
       showToast(state.updateError, "error");
     } finally {
       state.updatingCheck = false;
@@ -2457,11 +2617,7 @@
   }
 
   function handleOpenUpdateRelease() {
-    const url =
-      state.updateInfo && state.updateInfo.releaseUrl
-        ? state.updateInfo.releaseUrl
-        : GITHUB_RELEASES_URL;
-    openExternalUrl(url);
+    openExternalUrl(updateReleaseUrl());
   }
 
   async function handleQuitApp() {

@@ -10,11 +10,13 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::Serialize;
 use tokio::sync::{watch, Mutex, Notify};
 use uuid::Uuid;
 
+use crate::core::secrets::{SecretStore, PIXIV_REFRESH_TOKEN_KEY, X_AUTH_TOKEN_KEY, X_CT0_KEY};
 use crate::models::{part_path_for, AppConfig, DownloadTask, PostProcess, TaskStatus};
 
 /// Estado reactivo del motor, compartido con tokio::sync::watch.
@@ -90,19 +92,31 @@ impl QueueStore {
     }
 }
 
-/// Persistencia en disco de la configuración local (config.json).
-#[derive(Debug, Clone)]
+/// Persistencia de la configuración local (config.json) y de los secretos en
+/// Windows Credential Manager. config.json nunca contiene credenciales.
+#[derive(Clone)]
 pub struct ConfigStore {
     path: PathBuf,
+    secrets: Arc<dyn SecretStore>,
+}
+
+impl std::fmt::Debug for ConfigStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfigStore")
+            .field("path", &self.path)
+            .finish()
+    }
 }
 
 impl ConfigStore {
-    pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+    pub fn new(path: impl Into<PathBuf>, secrets: Arc<dyn SecretStore>) -> Self {
+        Self {
+            path: path.into(),
+            secrets,
+        }
     }
 
-    /// Carga la configuración; si no existe devuelve AppConfig::default().
-    pub fn load(&self) -> Result<AppConfig, String> {
+    fn read_config_file(&self) -> Result<AppConfig, String> {
         match fs::read_to_string(&self.path) {
             Ok(raw) if raw.trim().is_empty() => Ok(AppConfig::default()),
             Ok(raw) => serde_json::from_str(&raw).map_err(|error| {
@@ -119,11 +133,100 @@ impl ConfigStore {
         }
     }
 
-    /// Guarda la configuración de forma atómica.
-    pub fn save(&self, config: &AppConfig) -> Result<(), String> {
+    fn write_config_file(&self, config: &AppConfig) -> Result<(), String> {
         let json = serde_json::to_vec_pretty(config)
             .map_err(|error| format!("No se pudo serializar la configuración: {error}"))?;
         write_atomic(&self.path, &json)
+    }
+
+    fn read_secret(&self, key: &str) -> Result<Option<String>, String> {
+        Ok(self
+            .secrets
+            .get(key)?
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty()))
+    }
+
+    fn load_active_secrets(&self, config: &mut AppConfig) -> Result<(), String> {
+        config.pixiv_refresh_token = self
+            .read_secret(PIXIV_REFRESH_TOKEN_KEY)?
+            .unwrap_or_default();
+        config.x_auth_token = self.read_secret(X_AUTH_TOKEN_KEY)?;
+        config.x_ct0 = self.read_secret(X_CT0_KEY)?;
+        Ok(())
+    }
+
+    /// Migra credenciales en claro de un config.json legado al SecretStore y
+    /// reescribe el archivo inmediatamente sin los campos sensibles.
+    fn migrate_legacy_secrets(&self, config: &mut AppConfig) -> Result<bool, String> {
+        let legacy_pixiv = config.pixiv_refresh_token.trim().to_string();
+        let legacy_x_auth = config
+            .x_auth_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let legacy_x_ct0 = config
+            .x_ct0
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+
+        let mut migrated = false;
+        if !legacy_pixiv.is_empty() {
+            self.secrets.set(PIXIV_REFRESH_TOKEN_KEY, &legacy_pixiv)?;
+            migrated = true;
+        }
+        if let Some(value) = legacy_x_auth.as_deref() {
+            self.secrets.set(X_AUTH_TOKEN_KEY, value)?;
+            migrated = true;
+        }
+        if let Some(value) = legacy_x_ct0.as_deref() {
+            self.secrets.set(X_CT0_KEY, value)?;
+            migrated = true;
+        }
+        if migrated {
+            config.pixiv_refresh_token.clear();
+            config.x_auth_token = None;
+            config.x_ct0 = None;
+            self.write_config_file(config)?;
+        }
+        Ok(migrated)
+    }
+
+    /// Carga config.json, migra credenciales legadas en claro al SecretStore y
+    /// devuelve la configuración con los secretos activos en memoria.
+    pub fn load(&self) -> Result<AppConfig, String> {
+        let mut config = self.read_config_file()?;
+        self.migrate_legacy_secrets(&mut config)?;
+        self.load_active_secrets(&mut config)?;
+        Ok(config)
+    }
+
+    fn sync_secret(&self, key: &str, value: Option<&str>) -> Result<(), String> {
+        match value.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(value) => self.secrets.set(key, value),
+            None => self.secrets.delete(key),
+        }
+    }
+
+    /// Persiste los secretos exclusivamente en el SecretStore y después escribe
+    /// config.json (sin credenciales). Si el Credential Manager falla, devuelve
+    /// un error claro y no escribe nada en texto plano.
+    pub fn save(&self, config: &AppConfig) -> Result<(), String> {
+        self.sync_secret(
+            PIXIV_REFRESH_TOKEN_KEY,
+            Some(config.pixiv_refresh_token.as_str()),
+        )?;
+        self.sync_secret(X_AUTH_TOKEN_KEY, config.x_auth_token.as_deref())?;
+        self.sync_secret(X_CT0_KEY, config.x_ct0.as_deref())?;
+        self.write_config_file(config)
+    }
+
+    /// Guarda solo preferencias/estado en config.json sin tocar el SecretStore.
+    pub fn save_settings(&self, config: &AppConfig) -> Result<(), String> {
+        self.write_config_file(config)
     }
 }
 
@@ -941,6 +1044,7 @@ fn clean_reason(reason: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::secrets::MemorySecretStore;
     use std::collections::HashMap;
 
     struct TempDir {
@@ -1023,10 +1127,32 @@ mod tests {
         assert!(store.load().unwrap().is_empty());
     }
 
+    #[derive(Debug)]
+    struct FailingSecretStore;
+
+    impl SecretStore for FailingSecretStore {
+        fn get(&self, _key: &str) -> Result<Option<String>, String> {
+            Err("No se pudo leer la credencial en el Administrador de Credenciales de Windows: acceso denegado (simulado).".to_string())
+        }
+
+        fn set(&self, key: &str, _value: &str) -> Result<(), String> {
+            Err(format!(
+                "No se pudo guardar la credencial '{key}' en el Administrador de Credenciales de Windows: acceso denegado (simulado)."
+            ))
+        }
+
+        fn delete(&self, key: &str) -> Result<(), String> {
+            Err(format!(
+                "No se pudo eliminar la credencial '{key}' en el Administrador de Credenciales de Windows: acceso denegado (simulado)."
+            ))
+        }
+    }
+
     #[test]
     fn config_store_roundtrip_and_debug_redaction() {
         let dir = TempDir::new();
-        let store = ConfigStore::new(dir.join("config.json"));
+        let secrets = MemorySecretStore::new();
+        let store = ConfigStore::new(dir.join("config.json"), Arc::new(secrets.clone()));
         assert_eq!(store.load().unwrap(), AppConfig::default());
 
         let config = AppConfig {
@@ -1039,6 +1165,26 @@ mod tests {
         store.save(&config).unwrap();
         assert_eq!(store.load().unwrap(), config);
 
+        let raw = fs::read_to_string(dir.join("config.json")).unwrap();
+        assert!(!raw.contains("token-secreto"));
+        assert!(!raw.contains("x-auth-secreto"));
+        assert!(!raw.contains("x-ct0-secreto"));
+        assert!(!raw.contains("pixiv_refresh_token"));
+        assert!(!raw.contains("x_auth_token"));
+        assert!(!raw.contains("x_ct0"));
+        assert_eq!(
+            secrets.get(PIXIV_REFRESH_TOKEN_KEY).unwrap().as_deref(),
+            Some("token-secreto")
+        );
+        assert_eq!(
+            secrets.get(X_AUTH_TOKEN_KEY).unwrap().as_deref(),
+            Some("x-auth-secreto")
+        );
+        assert_eq!(
+            secrets.get(X_CT0_KEY).unwrap().as_deref(),
+            Some("x-ct0-secreto")
+        );
+
         let debug = format!("{:?}", store.load().unwrap());
         assert!(!debug.contains("token-secreto"));
         assert!(!debug.contains("x-auth-secreto"));
@@ -1048,39 +1194,155 @@ mod tests {
     }
 
     #[test]
+    fn config_store_migrates_legacy_plaintext_credentials() {
+        let dir = TempDir::new();
+        let config_path = dir.join("config.json");
+        let legacy = r#"{
+            "pixiv_refresh_token": "pixiv-legacy-secreto",
+            "x_auth_token": "x-auth-legacy-secreto",
+            "x_ct0": "x-ct0-legacy-secreto",
+            "download_dir": "C:\\Descargas"
+        }"#;
+        fs::write(&config_path, legacy).unwrap();
+
+        let secrets = MemorySecretStore::new();
+        let store = ConfigStore::new(&config_path, Arc::new(secrets.clone()));
+        let config = store.load().unwrap();
+
+        // Los secretos quedan disponibles en memoria y en el store seguro.
+        assert_eq!(config.pixiv_refresh_token, "pixiv-legacy-secreto");
+        assert_eq!(
+            config.x_auth_token.as_deref(),
+            Some("x-auth-legacy-secreto")
+        );
+        assert_eq!(config.x_ct0.as_deref(), Some("x-ct0-legacy-secreto"));
+        assert!(config.x_session().is_some());
+        assert_eq!(
+            secrets.get(PIXIV_REFRESH_TOKEN_KEY).unwrap().as_deref(),
+            Some("pixiv-legacy-secreto")
+        );
+        assert_eq!(
+            secrets.get(X_AUTH_TOKEN_KEY).unwrap().as_deref(),
+            Some("x-auth-legacy-secreto")
+        );
+        assert_eq!(
+            secrets.get(X_CT0_KEY).unwrap().as_deref(),
+            Some("x-ct0-legacy-secreto")
+        );
+
+        // config.json fue reescrito inmediatamente sin credenciales en claro.
+        let rewritten = fs::read_to_string(&config_path).unwrap();
+        assert!(!rewritten.contains("pixiv-legacy-secreto"));
+        assert!(!rewritten.contains("x-auth-legacy-secreto"));
+        assert!(!rewritten.contains("x-ct0-legacy-secreto"));
+        assert!(!rewritten.contains("pixiv_refresh_token"));
+        assert!(!rewritten.contains("x_auth_token"));
+        assert!(!rewritten.contains("x_ct0"));
+        assert!(rewritten.contains("Descargas"));
+
+        // Una segunda carga usa el SecretStore y no vuelve a escribir secretos.
+        let loaded_again = store.load().unwrap();
+        assert_eq!(loaded_again.pixiv_refresh_token, "pixiv-legacy-secreto");
+        assert_eq!(loaded_again.x_ct0.as_deref(), Some("x-ct0-legacy-secreto"));
+        assert_eq!(fs::read_to_string(&config_path).unwrap(), rewritten);
+
+        // Valores por defecto de versiones antiguas.
+        assert_eq!(loaded_again.max_concurrent_downloads, 2);
+        assert_eq!(loaded_again.speed_limit_kbps, None);
+        assert!(loaded_again.organize_by_platform);
+        assert!(loaded_again.minimize_to_tray);
+        assert!(!loaded_again.clipboard_monitor);
+        assert_eq!(loaded_again.youtube_cookies_browser, None);
+        assert!(loaded_again.clipboard_auto_enqueue);
+        assert!(loaded_again.notifications_enabled);
+        assert_eq!(loaded_again.default_youtube_quality, "best");
+        assert!(!loaded_again.start_with_windows);
+    }
+
+    #[test]
     fn config_store_loads_legacy_config_without_x_fields() {
         let dir = TempDir::new();
         let config_path = dir.join("config.json");
         let legacy = r#"{
             "pixiv_refresh_token": "pixiv-legacy",
-            "download_dir": "C:\\\\Descargas"
+            "download_dir": "C:\\Descargas"
         }"#;
         fs::write(&config_path, legacy).unwrap();
 
-        let store = ConfigStore::new(&config_path);
+        let secrets = MemorySecretStore::new();
+        let store = ConfigStore::new(&config_path, Arc::new(secrets.clone()));
         let config = store.load().unwrap();
         assert_eq!(config.pixiv_refresh_token, "pixiv-legacy");
         assert!(config.x_auth_token.is_none());
         assert!(config.x_ct0.is_none());
         assert!(config.x_session().is_none());
         assert!(!config.download_dir.is_empty());
-        // Valores por defecto de v0.3.0 para config.json antiguos.
-        assert_eq!(config.max_concurrent_downloads, 2);
-        assert_eq!(config.speed_limit_kbps, None);
-        assert!(config.organize_by_platform);
-        assert!(config.minimize_to_tray);
-        assert!(!config.clipboard_monitor);
-        assert_eq!(config.youtube_cookies_browser, None);
-        assert!(config.clipboard_auto_enqueue);
-        assert!(config.notifications_enabled);
-        assert_eq!(config.default_youtube_quality, "best");
-        assert!(!config.start_with_windows);
+        let rewritten = fs::read_to_string(&config_path).unwrap();
+        assert!(!rewritten.contains("pixiv-legacy"));
+        assert!(!rewritten.contains("pixiv_refresh_token"));
+    }
+
+    #[test]
+    fn config_store_updates_and_deletes_secrets_on_account_changes() {
+        let dir = TempDir::new();
+        let config_path = dir.join("config.json");
+        let secrets = MemorySecretStore::new();
+        let store = ConfigStore::new(&config_path, Arc::new(secrets.clone()));
+
+        let mut config = AppConfig {
+            pixiv_refresh_token: "pixiv-1".to_string(),
+            x_auth_token: Some("x-auth-1".to_string()),
+            x_ct0: Some("x-ct0-1".to_string()),
+            download_dir: dir.path.to_string_lossy().into_owned(),
+            ..AppConfig::default()
+        };
+        store.save(&config).unwrap();
+        assert!(secrets.contains_key(PIXIV_REFRESH_TOKEN_KEY));
+        assert!(secrets.contains_key(X_AUTH_TOKEN_KEY));
+        assert!(secrets.contains_key(X_CT0_KEY));
+
+        // Actualización de credenciales (rotación de sesión).
+        config.pixiv_refresh_token = "pixiv-2".to_string();
+        config.x_auth_token = Some("x-auth-2".to_string());
+        config.x_ct0 = Some("x-ct0-2".to_string());
+        store.save(&config).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.pixiv_refresh_token, "pixiv-2");
+        assert_eq!(loaded.x_auth_token.as_deref(), Some("x-auth-2"));
+        assert_eq!(loaded.x_ct0.as_deref(), Some("x-ct0-2"));
+        for secret in ["pixiv-1", "x-auth-1", "x-ct0-1"] {
+            assert!(!fs::read_to_string(&config_path).unwrap().contains(secret));
+        }
+
+        // Desconectar X elimina solo sus dos secretos del store.
+        config.x_auth_token = None;
+        config.x_ct0 = None;
+        store.save(&config).unwrap();
+        assert!(secrets.contains_key(PIXIV_REFRESH_TOKEN_KEY));
+        assert_eq!(
+            secrets.get(PIXIV_REFRESH_TOKEN_KEY).unwrap().as_deref(),
+            Some("pixiv-2")
+        );
+        assert!(!secrets.contains_key(X_AUTH_TOKEN_KEY));
+        assert!(!secrets.contains_key(X_CT0_KEY));
+        let loaded = store.load().unwrap();
+        assert!(loaded.x_session().is_none());
+        assert_eq!(loaded.pixiv_refresh_token, "pixiv-2");
+
+        // Desconectar Pixiv elimina su token.
+        config.pixiv_refresh_token.clear();
+        store.save(&config).unwrap();
+        assert!(!secrets.contains_key(PIXIV_REFRESH_TOKEN_KEY));
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.pixiv_refresh_token, "");
+        assert!(loaded.pixiv_token_for().is_none());
     }
 
     #[test]
     fn config_store_persists_v030_preferences() {
         let dir = TempDir::new();
-        let store = ConfigStore::new(dir.join("config.json"));
+        let secrets = MemorySecretStore::new();
+        let store = ConfigStore::new(dir.join("config.json"), Arc::new(secrets));
         let config = AppConfig {
             max_concurrent_downloads: 4,
             speed_limit_kbps: Some(750),
@@ -1107,6 +1369,31 @@ mod tests {
         assert!(!loaded.notifications_enabled);
         assert_eq!(loaded.default_youtube_quality, "1080");
         assert!(loaded.start_with_windows);
+    }
+
+    #[test]
+    fn config_store_secret_failure_reports_clear_error_without_plaintext_fallback() {
+        let dir = TempDir::new();
+        let config_path = dir.join("config.json");
+        let original = r#"{"download_dir":"C:\\Descargas"}"#;
+        fs::write(&config_path, original).unwrap();
+
+        let store = ConfigStore::new(&config_path, Arc::new(FailingSecretStore));
+        let config = AppConfig {
+            pixiv_refresh_token: "pixiv-no-debe-escribirse".to_string(),
+            x_auth_token: Some("x-auth-no-debe-escribirse".to_string()),
+            x_ct0: Some("x-ct0-no-debe-escribirse".to_string()),
+            ..AppConfig::default()
+        };
+        let error = store.save(&config).unwrap_err();
+        assert!(error.contains("Administrador de Credenciales de Windows"));
+        assert!(error.contains("acceso denegado"));
+        let on_disk = fs::read_to_string(&config_path).unwrap();
+        assert_eq!(on_disk, original);
+        assert!(!on_disk.contains("no-debe-escribirse"));
+
+        let load_error = store.load().unwrap_err();
+        assert!(load_error.contains("Administrador de Credenciales de Windows"));
     }
 
     #[tokio::test]

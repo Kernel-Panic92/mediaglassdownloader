@@ -29,6 +29,7 @@ use crate::core::downloader::{
 };
 use crate::core::linkgrabber::{LinkGrabberManager, LinkGrabberStore, LinkPackage};
 use crate::core::queue::{ConfigStore, QueueControl, QueueManager, QueueStore};
+use crate::core::secrets::default_secret_store;
 use crate::models::{
     normalize_window_size, now_unix_secs, AppConfig, ClipboardAutoEnqueueEvent, ClipboardUrlEvent,
     DownloadTask, TaskStatus, XSession, EVENT_CLIPBOARD_URL_DETECTED, EVENT_CONFIG_UPDATED,
@@ -48,6 +49,8 @@ const X_LOGIN_LABEL: &str = "x-login";
 const X_LOGIN_URL: &str = "https://x.com/i/flow/login";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const GITHUB_RELEASES_URL: &str = "https://github.com/Kernel-Panic92/mediaglassdownloader/releases";
+const GITHUB_RELEASES_PREFIX: &str =
+    "https://github.com/Kernel-Panic92/mediaglassdownloader/releases/";
 const GITHUB_LATEST_RELEASE_API_URL: &str =
     "https://api.github.com/repos/Kernel-Panic92/mediaglassdownloader/releases/latest";
 const STARTUP_RUN_KEY: &str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -243,7 +246,7 @@ fn save_window_state_now(window: &tauri::WebviewWindow) {
     };
     let snapshot = config.clone();
     drop(config);
-    if let Err(error) = state.config_store.save(&snapshot) {
+    if let Err(error) = state.config_store.save_settings(&snapshot) {
         eprintln!("[MediaGlass] No se pudo guardar el tamaño de la ventana: {error}");
     }
 }
@@ -267,7 +270,7 @@ fn schedule_window_state_save(app: &AppHandle) {
             return;
         }
         let snapshot = { state.config.lock().await.clone() };
-        if let Err(error) = state.config_store.save(&snapshot) {
+        if let Err(error) = state.config_store.save_settings(&snapshot) {
             eprintln!("[MediaGlass] No se pudo guardar el tamaño de la ventana: {error}");
         }
     });
@@ -344,6 +347,52 @@ fn is_allowed_external_url(raw: &str) -> bool {
         return false;
     };
     url.scheme() == "https" && url.host_str().is_some_and(|host| !host.trim().is_empty())
+}
+
+/// Valida estrictamente que la URL de una Release pertenezca al repositorio oficial.
+fn is_allowed_release_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with(GITHUB_RELEASES_PREFIX) {
+        return false;
+    }
+    let Ok(url) = Url::parse(trimmed) else {
+        return false;
+    };
+    url.scheme() == "https"
+        && url
+            .host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case("github.com"))
+        && url
+            .path()
+            .starts_with("/Kernel-Panic92/mediaglassdownloader/releases/")
+}
+
+/// Indica si el usuario descartó el aviso para esta versión concreta.
+fn is_update_dismissed(latest_version: &str, dismissed_version: Option<&str>) -> bool {
+    let latest = latest_version.trim().trim_start_matches(['v', 'V']);
+    if latest.is_empty() {
+        return false;
+    }
+    dismissed_version
+        .map(str::trim)
+        .map(|value| value.trim_start_matches(['v', 'V']))
+        .filter(|value| !value.is_empty())
+        .is_some_and(|value| value.eq_ignore_ascii_case(latest))
+}
+
+/// La notificación nativa solo se envía si hay una versión nueva no descartada,
+/// las notificaciones están activas y la ventana está oculta en la bandeja.
+fn should_notify_update(
+    update_available: bool,
+    latest_version: &str,
+    dismissed_version: Option<&str>,
+    notifications_enabled: bool,
+    window_visible: bool,
+) -> bool {
+    update_available
+        && notifications_enabled
+        && !window_visible
+        && !is_update_dismissed(latest_version, dismissed_version)
 }
 
 /// Dominios legítimos a los que pueden navegar las ventanas de inicio de sesión.
@@ -607,7 +656,7 @@ fn toggle_clipboard_from_tray(app: &AppHandle) {
         let mut config = state.config.lock().await;
         let mut updated = config.clone();
         updated.clipboard_monitor = new_value;
-        if let Err(error) = state.config_store.save(&updated) {
+        if let Err(error) = state.config_store.save_settings(&updated) {
             state.clipboard_enabled.store(!new_value, Ordering::Relaxed);
             let safe_error = redact_config_secrets(&error, &updated);
             drop(config);
@@ -1039,6 +1088,7 @@ struct PublicConfig {
     default_youtube_quality: String,
     youtube_cookies_browser: Option<String>,
     start_with_windows: bool,
+    auto_check_updates: bool,
     window_width: u32,
     window_height: u32,
     window_maximized: bool,
@@ -1062,6 +1112,7 @@ impl PublicConfig {
             ),
             youtube_cookies_browser: config.youtube_cookies_browser.clone(),
             start_with_windows: config.start_with_windows,
+            auto_check_updates: config.auto_check_updates,
             window_width: normalize_window_size(config.window_width, config.window_height).0,
             window_height: normalize_window_size(config.window_width, config.window_height).1,
             window_maximized: config.window_maximized,
@@ -1174,6 +1225,7 @@ async fn save_config(
     clipboard_monitor: Option<bool>,
     clipboard_auto_enqueue: Option<bool>,
     notifications_enabled: Option<bool>,
+    auto_check_updates: Option<bool>,
     default_youtube_quality: Option<String>,
     start_with_windows: Option<bool>,
 ) -> Result<PublicConfig, String> {
@@ -1227,6 +1279,9 @@ async fn save_config(
     }
     if let Some(value) = notifications_enabled {
         updated.notifications_enabled = value;
+    }
+    if let Some(value) = auto_check_updates {
+        updated.auto_check_updates = value;
     }
     if let Some(value) = default_youtube_quality {
         updated.default_youtube_quality = normalize_default_youtube_quality(&value);
@@ -2201,7 +2256,7 @@ async fn start_pixiv_login(
     emit_log(
         &app,
         "info",
-        "Inicio de sesión de Pixiv completado. Token guardado de forma local.",
+        "Inicio de sesión de Pixiv completado. Token guardado en el Administrador de Credenciales de Windows.",
         None,
     );
     Ok(public_config)
@@ -2319,7 +2374,7 @@ async fn start_x_login(app: AppHandle, state: State<'_, AppState>) -> Result<Pub
     emit_log(
         &app,
         "info",
-        "Inicio de sesión de X completado. Sesión guardada de forma local.",
+        "Inicio de sesión de X completado. Sesión guardada en el Administrador de Credenciales de Windows.",
         None,
     );
     Ok(public_config)
@@ -2470,6 +2525,7 @@ async fn save_preferences(
     clipboard_monitor: Option<bool>,
     clipboard_auto_enqueue: Option<bool>,
     notifications_enabled: Option<bool>,
+    auto_check_updates: Option<bool>,
     default_youtube_quality: Option<String>,
     start_with_windows: Option<bool>,
 ) -> Result<PublicConfig, String> {
@@ -2496,6 +2552,9 @@ async fn save_preferences(
     if let Some(value) = notifications_enabled {
         updated.notifications_enabled = value;
     }
+    if let Some(value) = auto_check_updates {
+        updated.auto_check_updates = value;
+    }
     if let Some(value) = default_youtube_quality {
         updated.default_youtube_quality = normalize_default_youtube_quality(&value);
     }
@@ -2504,16 +2563,19 @@ async fn save_preferences(
         updated.start_with_windows = value;
     }
 
-    state.config_store.save(&updated).map_err(|error| {
-        let safe_error = redact_config_secrets(&error, &updated);
-        emit_log(
-            &app,
-            "error",
-            format!("No se pudieron guardar las preferencias: {safe_error}"),
-            None,
-        );
-        safe_error
-    })?;
+    state
+        .config_store
+        .save_settings(&updated)
+        .map_err(|error| {
+            let safe_error = redact_config_secrets(&error, &updated);
+            emit_log(
+                &app,
+                "error",
+                format!("No se pudieron guardar las preferencias: {safe_error}"),
+                None,
+            );
+            safe_error
+        })?;
     *config = updated.clone();
     let public_config = PublicConfig::from_config(&config);
     drop(config);
@@ -2533,16 +2595,19 @@ async fn set_youtube_cookies_browser(
     let mut config = state.config.lock().await;
     let mut updated = config.clone();
     updated.youtube_cookies_browser = normalized;
-    state.config_store.save(&updated).map_err(|error| {
-        let safe_error = redact_config_secrets(&error, &updated);
-        emit_log(
-            &app,
-            "error",
-            format!("No se pudo guardar el navegador de cookies de YouTube: {safe_error}"),
-            None,
-        );
-        safe_error
-    })?;
+    state
+        .config_store
+        .save_settings(&updated)
+        .map_err(|error| {
+            let safe_error = redact_config_secrets(&error, &updated);
+            emit_log(
+                &app,
+                "error",
+                format!("No se pudo guardar el navegador de cookies de YouTube: {safe_error}"),
+                None,
+            );
+            safe_error
+        })?;
     *config = updated.clone();
     let public_config = PublicConfig::from_config(&config);
     drop(config);
@@ -2606,7 +2671,10 @@ struct UpdateInfo {
 }
 
 #[tauri::command]
-async fn check_for_updates(app: AppHandle) -> Result<UpdateInfo, String> {
+async fn check_for_updates(
+    app: AppHandle,
+    dismissed_version: Option<String>,
+) -> Result<UpdateInfo, String> {
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(25))
@@ -2658,7 +2726,7 @@ async fn check_for_updates(app: AppHandle) -> Result<UpdateInfo, String> {
         .get("html_url")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
-        .filter(|url| is_allowed_external_url(url))
+        .filter(|url| is_allowed_release_url(url))
         .unwrap_or(GITHUB_RELEASES_URL)
         .to_string();
     let release_name = payload
@@ -2669,6 +2737,27 @@ async fn check_for_updates(app: AppHandle) -> Result<UpdateInfo, String> {
         .map(str::to_string);
     let latest_version = tag_name.trim_start_matches(['v', 'V']).to_string();
     let update_available = is_update_available(APP_VERSION, tag_name);
+
+    let window_visible = app
+        .get_webview_window("main")
+        .is_some_and(|window| window.is_visible().unwrap_or(false));
+    let notifications_enabled = app
+        .try_state::<AppState>()
+        .is_some_and(|state| state.notifications_enabled.load(Ordering::Relaxed));
+    if should_notify_update(
+        update_available,
+        &latest_version,
+        dismissed_version.as_deref(),
+        notifications_enabled,
+        window_visible,
+    ) {
+        show_native_notification(
+            &app,
+            "MediaGlass",
+            &format!("MediaGlass v{latest_version} disponible"),
+        );
+    }
+
     emit_log(
         &app,
         "info",
@@ -2786,7 +2875,8 @@ fn main() {
                 );
             }
 
-            let config_store = ConfigStore::new(app_data_dir.join("config.json"));
+            let config_store =
+                ConfigStore::new(app_data_dir.join("config.json"), default_secret_store());
             let mut config = match config_store.load() {
                 Ok(config) => config,
                 Err(error) => {
@@ -3259,5 +3349,72 @@ mod tests {
                 "no debería permitir: {blocked}"
             );
         }
+    }
+
+    #[test]
+    fn validates_release_urls_strictly() {
+        assert!(is_allowed_release_url(
+            "https://github.com/Kernel-Panic92/mediaglassdownloader/releases/tag/v0.8.0"
+        ));
+        assert!(is_allowed_release_url(
+            "https://github.com/Kernel-Panic92/mediaglassdownloader/releases/download/v0.8.0/MediaGlass-portable.exe"
+        ));
+        for url in [
+            "http://github.com/Kernel-Panic92/mediaglassdownloader/releases/tag/v0.8.0",
+            "https://evil.example/Kernel-Panic92/mediaglassdownloader/releases/tag/v0.8.0",
+            "https://github.com/Kernel-Panic92/other/releases/tag/v0.8.0",
+            "https://github.com/Kernel-Panic92/mediaglassdownloader/releases",
+            "https://github.com/Kernel-Panic92/mediaglassdownloader/releases-evil/tag/v0.8.0",
+            "https://github.com/Kernel-Panic92/mediaglassdownloader/releases/../other",
+            "https://github.com:443/Kernel-Panic92/mediaglassdownloader/releases/tag/v0.8.0",
+            "javascript:alert(1)",
+            "",
+        ] {
+            assert!(
+                !is_allowed_release_url(url),
+                "no debería aceptar como Release: {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn update_dismissal_and_tray_notification_gating() {
+        assert!(is_update_dismissed("0.8.0", Some("0.8.0")));
+        assert!(is_update_dismissed("0.8.0", Some(" v0.8.0 ")));
+        assert!(!is_update_dismissed("0.8.1", Some("0.8.0")));
+        assert!(!is_update_dismissed("0.8.0", None));
+        assert!(!is_update_dismissed("0.8.0", Some("")));
+
+        assert!(should_notify_update(true, "0.8.0", None, true, false));
+        assert!(should_notify_update(
+            true,
+            "0.8.1",
+            Some("0.8.0"),
+            true,
+            false
+        ));
+        assert!(!should_notify_update(
+            true,
+            "0.8.0",
+            Some("0.8.0"),
+            true,
+            false
+        ));
+        assert!(!should_notify_update(true, "0.8.0", None, true, true));
+        assert!(!should_notify_update(true, "0.8.0", None, false, false));
+        assert!(!should_notify_update(false, "0.8.0", None, true, false));
+    }
+
+    #[test]
+    fn semver_comparison_orders_major_minor_patch_and_ignores_suffix() {
+        assert!(is_update_available("0.7.2", "v0.7.3"));
+        assert!(is_update_available("0.7.2", "v0.8.0"));
+        assert!(is_update_available("0.7.2", "v1.0.0"));
+        assert!(is_update_available("0.7.1", "v0.7.2-beta.1"));
+        assert!(!is_update_available("0.7.2", "v0.7.2-beta.1"));
+        assert!(!is_update_available("0.7.2", "v0.7.2"));
+        assert!(!is_update_available("0.7.2", "v0.7.1"));
+        assert_eq!(parse_semver("2.10.3"), Some((2, 10, 3)));
+        assert!(parse_semver("v0.7.2+meta").is_some());
     }
 }

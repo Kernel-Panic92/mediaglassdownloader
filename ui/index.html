@@ -124,11 +124,12 @@
               <path d="M12 8h.01" />
             </svg>
             <span class="nav-label">Acerca de</span>
+            <span id="nav-about-badge" class="nav-badge nav-badge-new" hidden>Nueva</span>
           </button>
         </nav>
 
         <div class="sidebar-foot">
-          <span class="sidebar-version">MediaGlass 0.7.2</span>
+          <span class="sidebar-version">MediaGlass 0.8.0</span>
         </div>
       </aside>
 
@@ -414,7 +415,7 @@
                 </div>
                 <details class="x-manual pixiv-manual">
                   <summary>Introducir refresh_token manualmente</summary>
-                  <p class="x-manual-hint">Pega un refresh_token de Pixiv si no quieres usar el inicio de sesión OAuth. Se guarda solo en este equipo.</p>
+                  <p class="x-manual-hint">Pega un refresh_token de Pixiv si no quieres usar el inicio de sesión OAuth. Se guarda de forma segura en este equipo.</p>
                   <label class="x-manual-field" for="token-input">
                     <span>Refresh token de Pixiv</span>
                     <input id="token-input" class="text-input" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Pega tu refresh_token" aria-describedby="token-help" />
@@ -423,7 +424,7 @@
                     <button id="save-token-btn" class="btn btn-pixiv btn-tiny" type="button">Guardar token</button>
                     <button id="forget-token-btn" class="btn btn-ghost btn-tiny" type="button" hidden>Olvidar token</button>
                   </div>
-                  <p id="token-help" class="field-help">Se guarda solo en este equipo (config.json). Nunca se muestra en el registro ni se devuelve a la interfaz.</p>
+                  <p id="token-help" class="field-help">Se guarda en el Administrador de Credenciales de Windows de este equipo. Nunca se escribe en config.json ni se muestra en el registro o en la interfaz.</p>
                 </details>
               </article>
 
@@ -582,6 +583,10 @@
                         <input id="pref-notifications" type="checkbox" checked />
                         <span>Notificaciones nativas de Windows (al completar lotes o detectar enlaces)</span>
                       </label>
+                      <label class="pref-check" for="pref-auto-updates">
+                        <input id="pref-auto-updates" type="checkbox" checked />
+                        <span>Buscar actualizaciones automáticamente al iniciar</span>
+                      </label>
                       <label class="pref-check" for="pref-start-windows">
                         <input id="pref-start-windows" type="checkbox" />
                         <span>Iniciar con Windows (minimizado en la bandeja)</span>
@@ -629,7 +634,7 @@
                   <p class="eyebrow">Gestor de descargas</p>
                   <div class="about-title-row">
                     <h2 id="about-title">MediaGlass</h2>
-                    <span class="about-version-badge">v0.7.2 · Estable</span>
+                    <span class="about-version-badge">v0.8.0 · Estable</span>
                   </div>
                   <p class="about-description">Descargador de escritorio ultraliviano con interfaz Liquid Glass, proveedores múltiples y control total de tu cola.</p>
                   <div class="about-engine">
@@ -762,6 +767,21 @@ https://www.gnu.org/licenses/gpl-3.0.html</pre>
           </button>
         </div>
       </footer>
+    </div>
+
+    <div id="update-banner" class="update-banner glass" role="status" aria-live="polite" hidden>
+      <span class="update-banner-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" focusable="false">
+          <path d="M12 3v11" />
+          <path d="m7.5 9.5 4.5 4.5 4.5-4.5" />
+          <path d="M5 20h14" />
+        </svg>
+      </span>
+      <span id="update-banner-text" class="update-banner-text"></span>
+      <div class="update-banner-actions">
+        <button id="update-banner-open" class="btn btn-primary btn-tiny" type="button">Ver actualización</button>
+        <button id="update-banner-dismiss" class="btn btn-ghost btn-tiny" type="button">Más tarde</button>
+      </div>
     </div>
 
     <div id="batch-bar" class="batch-bar glass" role="region" aria-label="Acciones para la selección" hidden>

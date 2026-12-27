@@ -258,15 +258,17 @@ impl fmt::Debug for XSession {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct AppConfig {
-    /// Refresh token de Pixiv. Nunca debe incluirse en registros.
+    /// Refresh token de Pixiv en memoria. Se guarda en Windows Credential
+    /// Manager y nunca se serializa en config.json.
+    #[serde(default, skip_serializing)]
     pub pixiv_refresh_token: String,
     /// Carpeta de destino por defecto para las descargas.
     pub download_dir: String,
-    /// Cookie auth_token de X (opcional; solo para perfiles completos).
-    #[serde(default)]
+    /// Cookie auth_token de X en memoria (nunca se escribe en config.json).
+    #[serde(default, skip_serializing)]
     pub x_auth_token: Option<String>,
-    /// Cookie ct0 de X (opcional; solo para perfiles completos).
-    #[serde(default)]
+    /// Cookie ct0 de X en memoria (nunca se escribe en config.json).
+    #[serde(default, skip_serializing)]
     pub x_ct0: Option<String>,
     /// Máximo de descargas simultáneas (1..=4).
     #[serde(default = "default_max_concurrent_downloads")]
@@ -298,6 +300,9 @@ pub struct AppConfig {
     /// Iniciar MediaGlass con Windows (minimizado en la bandeja).
     #[serde(default)]
     pub start_with_windows: bool,
+    /// Buscar actualizaciones automáticamente al iniciar.
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
     /// Último ancho lógico conocido de la ventana principal.
     #[serde(default = "default_window_width")]
     pub window_width: u32,
@@ -413,6 +418,7 @@ impl Default for AppConfig {
             notifications_enabled: true,
             default_youtube_quality: default_youtube_quality(),
             start_with_windows: false,
+            auto_check_updates: true,
             window_width: default_window_width(),
             window_height: default_window_height(),
             window_maximized: false,
@@ -557,5 +563,40 @@ mod tests {
         assert_eq!(percent_complete(50, None, true), 100.0);
         assert_eq!(percent_complete(50, Some(200), false), 25.0);
         assert_eq!(percent_complete(250, Some(200), false), 100.0);
+    }
+
+    #[test]
+    fn auto_check_updates_defaults_to_true_and_roundtrips() {
+        let config = AppConfig::default();
+        assert!(config.auto_check_updates);
+        let json = serde_json::to_value(&config).unwrap();
+        assert_eq!(json["auto_check_updates"], true);
+        let legacy: AppConfig = serde_json::from_value(serde_json::json!({
+            "pixiv_refresh_token": "",
+            "download_dir": ""
+        }))
+        .unwrap();
+        assert!(legacy.auto_check_updates);
+    }
+
+    #[test]
+    fn app_config_serialization_never_includes_credentials() {
+        let config = AppConfig {
+            pixiv_refresh_token: "pixiv-token-super-secreto".to_string(),
+            x_auth_token: Some("x-auth-super-secreto".to_string()),
+            x_ct0: Some("x-ct0-super-secreto".to_string()),
+            ..AppConfig::default()
+        };
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(!json.contains("pixiv-token-super-secreto"));
+        assert!(!json.contains("x-auth-super-secreto"));
+        assert!(!json.contains("x-ct0-super-secreto"));
+        assert!(!json.contains("pixiv_refresh_token"));
+        assert!(!json.contains("x_auth_token"));
+        assert!(!json.contains("x_ct0"));
+        let value = serde_json::to_value(&config).unwrap();
+        assert!(value.get("pixiv_refresh_token").is_none());
+        assert!(value.get("x_auth_token").is_none());
+        assert!(value.get("x_ct0").is_none());
     }
 }
