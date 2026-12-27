@@ -442,7 +442,7 @@
     "kofiTitleAttr": "Open the voluntary support page on Ko-fi",
     "kofiAria": "Support the project on Ko-fi (voluntary)",
     "diagnosticsToast": "Diagnostic information copied to clipboard.",
-    "versionBadge": "v1.1.0 · Stable"
+    "versionBadge": "v1.1.1 · Stable"
   },
   "updater": {
     "newVersionAvailable": "New version available: v{version} (current v{current}).",

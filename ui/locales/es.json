@@ -442,7 +442,7 @@
     "kofiTitleAttr": "Abrir la página de apoyo voluntario en Ko-fi",
     "kofiAria": "Apoyar el proyecto en Ko-fi (voluntario)",
     "diagnosticsToast": "Información de diagnóstico copiada al portapapeles.",
-    "versionBadge": "v1.1.0 · Estable"
+    "versionBadge": "v1.1.1 · Estable"
   },
   "updater": {
     "newVersionAvailable": "Nueva versión disponible: v{version} (actual v{current}).",

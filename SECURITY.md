@@ -6,7 +6,7 @@ MediaGlass es un descargador de escritorio para Windows distribuido como softwar
 
 | Versión | Soporte de seguridad |
 | --- | --- |
-| **1.1.x** (v1.1.0 y parches 1.1.x) | ✅ Soportada |
+| **1.1.x** (v1.1.1 y parches 1.1.x) | ✅ Soportada |
 | 1.0.x (v1.0.0) | ⚠️ Solo actualización recomendada |
 | Última release estable publicada | ✅ Soportada |
 | Versiones anteriores a 1.0.0 | ❌ Sin soporte (actualiza a la última release) |
