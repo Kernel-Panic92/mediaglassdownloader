@@ -8,6 +8,23 @@
   const listen = TAURI && TAURI.event && typeof TAURI.event.listen === "function"
     ? TAURI.event.listen.bind(TAURI.event)
     : null;
+  const I18N = window.MediaGlassI18n || null;
+  const LANGUAGE_SETTINGS = ["auto", "es", "en"];
+
+  function t(key, vars) {
+    return I18N ? I18N.t(key, vars) : key;
+  }
+
+  function activeLocale() {
+    return I18N ? I18N.getLocale() : "es";
+  }
+
+  function normalizeLanguageSetting(value) {
+    const raw = String(value || "auto")
+      .trim()
+      .toLowerCase();
+    return LANGUAGE_SETTINGS.includes(raw) ? raw : "auto";
+  }
 
   const MAX_RETRIES = 3;
   const MAX_LOGS = 250;
@@ -51,11 +68,11 @@
   const SPEED_CHART_TOP = 14;
 
   const STATUS = {
-    queued: { label: "En cola" },
-    downloading: { label: "Descargando" },
-    paused: { label: "Pausada" },
-    completed: { label: "Completada" },
-    failed: { label: "Fallida" },
+    queued: { labelKey: "common.statusQueued" },
+    downloading: { labelKey: "common.statusDownloading" },
+    paused: { labelKey: "common.statusPaused" },
+    completed: { labelKey: "common.statusCompleted" },
+    failed: { labelKey: "common.statusFailed" },
   };
   const CONTROLS = ["running", "paused", "stopped"];
   const LOG_LEVELS = { info: "INFO", warn: "AVISO", error: "ERROR" };
@@ -111,6 +128,7 @@
       youtubeCookiesBrowser: "",
       startWithWindows: false,
       autoCheckUpdates: true,
+      language: "auto",
     },
     savedDownloadDir: "",
     control: "running",
@@ -133,6 +151,8 @@
     xManualSaving: false,
     xImportingCookies: false,
     accountsXCookiesMessage: "",
+    accountsXCookiesKey: null,
+    accountsXCookiesParams: null,
     accountsXCookiesError: false,
     updatingCheck: false,
     updateInfo: null,
@@ -252,6 +272,7 @@
       "accounts-ytdlp-status",
       "accounts-youtube-browser",
       "accounts-ytdlp-version",
+      "pref-language",
       "pref-max-concurrent",
       "pref-speed-limit",
       "pref-youtube-quality",
@@ -314,6 +335,7 @@
       "about-open-issues-btn",
       "about-open-releases-btn",
       "about-copy-diagnostics-btn",
+      "about-kofi-btn",
       "about-diagnostics-status",
       "about-show-license-btn",
       "about-open-gpl-link",
@@ -353,13 +375,25 @@
     state.dismissedUpdateVersion = readDismissedUpdateVersion();
     state.filter = readStoredFilter() || "all";
     syncFilterPills();
+    if (I18N) {
+      I18N.onChange(() => {
+        document.documentElement.lang = activeLocale();
+        refreshDynamicTranslations();
+      });
+      try {
+        await I18N.initI18n("auto");
+      } catch (_error) {
+        // Sin diccionarios disponibles la interfaz conserva los textos base.
+      }
+    }
+    document.documentElement.lang = activeLocale();
     updateThemeLabel();
     updateConfigUi();
     showView("dashboard");
     updateAllUi();
 
     if (!invoke || !listen) {
-      showFatal("La API de Tauri no está disponible. Abre MediaGlass como aplicación de escritorio.");
+      showFatal(t("nav.fatalApiUnavailable"));
       disableInterface();
       return;
     }
@@ -368,8 +402,9 @@
       await attachBackendListeners();
       const initial = await invoke("get_initial_state");
       applyInitialState(initial);
+      await applyLanguageSetting(state.config.language, false);
     } catch (error) {
-      showFatal(`No se pudo cargar el estado inicial: ${normalizeError(error)}`);
+      showFatal(t("nav.fatalInitialState", { error: normalizeError(error) }));
       disableInterface();
       return;
     }
@@ -663,6 +698,8 @@
     state.xManualSaving = false;
     state.xImportingCookies = false;
     state.accountsXCookiesMessage = "";
+    state.accountsXCookiesKey = null;
+    state.accountsXCookiesParams = null;
     state.accountsXCookiesError = false;
     state.taskSpeeds.clear();
     state.selectedTaskIds.clear();
@@ -717,6 +754,7 @@
       youtubeCookiesBrowser: browser,
       startWithWindows: Boolean(source.startWithWindows),
       autoCheckUpdates: source.autoCheckUpdates !== false,
+      language: normalizeLanguageSetting(source.language),
     };
   }
 
@@ -754,6 +792,12 @@
         input.addEventListener("input", updateConfigUi);
         input.addEventListener("change", updateConfigUi);
       }
+    }
+    if (els.prefLanguage) {
+      els.prefLanguage.addEventListener("change", handleLanguageChange);
+    }
+    if (els.aboutKofiBtn) {
+      els.aboutKofiBtn.addEventListener("click", handleOpenKofi);
     }
     els.browseBtn.addEventListener("click", handleBrowse);
     els.importUrlsBtn.addEventListener("click", () => {
@@ -905,7 +949,7 @@
 
   function updateThemeLabel() {
     const dark = window.matchMedia("(prefers-color-scheme: dark)").matches;
-    els.themeLabel.textContent = dark ? "Oscuro" : "Claro";
+    els.themeLabel.textContent = dark ? t("common.dark") : t("common.light");
   }
 
   function disableInterface() {
@@ -961,34 +1005,13 @@
      --------------------------------------------------------------------- */
 
   const VIEW_META = {
-    dashboard: {
-      title: "Dashboard",
-      subtitle: "Resumen en tiempo real de tu cola y actividad",
-    },
-    linkgrabber: {
-      title: "Capturador de enlaces",
-      subtitle: "Paquetes en espera listos para añadir a Descargas",
-    },
-    downloads: {
-      title: "Descargas",
-      subtitle: "Lotes agrupados por artista o perfil",
-    },
-    log: {
-      title: "Registro",
-      subtitle: "Consola de actividad de la sesión",
-    },
-    accounts: {
-      title: "Cuentas",
-      subtitle: "Pixiv, X / Twitter y cookies de YouTube",
-    },
-    config: {
-      title: "Configuración",
-      subtitle: "Carpeta, preferencias del motor y seguridad",
-    },
-    about: {
-      title: "Acerca de",
-      subtitle: "Versión, actualizaciones, repositorio y diagnóstico",
-    },
+    dashboard: { titleKey: "nav.titleDashboard", subtitleKey: "nav.subtitleDashboard" },
+    linkgrabber: { titleKey: "nav.titleLinkgrabber", subtitleKey: "nav.subtitleLinkgrabber" },
+    downloads: { titleKey: "nav.titleDownloads", subtitleKey: "nav.subtitleDownloads" },
+    log: { titleKey: "nav.titleLog", subtitleKey: "nav.subtitleLog" },
+    accounts: { titleKey: "nav.titleAccounts", subtitleKey: "nav.subtitleAccounts" },
+    config: { titleKey: "nav.titleConfig", subtitleKey: "nav.subtitleConfig" },
+    about: { titleKey: "nav.titleAbout", subtitleKey: "nav.subtitleAbout" },
   };
 
   function showView(view) {
@@ -1008,8 +1031,8 @@
         item.removeAttribute("aria-current");
       }
     }
-    els.viewTitle.textContent = VIEW_META[view].title;
-    els.viewSubtitle.textContent = VIEW_META[view].subtitle;
+    els.viewTitle.textContent = t(VIEW_META[view].titleKey);
+    els.viewSubtitle.textContent = t(VIEW_META[view].subtitleKey);
     els.mainBody.classList.toggle("is-console", view === "log");
     els.mainBody.scrollTop = 0;
     if (view === "log") {
@@ -1078,14 +1101,14 @@
       .map((value) => value.trim())
       .filter((value) => value.length > 0);
     if (urls.length === 0) {
-      showToast("Pega un enlace para enviarlo al Capturador o a Descargas.", "info");
+      showToast(t("omnibar.emptyToast"), "info");
       els.omnibarInput.focus();
       return;
     }
 
     const target = state.omnibarTarget === "downloads" ? "downloads" : "grabber";
     els.omnibarInput.value = "";
-    showToast("Resolviendo enlace en segundo plano...", "info");
+    showToast(t("omnibar.resolvingToast"), "info");
 
     void (async () => {
       try {
@@ -1105,17 +1128,17 @@
           if (packages <= 0) {
             showToast(
               failed > 0
-                ? "No se pudo capturar ningún enlace (" + failed + " omitidos)."
-                : "No se pudo capturar ningún enlace.",
+                ? t("omnibar.captureFailedSkipped", { failed })
+                : t("omnibar.captureFailedNone"),
               "error"
             );
             return;
           }
           showToast(
             (packages === 1
-              ? "1 paquete enviado al Capturador"
-              : packages + " paquetes enviados al Capturador") +
-              (failed > 0 ? " · " + failed + " omitidos" : "") +
+              ? t("omnibar.capturedOne")
+              : t("omnibar.capturedMany", { count: packages })) +
+              (failed > 0 ? t("omnibar.skippedSuffix", { failed }) : "") +
               ".",
             "success"
           );
@@ -1130,19 +1153,18 @@
           if (added <= 0) {
             showToast(
               failed > 0
-                ? "No se pudo agregar ningún enlace (" + failed + " omitidos)."
-                : "No se pudo agregar ningún enlace.",
+                ? t("omnibar.addFailedSkipped", { failed })
+                : t("omnibar.addFailedNone"),
               "error"
             );
             return;
           }
           showToast(
-            (added === 1 ? "1 descarga agregada" : added + " descargas agregadas") +
-              " de " +
-              urlsAdded +
-              (urlsAdded === 1 ? " enlace" : " enlaces") +
-              (failed > 0 ? " · " + failed + " omitidos" : "") +
-              ".",
+            t(added === 1 ? "omnibar.bulkAddedSingle" : "omnibar.bulkAddedMany", {
+              added,
+              urls: urlsAdded,
+              skipped: failed > 0 ? t("omnibar.skippedSuffix", { failed }) : "",
+            }) + ".",
             "success"
           );
         } else {
@@ -1153,8 +1175,8 @@
           const count = typeof added === "number" ? added : Number(added) || 0;
           showToast(
             count === 1
-              ? "1 descarga agregada a la cola."
-              : count + " descargas agregadas a la cola.",
+              ? t("omnibar.addedSingleOne")
+              : t("omnibar.addedSingleMany", { count }),
             "success"
           );
         }
@@ -1201,15 +1223,18 @@
     const folder =
       lastPathSegment(state.config.downloadDir) ||
       lastPathSegment(state.savedDownloadDir) ||
-      "Sin carpeta";
+      t("common.noFolder");
     const tokenState = state.config.hasPixivToken
-      ? "Pixiv listo"
-      : "Pixiv requiere iniciar sesión";
+      ? t("common.pixivReady")
+      : t("common.pixivNeedsLogin");
     const xState = state.config.hasXSession
-      ? "X listo"
-      : "X: sesión solo para perfiles";
-    els.modalDestination.textContent =
-      "Destino: " + folder + " · " + tokenState + " · " + xState;
+      ? t("common.xReady")
+      : t("common.xProfilesOnly");
+    els.modalDestination.textContent = t("common.destination", {
+      folder,
+      pixiv: tokenState,
+      x: xState,
+    });
   }
 
   function updateNavConfigIndicator() {
@@ -1237,7 +1262,7 @@
     if (els.urlLinesHint) {
       setText(
         els.urlLinesHint,
-        urls.length > 1 ? urls.length + " enlaces en el lote" : ""
+        urls.length > 1 ? t("common.linkCount", { count: urls.length }) : ""
       );
     }
 
@@ -1282,15 +1307,15 @@
     try {
       const text = (await file.text()).trim();
       if (!text) {
-        showToast("El archivo no contiene enlaces.", "info");
+        showToast(t("toast.importEmpty"), "info");
         return;
       }
       const current = els.urlInput.value.trim();
       els.urlInput.value = current ? current + "\n" + text : text;
       handleUrlInput();
-      showToast("Lista importada desde " + (file.name || "archivo.txt") + ".", "success");
+      showToast(t("toast.importDone", { file: file.name || "archivo.txt" }), "success");
     } catch (_error) {
-      showToast("No se pudo leer el archivo .txt.", "error");
+      showToast(t("toast.importError"), "error");
     } finally {
       if (els.urlsFileInput) {
         els.urlsFileInput.value = "";
@@ -1325,7 +1350,8 @@
     }
 
     if (detectedName) {
-      els.platformBadge.textContent = detectedName;
+      els.platformBadge.textContent =
+        detectedName === "Directo" ? t("common.directPlatform") : detectedName;
       if (detectedName === "X") {
         els.platformBadge.classList.add("is-x");
       } else if (detectedName === "Pixiv") {
@@ -1344,11 +1370,11 @@
         }
       }
     } else if (mode === "pending") {
-      els.platformBadge.textContent = "Detectando…";
+      els.platformBadge.textContent = t("downloads.platformPending");
     } else if (mode === "unsupported") {
-      els.platformBadge.textContent = "No compatible";
+      els.platformBadge.textContent = t("common.unsupported");
     } else {
-      els.platformBadge.textContent = "Sin detectar";
+      els.platformBadge.textContent = t("downloads.platformEmpty");
     }
 
     const unsupported = mode === "unsupported";
@@ -1365,10 +1391,10 @@
       els.sendToGrabberBtn.disabled = state.adding || !hasUrl;
     }
     els.addLabel.textContent = state.adding
-      ? "Resolviendo…"
+      ? t("downloads.addButtonResolving")
       : urls.length > 1
-        ? `Agregar lote (${urls.length})`
-        : "Agregar a cola";
+        ? t("downloads.addButtonBatch", { count: urls.length })
+        : t("downloads.addButton");
   }
 
   function setAdding(adding) {
@@ -1402,7 +1428,7 @@
     const rawText = els.urlInput.value;
     const urls = getInputUrls();
     if (urls.length === 0) {
-      showToast("Pega al menos un enlace para agregar la descarga.", "info");
+      showToast(t("toast.addAtLeastOne"), "info");
       els.urlInput.focus();
       return;
     }
@@ -1416,7 +1442,7 @@
     resetDownloadModalComposer();
     closeNewDownloadModal();
     setAdding(false);
-    showToast("Resolviendo enlace en segundo plano...", "info");
+    showToast(t("toast.omnibarResolving"), "info");
 
     void (async () => {
       try {
@@ -1436,24 +1462,25 @@
           if (added <= 0) {
             showToast(
               failed > 0
-                ? `No se pudo agregar ningún enlace (${failed} omitidos).`
-                : "No se pudo agregar ningún enlace.",
+                ? t("toast.addFailedSkipped", { failed })
+                : t("toast.addFailedNone"),
               "error"
             );
             return;
           }
+          const skipped =
+            failed > 0 ? t("toast.skippedSuffix", { failed }) : "";
           message =
-            `${added} ${added === 1 ? "descarga agregada" : "descargas agregadas"} de ` +
-            `${urlsAdded} ${urlsAdded === 1 ? "enlace" : "enlaces"}` +
-            (failed > 0 ? ` · ${failed} omitidos` : "") +
-            ".";
+            added === 1
+              ? t("omnibar.bulkAddedSingle", { urls: urlsAdded, skipped }) + "."
+              : t("omnibar.bulkAddedMany", { added, urls: urlsAdded, skipped }) + ".";
         } else {
           const added = await invoke("enqueue_url", { url: urls[0], quality });
           const count = typeof added === "number" ? added : Number(added) || 0;
           message =
             count === 1
-              ? "1 descarga agregada a la cola."
-              : `${count} descargas agregadas a la cola.`;
+              ? t("toast.addedOne")
+              : t("toast.addedMany", { count });
         }
         showToast(message, "success");
       } catch (error) {
@@ -1502,6 +1529,7 @@
       defaultYoutubeQuality,
       startWithWindows: Boolean(els.prefStartWindows && els.prefStartWindows.checked),
       autoCheckUpdates: Boolean(els.prefAutoUpdates && els.prefAutoUpdates.checked),
+      language: normalizeLanguageSetting(els.prefLanguage ? els.prefLanguage.value : "auto"),
     };
   }
 
@@ -1520,7 +1548,8 @@
       prefs.clipboardAutoEnqueue !== Boolean(state.config.clipboardAutoEnqueue) ||
       prefs.defaultYoutubeQuality !== state.config.defaultYoutubeQuality ||
       prefs.startWithWindows !== Boolean(state.config.startWithWindows) ||
-      prefs.autoCheckUpdates !== (state.config.autoCheckUpdates !== false)
+      prefs.autoCheckUpdates !== (state.config.autoCheckUpdates !== false) ||
+      prefs.language !== normalizeLanguageSetting(state.config.language)
     );
   }
 
@@ -1530,7 +1559,7 @@
     }
     const token = els.tokenInput ? els.tokenInput.value.trim() : "";
     if (!token) {
-      showToast("Pega un refresh_token de Pixiv válido.", "info");
+      showToast(t("toast.pixivTokenRequired"), "info");
       els.tokenInput.focus();
       return;
     }
@@ -1546,9 +1575,9 @@
       state.config = normalizeConfig(result);
       state.savedDownloadDir = state.config.downloadDir;
       els.tokenInput.value = "";
-      showToast("Token de Pixiv guardado correctamente.", "success");
+      showToast(t("toast.pixivTokenSaved"), "success");
     } catch (error) {
-      state.pixivLoginError = "No se pudo guardar el token";
+      state.pixivLoginError = t("accounts.saveTokenError");
       showToast(normalizeError(error), "error");
     } finally {
       state.pixivLoginSaving = false;
@@ -1575,7 +1604,7 @@
       if (els.tokenInput) {
         els.tokenInput.value = "";
       }
-      showToast("Token de Pixiv olvidado.", "success");
+      showToast(t("toast.pixivTokenForgotten"), "success");
     } catch (error) {
       showToast(normalizeError(error), "error");
     } finally {
@@ -1603,11 +1632,11 @@
       if (els.tokenInput) {
         els.tokenInput.value = "";
       }
-      showToast("Sesión de Pixiv iniciada. Token guardado correctamente.", "success");
+      showToast(t("toast.pixivLoginSuccess"), "success");
     } catch (error) {
       const message = normalizeError(error);
       const cancelled = /cancelad/i.test(message);
-      state.pixivLoginError = cancelled ? "Inicio de sesión cancelado" : "No se pudo iniciar sesión";
+      state.pixivLoginError = cancelled ? t("accounts.loginCancelled") : t("accounts.loginError");
       showToast(message, cancelled ? "info" : "error");
     } finally {
       state.pixivLoggingIn = false;
@@ -1627,7 +1656,7 @@
       state.config.downloadDir ||
       state.savedDownloadDir;
     if (!path) {
-      showToast("Selecciona una carpeta de destino primero.", "info");
+      showToast(t("toast.selectFolderFirst"), "info");
       return;
     }
     try {
@@ -1650,7 +1679,7 @@
         els.folderInput.value = selected;
         showView("config");
         updateConfigUi();
-        showToast("Carpeta seleccionada. Guarda la configuración para aplicarla.", "info");
+        showToast(t("toast.folderSelected"), "info");
       }
     } catch (error) {
       showToast(normalizeError(error), "error");
@@ -1670,7 +1699,7 @@
     if (!downloadDir) {
       showView("config");
       els.folderInput.focus();
-      showToast("Selecciona una carpeta de destino.", "error");
+      showToast(t("toast.selectFolder"), "error");
       return false;
     }
     const prefs = readPreferenceControls();
@@ -1693,6 +1722,7 @@
         defaultYoutubeQuality: prefs.defaultYoutubeQuality,
         startWithWindows: prefs.startWithWindows,
         autoCheckUpdates: prefs.autoCheckUpdates,
+        language: prefs.language,
       });
 
       state.config = normalizeConfig(result);
@@ -1701,7 +1731,7 @@
       els.folderInput.value = state.config.downloadDir;
       syncPreferencesInputs();
       if (!silent) {
-        showToast("Configuración guardada.", "success");
+        showToast(t("toast.configSaved"), "success");
       }
       return true;
     } catch (error) {
@@ -1766,8 +1796,8 @@
       const count = Number(moved) || 0;
       showToast(
         count === 1
-          ? "1 descarga movida a Descargas."
-          : count + " descargas movidas a Descargas.",
+          ? t("toast.grabberMovedOne")
+          : t("toast.grabberMovedMany", { count }),
         "success"
       );
     } catch (error) {
@@ -1786,7 +1816,7 @@
         if (Array.isArray(result)) {
           applyLinkGrabberPackages(result);
         }
-        showToast("Carpeta del paquete actualizada.", "success");
+        showToast(t("toast.grabberFolderUpdated"), "success");
       }
     } catch (error) {
       showToast(normalizeError(error), "error");
@@ -1799,7 +1829,7 @@
       if (Array.isArray(result)) {
         applyLinkGrabberPackages(result);
       }
-      showToast("Paquete quitado del Capturador.", "success");
+      showToast(t("toast.grabberPackageRemoved"), "success");
     } catch (error) {
       showToast(normalizeError(error), "error");
     }
@@ -1811,7 +1841,7 @@
       if (Array.isArray(result)) {
         applyLinkGrabberPackages(result);
       }
-      showToast("Archivo quitado del paquete.", "success");
+      showToast(t("toast.grabberFileRemoved"), "success");
     } catch (error) {
       showToast(normalizeError(error), "error");
     }
@@ -1823,8 +1853,10 @@
       const count = Number(moved) || 0;
       showToast(
         count > 0
-          ? count + (count === 1 ? " descarga movida a Descargas." : " descargas movidas a Descargas.")
-          : "El Capturador ya está vacío.",
+          ? count === 1
+            ? t("toast.grabberMovedOne")
+            : t("toast.grabberMovedMany", { count })
+          : t("toast.grabberEmpty"),
         count > 0 ? "success" : "info"
       );
     } catch (error) {
@@ -1838,7 +1870,7 @@
       if (Array.isArray(result)) {
         applyLinkGrabberPackages(result);
       }
-      showToast("Capturador limpiado.", "success");
+      showToast(t("toast.grabberCleared"), "success");
     } catch (error) {
       showToast(normalizeError(error), "error");
     }
@@ -1851,7 +1883,7 @@
     const rawText = els.urlInput.value;
     const urls = getInputUrls();
     if (urls.length === 0) {
-      showToast("Pega al menos un enlace para enviarlo al Capturador.", "info");
+      showToast(t("toast.captureAtLeastOne"), "info");
       els.urlInput.focus();
       return;
     }
@@ -1864,7 +1896,7 @@
     resetDownloadModalComposer();
     closeNewDownloadModal();
     setAdding(false);
-    showToast("Resolviendo enlace en segundo plano...", "info");
+    showToast(t("toast.omnibarResolving"), "info");
 
     void (async () => {
       try {
@@ -1880,19 +1912,20 @@
         if (packages <= 0) {
           showToast(
             failed > 0
-              ? "No se pudo capturar ningún enlace (" + failed + " omitidos)."
-              : "No se pudo capturar ningún enlace.",
+              ? t("toast.grabberCaptureFailedSkipped", { failed })
+              : t("toast.grabberCaptureFailedNone"),
             "error"
           );
           return;
         }
         showToast(
-          packages +
-            (packages === 1
-              ? " paquete enviado al Capturador"
-              : " paquetes enviados al Capturador") +
-            (failed > 0 ? " · " + failed + " omitidos" : "") +
-            ".",
+          packages === 1
+            ? failed > 0
+              ? t("toast.grabberCapturedOneSkipped", { failed })
+              : t("toast.grabberCapturedOne")
+            : failed > 0
+              ? t("toast.grabberCapturedManySkipped", { count: packages, failed })
+              : t("toast.grabberCapturedMany", { count: packages }),
           "success"
         );
       } catch (error) {
@@ -1929,12 +1962,12 @@
     const titleInput = makeElement("input", "text-input grabber-title-input");
     titleInput.type = "text";
     titleInput.value = typeof pkg.title === "string" ? pkg.title : "";
-    titleInput.setAttribute("aria-label", "Nombre del paquete");
+    titleInput.setAttribute("aria-label", t("linkgrabber.titleAria"));
     titleInput.addEventListener("change", async () => {
       const value = titleInput.value.trim();
       if (!value) {
         titleInput.value = pkg.title || "";
-        showToast("El nombre del paquete no puede estar vacío.", "info");
+        showToast(t("toast.packageNameEmpty"), "info");
         return;
       }
       try {
@@ -1945,7 +1978,7 @@
         if (Array.isArray(result)) {
           applyLinkGrabberPackages(result);
         }
-        showToast("Nombre del paquete actualizado.", "success");
+        showToast(t("toast.packageNameUpdated"), "success");
       } catch (error) {
         titleInput.value = pkg.title || "";
         showToast(normalizeError(error), "error");
@@ -1959,10 +1992,9 @@
       makeElement(
         "p",
         "grabber-package-meta",
-        tasks.length +
-          (tasks.length === 1 ? " archivo" : " archivos") +
-          " · Carpeta: " +
-          (pkg.destDir || "")
+        tasks.length === 1
+          ? t("linkgrabber.metaOne", { count: tasks.length, dir: pkg.destDir || "" })
+          : t("linkgrabber.metaMany", { count: tasks.length, dir: pkg.destDir || "" })
       )
     );
 
@@ -1972,12 +2004,12 @@
         "select",
         "youtube-quality-select grabber-package-quality"
       );
-      qualitySelect.setAttribute("aria-label", "Calidad del paquete");
+      qualitySelect.setAttribute("aria-label", t("linkgrabber.qualityAria"));
       for (const [value, label] of [
-        ["best", "Mejor MP4"],
-        ["1080", "1080p"],
-        ["720", "720p"],
-        ["audio", "Solo audio"],
+        ["best", t("linkgrabber.qualityBest")],
+        ["1080", t("linkgrabber.quality1080")],
+        ["720", t("linkgrabber.quality720")],
+        ["audio", t("linkgrabber.qualityAudio")],
       ]) {
         const option = makeElement("option", null, label);
         option.value = value;
@@ -1993,7 +2025,7 @@
           if (Array.isArray(result)) {
             applyLinkGrabberPackages(result);
           }
-          showToast("Calidad del paquete actualizada.", "success");
+          showToast(t("toast.packageQualityUpdated"), "success");
         } catch (error) {
           showToast(normalizeError(error), "error");
         }
@@ -2001,12 +2033,12 @@
       controls.appendChild(qualitySelect);
     }
 
-    const startBtn = makeElement("button", "btn btn-primary btn-tiny", "▶ Iniciar este paquete");
+    const startBtn = makeElement("button", "btn btn-primary btn-tiny", t("linkgrabber.startPackage"));
     startBtn.type = "button";
     startBtn.addEventListener("click", () => handleStartGrabberPackage(pkg.id));
     controls.appendChild(startBtn);
 
-    const folderBtn = makeElement("button", "btn btn-glass btn-tiny", "Cambiar carpeta");
+    const folderBtn = makeElement("button", "btn btn-glass btn-tiny", t("linkgrabber.changeFolder"));
     folderBtn.type = "button";
     folderBtn.addEventListener("click", () => handleChangeGrabberFolder(pkg));
     controls.appendChild(folderBtn);
@@ -2014,7 +2046,9 @@
     const expandBtn = makeElement(
       "button",
       "btn btn-ghost btn-tiny",
-      expanded ? "Ocultar archivos" : "Archivos (" + tasks.length + ")"
+      expanded
+        ? t("linkgrabber.hideFiles")
+        : t("linkgrabber.filesCount", { count: tasks.length })
     );
     expandBtn.type = "button";
     expandBtn.addEventListener("click", () => {
@@ -2027,7 +2061,7 @@
     });
     controls.appendChild(expandBtn);
 
-    const removeBtn = makeElement("button", "btn btn-ghost btn-tiny", "Quitar paquete");
+    const removeBtn = makeElement("button", "btn btn-ghost btn-tiny", t("linkgrabber.removePackage"));
     removeBtn.type = "button";
     removeBtn.addEventListener("click", () => handleRemoveGrabberPackage(pkg.id));
     controls.appendChild(removeBtn);
@@ -2042,10 +2076,12 @@
           makeElement(
             "span",
             "grabber-task-name",
-            task && (task.file_name || task.title) ? task.file_name || task.title : "Archivo"
+            task && (task.file_name || task.title)
+              ? task.file_name || task.title
+              : t("common.fileWord")
           )
         );
-        const removeTaskBtn = makeElement("button", "btn btn-ghost btn-tiny", "Quitar archivo");
+        const removeTaskBtn = makeElement("button", "btn btn-ghost btn-tiny", t("linkgrabber.removeFile"));
         removeTaskBtn.type = "button";
         removeTaskBtn.addEventListener("click", () =>
           handleRemoveGrabberTask(pkg.id, task.id)
@@ -2080,15 +2116,15 @@
     }
     if (els.tokenInput) {
       els.tokenInput.placeholder = state.config.hasPixivToken
-        ? "Token guardado · escribe uno nuevo para reemplazarlo"
-        : "Pega tu refresh_token de Pixiv";
+        ? t("accounts.pixivTokenStoredPlaceholder")
+        : t("accounts.pixivTokenPlaceholder");
     }
     setHidden(els.forgetTokenBtn, !state.config.hasPixivToken);
 
     const dirty = isConfigDirty();
     els.configDirty.classList.toggle("is-dirty", dirty);
     els.configDirty.classList.toggle("is-ready", !dirty);
-    setText(els.configDirty, dirty ? "Cambios sin guardar" : "Configuración al día");
+    setText(els.configDirty, dirty ? t("settings.dirty") : t("settings.clean"));
 
     updatePixivLoginUi();
     updateXLoginUi();
@@ -2106,16 +2142,16 @@
     status.classList.remove("is-idle", "is-pending", "is-ready", "is-error");
 
     let stateKey = "idle";
-    let label = "Sin sesión de Pixiv";
+    let label = t("accounts.pixivNoSession");
     if (state.pixivLoggingIn) {
       stateKey = "pending";
-      label = "Esperando inicio de sesión...";
+      label = t("accounts.waitingLogin");
     } else if (state.pixivLoginError) {
       stateKey = "error";
       label = state.pixivLoginError;
     } else if (state.config.hasPixivToken) {
       stateKey = "ready";
-      label = "Pixiv listo";
+      label = t("common.pixivReady");
     }
 
     status.classList.add(`is-${stateKey}`);
@@ -2130,16 +2166,16 @@
     status.classList.remove("is-idle", "is-pending", "is-ready", "is-error");
 
     let stateKey = "idle";
-    let label = "Sin sesión de X";
+    let label = t("accounts.xNoSession");
     if (state.xLoggingIn) {
       stateKey = "pending";
-      label = "Esperando inicio de sesión...";
+      label = t("accounts.waitingLogin");
     } else if (state.xLoginError) {
       stateKey = "error";
       label = state.xLoginError;
     } else if (state.config.hasXSession) {
       stateKey = "ready";
-      label = "Sesión de X lista";
+      label = t("accounts.xReady");
     }
     status.classList.add("is-" + stateKey);
     setText(els.accountsXLoginStatusText, label);
@@ -2159,16 +2195,13 @@
       state.config = normalizeConfig(result);
       state.savedDownloadDir = state.config.downloadDir;
       state.xLoginError = null;
-      showToast(
-        "Sesión de X iniciada. Ya puedes descargar perfiles completos.",
-        "success"
-      );
+      showToast(t("toast.xLoginSuccess"), "success");
     } catch (error) {
       const message = normalizeError(error);
       const cancelled = /cancelad/i.test(message);
       state.xLoginError = cancelled
-        ? "Inicio de sesión cancelado"
-        : "No se pudo iniciar sesión";
+        ? t("accounts.loginCancelled")
+        : t("accounts.loginError");
       showToast(message, cancelled ? "info" : "error");
     } finally {
       state.xLoggingIn = false;
@@ -2190,7 +2223,9 @@
       const result = await invoke("clear_x_session");
       state.config = normalizeConfig(result);
       state.accountsXCookiesMessage = "";
-      showToast("Sesión de X olvidada.", "success");
+      state.accountsXCookiesKey = null;
+      state.accountsXCookiesParams = null;
+      showToast(t("toast.xForgotten"), "success");
     } catch (error) {
       showToast(normalizeError(error), "error");
     } finally {
@@ -2214,7 +2249,10 @@
       state.xImportingCookies;
 
     const pixivConnected = Boolean(state.config.hasPixivToken);
-    setText(els.accountsPixivStatus, pixivConnected ? "Conectada" : "Sin conectar");
+    setText(
+      els.accountsPixivStatus,
+      pixivConnected ? t("accounts.connected") : t("accounts.notConnected")
+    );
     setClass(els.accountsPixivStatus, "is-online", pixivConnected);
     setClass(els.accountsPixivStatus, "is-offline", !pixivConnected);
     if (els.accountsPixivBrowserBtn) {
@@ -2229,7 +2267,7 @@
       );
       setText(
         els.accountsPixivLoginLabel,
-        state.pixivLoggingIn ? "Iniciando sesión..." : "Iniciar sesión integrada"
+        state.pixivLoggingIn ? t("accounts.signingIn") : t("accounts.integratedLogin")
       );
     }
     for (const control of [els.tokenInput, els.saveTokenBtn, els.forgetTokenBtn]) {
@@ -2238,14 +2276,20 @@
       }
     }
     if (els.saveTokenBtn) {
-      setText(els.saveTokenBtn, state.pixivLoginSaving ? "Guardando..." : "Guardar token");
+      setText(
+        els.saveTokenBtn,
+        state.pixivLoginSaving ? t("accounts.saving") : t("accounts.saveToken")
+      );
     }
     if (els.forgetTokenBtn) {
       setHidden(els.forgetTokenBtn, !pixivConnected);
     }
 
     const xConnected = Boolean(state.config.hasXSession);
-    setText(els.accountsXStatus, xConnected ? "Conectada" : "Sin conectar");
+    setText(
+      els.accountsXStatus,
+      xConnected ? t("accounts.connected") : t("accounts.notConnected")
+    );
     setClass(els.accountsXStatus, "is-online", xConnected);
     setClass(els.accountsXStatus, "is-offline", !xConnected);
     if (els.accountsXLoginBtn) {
@@ -2254,10 +2298,10 @@
       setText(
         els.accountsXLoginLabel,
         state.xLoggingIn
-          ? "Esperando inicio de sesión..."
+          ? t("accounts.waitingLogin")
           : xConnected
-            ? "Renovar sesión de X"
-            : "Iniciar sesión con X"
+            ? t("accounts.xRenew")
+            : t("accounts.xLogin")
       );
     }
     if (els.accountsXForgetBtn) {
@@ -2276,9 +2320,11 @@
     }
     if (els.accountsXCookiesStatus) {
       els.accountsXCookiesStatus.classList.remove("is-error", "is-ready");
-      let cookieStatus = state.accountsXCookiesMessage || "";
+      let cookieStatus = state.accountsXCookiesKey
+        ? t(state.accountsXCookiesKey, state.accountsXCookiesParams || {})
+        : state.accountsXCookiesMessage || "";
       if (state.xImportingCookies) {
-        cookieStatus = "Importando cookies.txt...";
+        cookieStatus = t("accounts.importingCookies");
       } else if (state.accountsXCookiesError && cookieStatus) {
         els.accountsXCookiesStatus.classList.add("is-error");
       } else if (cookieStatus) {
@@ -2300,14 +2346,18 @@
     const authToken = els.accountsXAuthToken ? els.accountsXAuthToken.value.trim() : "";
     const ct0 = els.accountsXCt0 ? els.accountsXCt0.value.trim() : "";
     if (!authToken || !ct0) {
-      state.accountsXCookiesMessage = "Pega auth_token y ct0.";
+      state.accountsXCookiesMessage = "";
+      state.accountsXCookiesKey = "accounts.xCookiesRequired";
+      state.accountsXCookiesParams = null;
       state.accountsXCookiesError = true;
       updateAccountsUi();
       updateConfigControls();
       return;
     }
     state.xManualSaving = true;
-    state.accountsXCookiesMessage = "Guardando cookies...";
+    state.accountsXCookiesMessage = "";
+    state.accountsXCookiesKey = "accounts.savingCookies";
+    state.accountsXCookiesParams = null;
     state.accountsXCookiesError = false;
     updateAccountsUi();
     updateConfigControls();
@@ -2315,7 +2365,9 @@
       const result = await invoke("save_x_session_manual", { authToken, ct0 });
       state.config = normalizeConfig(result);
       state.xLoginError = null;
-      state.accountsXCookiesMessage = "Sesión de X guardada con cookies.";
+      state.accountsXCookiesMessage = "";
+      state.accountsXCookiesKey = "accounts.xCookiesSaved";
+      state.accountsXCookiesParams = null;
       state.accountsXCookiesError = false;
       if (els.accountsXAuthToken) {
         els.accountsXAuthToken.value = "";
@@ -2323,9 +2375,11 @@
       if (els.accountsXCt0) {
         els.accountsXCt0.value = "";
       }
-      showToast("Sesión de X guardada con cookies.", "success");
+      showToast(t("toast.xCookiesSaved"), "success");
     } catch (error) {
-      state.accountsXCookiesMessage = "No se pudieron guardar las cookies.";
+      state.accountsXCookiesMessage = "";
+      state.accountsXCookiesKey = "toast.xCookiesSaveError";
+      state.accountsXCookiesParams = null;
       state.accountsXCookiesError = true;
       showToast(normalizeError(error), "error");
     } finally {
@@ -2347,7 +2401,9 @@
       return;
     }
     state.xImportingCookies = true;
-    state.accountsXCookiesMessage = "Importando cookies.txt...";
+    state.accountsXCookiesMessage = "";
+    state.accountsXCookiesKey = "accounts.importingCookies";
+    state.accountsXCookiesParams = null;
     state.accountsXCookiesError = false;
     updateAccountsUi();
     updateConfigControls();
@@ -2356,11 +2412,15 @@
       const result = await invoke("import_x_cookies_txt", { content });
       state.config = normalizeConfig(result);
       state.xLoginError = null;
-      state.accountsXCookiesMessage = "Cookies importadas desde " + (file.name || "cookies.txt") + ".";
+      state.accountsXCookiesMessage = "";
+      state.accountsXCookiesKey = "accounts.xCookiesImportedFrom";
+      state.accountsXCookiesParams = { file: file.name || "cookies.txt" };
       state.accountsXCookiesError = false;
-      showToast("Cookies de X importadas correctamente.", "success");
+      showToast(t("toast.xCookiesImported"), "success");
     } catch (error) {
       state.accountsXCookiesMessage = normalizeError(error);
+      state.accountsXCookiesKey = null;
+      state.accountsXCookiesParams = null;
       state.accountsXCookiesError = true;
       showToast(normalizeError(error), "error");
     } finally {
@@ -2375,20 +2435,20 @@
 
   function updateYtDlpUi() {
     const versionText = !state.ytDlpVersionLoaded
-      ? "Comprobando..."
+      ? t("accounts.checkingYtDlp")
       : state.ytDlpVersion
-        ? "Versión instalada: " + state.ytDlpVersion
-        : "No instalado";
+        ? t("accounts.ytdlpVersion", { version: state.ytDlpVersion })
+        : t("accounts.youtubeNotInstalled");
     setText(els.configYtdlpVersion, versionText);
     setText(els.accountsYtdlpVersion, versionText);
     if (els.accountsYtdlpStatus) {
       setText(
         els.accountsYtdlpStatus,
         !state.ytDlpVersionLoaded
-          ? "Comprobando..."
+          ? t("accounts.checkingYtDlp")
           : state.ytDlpVersion
-            ? "Conectada"
-            : "Sin conectar"
+            ? t("accounts.connected")
+            : t("accounts.notConnected")
       );
       setClass(els.accountsYtdlpStatus, "is-online", Boolean(state.ytDlpVersion));
       setClass(els.accountsYtdlpStatus, "is-offline", !state.ytDlpVersion);
@@ -2397,7 +2457,7 @@
       els.updateYtdlpBtn.disabled = state.updatingYtDlp;
       setText(
         els.updateYtdlpBtn,
-        state.updatingYtDlp ? "Actualizando..." : "Actualizar yt-dlp"
+        state.updatingYtDlp ? t("accounts.updatingYtdlp") : t("accounts.updateYtdlp")
       );
     }
   }
@@ -2428,8 +2488,8 @@
       state.ytDlpVersionLoaded = true;
       showToast(
         state.ytDlpVersion
-          ? "yt-dlp actualizado a la versión " + state.ytDlpVersion + "."
-          : "yt-dlp actualizado correctamente.",
+          ? t("toast.ytdlpUpdated", { version: state.ytDlpVersion })
+          : t("toast.ytdlpUpdatedOk"),
         "success"
       );
     } catch (error) {
@@ -2460,9 +2520,82 @@
       els.prefStartWindows.checked = Boolean(state.config.startWithWindows);
     }
     els.prefClipboardMode.value = state.config.clipboardAutoEnqueue ? "auto" : "confirm";
+    if (els.prefLanguage) {
+      els.prefLanguage.value = normalizeLanguageSetting(state.config.language);
+    }
     if (els.youtubeQuality) {
       els.youtubeQuality.value = state.config.defaultYoutubeQuality || "best";
     }
+  }
+
+  async function applyLanguageSetting(setting, persistRemote) {
+    const normalized = normalizeLanguageSetting(setting);
+    state.config.language = normalized;
+    if (els.prefLanguage) {
+      els.prefLanguage.value = normalized;
+    }
+    if (I18N) {
+      try {
+        await I18N.setLocale(normalized);
+      } catch (_error) {
+        // Si el diccionario no se puede cargar se conserva el idioma actual.
+      }
+    }
+    document.documentElement.lang = activeLocale();
+    if (persistRemote && invoke) {
+      try {
+        const result = await invoke("save_preferences", { language: normalized });
+        if (result && typeof result === "object") {
+          state.config = normalizeConfig(result);
+          state.config.language = normalized;
+          syncPreferencesInputs();
+        }
+      } catch (error) {
+        showToast(normalizeError(error), "error");
+      }
+    }
+    refreshDynamicTranslations();
+  }
+
+  async function handleLanguageChange() {
+    if (!els.prefLanguage) {
+      return;
+    }
+    const setting = normalizeLanguageSetting(els.prefLanguage.value);
+    await applyLanguageSetting(setting, true);
+    updateConfigUi();
+    updateConfigControls();
+  }
+
+  function refreshDynamicTranslations() {
+    if (!els.viewTitle) {
+      return;
+    }
+    document.documentElement.lang = activeLocale();
+    updateThemeLabel();
+    showView(state.activeView);
+    updateConfigUi();
+    updateConfigControls();
+    updateAddButton();
+    updateLinkGrabberUi();
+    updateModalContext();
+    updateLogMeta();
+    if (state.detectedPlatform) {
+      setPlatformBadge(state.detectedPlatform, "detected");
+    } else if (els.urlInput && els.urlInput.value.trim()) {
+      setPlatformBadge(null, "unsupported");
+    } else {
+      setPlatformBadge(null, "empty");
+    }
+    state.taskSignatures.clear();
+    state.groupSignatures.clear();
+    syncQueueView();
+    applyVisibility();
+    updateFilterCounts();
+    updateQueueSummary();
+    updateDashboard();
+    updateDashboardRecent();
+    updateLiveUpdateProgressUi();
   }
 
   async function handleYoutubeBrowserChange() {
@@ -2471,7 +2604,7 @@
       const result = await invoke("set_youtube_cookies_browser", { browser });
       state.config = normalizeConfig(result);
       updateConfigUi();
-      showToast("Configuración de YouTube guardada", "success");
+      showToast(t("toast.youtubeSaved"), "success");
     } catch (error) {
       els.accountsYoutubeBrowser.value = state.config.youtubeCookiesBrowser || "";
       showToast(normalizeError(error), "error");
@@ -2488,12 +2621,9 @@
     updateConfigControls();
     try {
       await invoke("open_pixiv_login_in_browser");
-      showToast(
-        "Pixiv se abrió en tu navegador predeterminado. Inicia sesión allí y vuelve a MediaGlass.",
-        "info"
-      );
+      showToast(t("toast.pixivBrowserOpened"), "info");
     } catch (error) {
-      state.pixivLoginError = "No se pudo abrir el navegador";
+      state.pixivLoginError = t("accounts.openBrowserError");
       showToast(normalizeError(error), "error");
     } finally {
       state.pixivBrowserOpening = false;
@@ -2506,7 +2636,11 @@
     if (!payload || typeof payload !== "object") {
       return;
     }
+    const previousLanguage = normalizeLanguageSetting(state.config.language);
     state.config = normalizeConfig(payload);
+    if (state.config.language !== previousLanguage) {
+      void applyLanguageSetting(state.config.language, false);
+    }
     state.savedDownloadDir = state.config.downloadDir;
     if (els.folderInput) {
       els.folderInput.value = state.config.downloadDir;
@@ -2527,22 +2661,16 @@
     const platform =
       payload && typeof payload.platform === "string" && payload.platform.trim()
         ? payload.platform.trim()
-        : "Enlace";
+        : t("common.linkWord");
     const modalOpen = isModalOpen();
     const hasInput = Boolean(els.urlInput && els.urlInput.value.trim());
     if (!modalOpen || !hasInput) {
       openNewDownloadModal();
       els.urlInput.value = url;
       handleUrlInput();
-      showToast(
-        "Enlace detectado en el portapapeles (" + platform + "). Pulsa Agregar a cola para confirmar.",
-        "success"
-      );
+      showToast(t("toast.clipboardDetected", { platform }), "success");
     } else if (els.urlInput.value.trim() !== url) {
-      showToast(
-        "Enlace copiado detectado (" + platform + "). Vacía el campo actual para usarlo.",
-        "info"
-      );
+      showToast(t("toast.clipboardDetectedBusy", { platform }), "info");
     }
   }
 
@@ -2569,16 +2697,16 @@
     setText(
       els.aboutEngineLabel,
       engineKey === "running"
-        ? "Motor activo"
+        ? t("common.engineActive")
         : engineKey === "paused"
-          ? "Motor pausado"
-          : "Motor detenido"
+          ? t("common.enginePausedAbout")
+          : t("common.engineStoppedAbout")
     );
     if (els.aboutCheckUpdatesBtn) {
       els.aboutCheckUpdatesBtn.disabled = state.updatingCheck;
       setText(
         els.aboutCheckUpdatesBtn,
-        state.updatingCheck ? "Buscando actualizaciones..." : "Buscar actualizaciones"
+        state.updatingCheck ? t("about.checkingUpdates") : t("about.checkUpdates")
       );
     }
     let showPanel = false;
@@ -2596,22 +2724,19 @@
     );
     if (state.updatingCheck) {
       showPanel = true;
-      text = "Consultando GitHub...";
+      text = t("updater.checkingGithub");
     } else if (state.updateError) {
       showPanel = true;
       text = state.updateError;
     } else if (state.updateInfo) {
       showPanel = true;
       if (state.updateInfo.updateAvailable) {
-        text =
-          "Nueva versión disponible: v" +
-          state.updateInfo.latestVersion +
-          " (actual v" +
-          state.updateInfo.currentVersion +
-          ").";
+        text = t("updater.newVersionAvailable", {
+          version: state.updateInfo.latestVersion,
+          current: state.updateInfo.currentVersion,
+        });
         if (liveInfo && liveInfo.portable) {
-          text +=
-            " Estás en modo portable: descarga el instalador desde GitHub Releases.";
+          text += " " + t("updater.portableNote");
         }
         if (canLiveInstall) {
           showInstall = true;
@@ -2619,7 +2744,7 @@
           showRelease = true;
         }
       } else {
-        text = "Ya tienes la última versión (v" + state.updateInfo.currentVersion + ").";
+        text = t("updater.upToDate", { version: state.updateInfo.currentVersion });
       }
     }
     setHidden(els.aboutUpdatePanel, !showPanel);
@@ -2679,7 +2804,9 @@
       if (show) {
         setText(
           els.updateBannerText,
-          "MediaGlass v" + normalizeUpdateVersionLabel(info.latestVersion) + " disponible"
+          t("updater.bannerAvailable", {
+            version: normalizeUpdateVersionLabel(info.latestVersion),
+          })
         );
       }
       if (els.updateBannerOpen) {
@@ -2698,9 +2825,9 @@
 
   function updateLiveUpdateProgressUi() {
     const labels = {
-      downloading: "Descargando actualización...",
-      verifying: "Verificando firma e instalando...",
-      restarting: "Reiniciando MediaGlass...",
+      downloading: t("updater.stageDownloading"),
+      verifying: t("updater.stageVerifying"),
+      restarting: t("updater.stageRestarting"),
     };
     const visible = state.liveUpdateInstalling;
     const stageLabel = labels[state.liveUpdateStage] || labels.downloading;
@@ -2755,10 +2882,7 @@
     }
     const live = state.liveUpdate;
     if (!state.updateInfo || !state.updateInfo.updateAvailable || !live || !live.canInstall) {
-      showToast(
-        "La actualización en vivo no está disponible; descarga la nueva versión desde GitHub Releases.",
-        "info"
-      );
+      showToast(t("updater.liveUnavailable"), "info");
       return;
     }
     state.liveUpdateInstalling = true;
@@ -2808,7 +2932,7 @@
     state.dismissedUpdateVersion = version;
     writeStorageValue(DISMISSED_UPDATE_KEY, version);
     applyUpdateNotification(state.updateInfo);
-    showToast("No se volverá a avisar de MediaGlass v" + version + ".", "info");
+    showToast(t("updater.dismissedToast", { version }), "info");
   }
 
   function readLastUpdateCheck() {
@@ -2834,7 +2958,7 @@
       dismissedVersion: state.dismissedUpdateVersion || null,
     });
     if (!info || typeof info !== "object") {
-      throw new Error("Respuesta de actualizaciones inválida.");
+      throw new Error(t("updater.invalidResponse"));
     }
     if (info.updateAvailable) {
       state.liveUpdate = await fetchLiveUpdateInfo();
@@ -2889,15 +3013,9 @@
       state.updateInfo = info;
       applyUpdateNotification(info);
       if (info.updateAvailable && !isUpdateDismissed(info)) {
-        showToast(
-          "Nueva versión disponible: v" + info.latestVersion + ".",
-          "info"
-        );
+        showToast(t("updater.availableToast", { version: info.latestVersion }), "info");
       } else if (!info.updateAvailable) {
-        showToast(
-          "Ya tienes la última versión (v" + info.currentVersion + ").",
-          "success"
-        );
+        showToast(t("updater.upToDateToast", { version: info.currentVersion }), "success");
       }
     } catch (error) {
       state.updateInfo = null;
@@ -2928,15 +3046,15 @@
       return;
     }
     els.aboutDiagnosticsStatus.classList.remove("is-error", "is-ready");
-    setText(els.aboutDiagnosticsStatus, "Copiando...");
+    setText(els.aboutDiagnosticsStatus, t("about.copying"));
     try {
       await invoke("copy_diagnostic_info");
       els.aboutDiagnosticsStatus.classList.add("is-ready");
-      setText(els.aboutDiagnosticsStatus, "Diagnóstico copiado al portapapeles.");
-      showToast("Información de diagnóstico copiada al portapapeles.", "success");
+      setText(els.aboutDiagnosticsStatus, t("about.copied"));
+      showToast(t("toast.diagnosticsCopied"), "success");
     } catch (error) {
       els.aboutDiagnosticsStatus.classList.add("is-error");
-      setText(els.aboutDiagnosticsStatus, "No se pudo copiar el diagnóstico.");
+      setText(els.aboutDiagnosticsStatus, t("about.copyError"));
       showToast(normalizeError(error), "error");
     }
   }
@@ -2947,7 +3065,15 @@
     }
     const willShow = els.aboutLicenseText.hidden;
     setHidden(els.aboutLicenseText, !willShow);
-    setText(els.aboutShowLicenseBtn, willShow ? "Ocultar licencia" : "Ver licencia");
+    setText(els.aboutShowLicenseBtn, willShow ? t("about.hideLicense") : t("about.viewLicense"));
+  }
+
+  async function handleOpenKofi() {
+    try {
+      await invoke("open_kofi_page");
+    } catch (error) {
+      showToast(normalizeError(error), "error");
+    }
   }
 
   function handleClipboardAutoEnqueueResult(payload) {
@@ -2994,10 +3120,12 @@
         input.disabled = configBusy;
       }
     }
-    els.browseLabel.textContent = state.pickingFolder ? "Abriendo…" : "Examinar";
+    els.browseLabel.textContent = state.pickingFolder
+      ? t("common.opening")
+      : t("settings.browse");
     setText(
       els.saveConfigLabel,
-      state.savingConfig ? "Guardando…" : "Guardar configuración"
+      state.savingConfig ? t("settings.saving") : t("settings.save")
     );
 
     if (els.tokenInput) {
@@ -3005,7 +3133,10 @@
     }
     if (els.saveTokenBtn) {
       els.saveTokenBtn.disabled = accountBusy;
-      setText(els.saveTokenBtn, state.pixivLoginSaving ? "Guardando..." : "Guardar token");
+      setText(
+        els.saveTokenBtn,
+        state.pixivLoginSaving ? t("accounts.saving") : t("accounts.saveToken")
+      );
     }
     if (els.forgetTokenBtn) {
       els.forgetTokenBtn.disabled = accountBusy;
@@ -3022,40 +3153,27 @@
      --------------------------------------------------------------------- */
 
   const FILTERS = {
-    all: {
-      emptyTitle: "Tu cola está vacía",
-      emptyText:
-        "Pega un enlace de Pixiv o X arriba para empezar. Las descargas se pueden pausar y reanudar sin perder lo avanzado.",
-    },
-    active: {
-      emptyTitle: "No hay descargas en curso",
-      emptyText:
-        "Cuando agregues enlaces o reanudes la cola, verás aquí las descargas pendientes y activas.",
-    },
+    all: { emptyTitleKey: "downloads.emptyTitle", emptyTextKey: "downloads.emptyText" },
+    active: { emptyTitleKey: "downloads.emptyActiveTitle", emptyTextKey: "downloads.emptyActiveText" },
     completed: {
-      emptyTitle: "Aún no hay descargas completadas",
-      emptyText:
-        "Los archivos terminados aparecerán aquí y podrás abrir la carpeta de su lote.",
+      emptyTitleKey: "downloads.emptyCompletedTitle",
+      emptyTextKey: "downloads.emptyCompletedText",
     },
-    failed: {
-      emptyTitle: "No hay descargas fallidas",
-      emptyText:
-        "Si alguna descarga falla tras los reintentos, aparecerá aquí para que puedas reintentarla.",
-    },
+    failed: { emptyTitleKey: "downloads.emptyFailedTitle", emptyTextKey: "downloads.emptyFailedText" },
   };
 
   function statusInfo(status) {
     if (typeof status === "string") {
       const key = hasOwn(STATUS, status) ? status : "queued";
-      return { key, label: STATUS[key].label, reason: "" };
+      return { key, label: t(STATUS[key].labelKey), reason: "" };
     }
     if (status && typeof status === "object") {
       const raw = typeof status.state === "string" ? status.state : "queued";
       const key = hasOwn(STATUS, raw) ? raw : "queued";
       const reason = typeof status.reason === "string" ? status.reason : "";
-      return { key, label: STATUS[key].label, reason };
+      return { key, label: t(STATUS[key].labelKey), reason };
     }
-    return { key: "queued", label: STATUS.queued.label, reason: "" };
+    return { key: "queued", label: t(STATUS.queued.labelKey), reason: "" };
   }
 
   function countTasks() {
@@ -3094,7 +3212,7 @@
     }
     const provider =
       typeof task.provider === "string" && task.provider.trim() ? task.provider.trim() : "";
-    return provider || "Descargas";
+    return provider || t("common.downloadsWord");
   }
 
   function taskGroupDir(task) {
@@ -3223,7 +3341,7 @@
           provider:
             typeof task.provider === "string" && task.provider.trim()
               ? task.provider.trim()
-              : "Descarga",
+              : t("common.providerDownload"),
           tasks: [],
         };
         groupIndex.set(gid, group);
@@ -3284,18 +3402,20 @@
 
   function groupSubText(stats) {
     if (stats.failed > 0) {
-      return stats.failed + (stats.failed === 1 ? " fallida" : " fallidas");
+      return stats.failed === 1
+        ? t("downloads.groupFailedOne")
+        : t("downloads.groupFailedMany", { count: stats.failed });
     }
     if (stats.downloading > 0) {
-      return "Descargando…";
+      return t("downloads.groupDownloading");
     }
     if (stats.paused > 0) {
-      return "En pausa";
+      return t("downloads.groupPaused");
     }
     if (stats.total > 0 && stats.completed === stats.total) {
-      return "Lote completado";
+      return t("downloads.groupComplete");
     }
-    return "En cola";
+    return t("downloads.groupQueued");
   }
 
   function matchesFilter(task, filter) {
@@ -3315,7 +3435,7 @@
   function formatNumberLocale(value, maximumFractionDigits, minimumFractionDigits) {
     const safe = typeof value === "number" && Number.isFinite(value) ? value : 0;
     try {
-      return safe.toLocaleString("es-ES", {
+      return safe.toLocaleString(activeLocale() === "en" ? "en-US" : "es-ES", {
         maximumFractionDigits,
         minimumFractionDigits: minimumFractionDigits || 0,
       });
@@ -3449,7 +3569,7 @@
     }
     const path = taskOpenablePath(task);
     if (!path) {
-      showToast("No se encontró la ruta del archivo completado.", "error");
+      showToast(t("toast.fileNotFound"), "error");
       return;
     }
     try {
@@ -3525,7 +3645,7 @@
         ? task.title.trim()
         : typeof task.file_name === "string" && task.file_name
           ? task.file_name
-          : "Descarga";
+          : t("common.providerDownload");
     if (refs.title.textContent !== titleText) {
       refs.title.textContent = titleText;
       refs.title.title = titleText;
@@ -3534,10 +3654,15 @@
     const provider =
       typeof task.provider === "string" && task.provider.trim()
         ? task.provider.trim()
-        : "Descarga";
+        : t("common.providerDownload");
     const metaParts = [provider];
     if (Number(task.page_count) > 1) {
-      metaParts.push("Página " + (Number(task.page) || 1) + " de " + Number(task.page_count));
+      metaParts.push(
+        t("common.pageOf", {
+          page: Number(task.page) || 1,
+          total: Number(task.page_count),
+        })
+      );
     }
     if (typeof task.file_name === "string" && task.file_name) {
       metaParts.push(task.file_name);
@@ -3581,7 +3706,7 @@
 
     if (indeterminate) {
       removeAttr(refs.progress, "aria-valuenow");
-      setAttr(refs.progress, "aria-valuetext", "Calculando tamaño de descarga");
+      setAttr(refs.progress, "aria-valuetext", t("common.calculatingSize"));
       clearBarScale(refs.fill);
       setText(refs.percent, "…");
     } else {
@@ -3599,15 +3724,18 @@
     if (info.key === "completed") {
       bytesText = formatBytes(downloaded || total || 0);
     } else if (total !== null) {
-      bytesText = formatBytes(downloaded) + " de " + formatBytes(total);
+      bytesText = t("common.ofTotal", {
+        downloaded: formatBytes(downloaded),
+        total: formatBytes(total),
+      });
     } else if (info.key === "queued") {
-      bytesText = "En espera";
+      bytesText = t("common.waiting");
     } else if (downloaded > 0) {
-      bytesText = formatBytes(downloaded) + " descargados";
+      bytesText = t("common.downloadedBytes", { size: formatBytes(downloaded) });
     } else if (info.key === "downloading") {
-      bytesText = "Iniciando…";
+      bytesText = t("common.starting");
     } else {
-      bytesText = "Sin datos";
+      bytesText = t("common.noData");
     }
     setText(refs.bytes, bytesText);
 
@@ -3617,7 +3745,10 @@
     setText(
       refs.attempts,
       showAttempts
-        ? "Reintento " + Math.min(attempts, MAX_RETRIES) + "/" + MAX_RETRIES
+        ? t("common.retryCount", {
+            current: Math.min(attempts, MAX_RETRIES),
+            max: MAX_RETRIES,
+          })
         : ""
     );
     if (showAttempts && typeof task.error === "string" && task.error) {
@@ -3628,7 +3759,7 @@
 
     const errorText =
       info.key === "failed"
-        ? info.reason || (typeof task.error === "string" && task.error) || "Error desconocido"
+        ? info.reason || (typeof task.error === "string" && task.error) || t("common.unknownError")
         : "";
     setHidden(refs.error, !errorText);
     setText(refs.error, errorText);
@@ -3641,8 +3772,16 @@
     const completed = info.key === "completed";
     setHidden(refs.openBtn, !completed);
     if (completed) {
-      setAttr(refs.openBtn, "title", "Abrir archivo: " + task.file_name);
-      setAttr(refs.openBtn, "aria-label", "Abrir archivo " + task.file_name);
+      setAttr(
+        refs.openBtn,
+        "title",
+        t("downloads.taskOpenTitle", { name: task.file_name })
+      );
+      setAttr(
+        refs.openBtn,
+        "aria-label",
+        t("downloads.taskOpenAria", { name: task.file_name })
+      );
     } else {
       removeAttr(refs.openBtn, "title");
       removeAttr(refs.openBtn, "aria-label");
@@ -3677,6 +3816,7 @@
       stats.downloading,
       stats.paused,
       removing ? "1" : "0",
+      activeLocale(),
     ].join("|");
     if (state.groupSignatures.get(groupId) === signature) {
       return;
@@ -3698,7 +3838,13 @@
     setAttr(
       refs.progress,
       "aria-valuetext",
-      stats.completed + " de " + stats.total + " completadas (" + stats.percent + "%)"
+      t("dashboard.countCompleted", {
+        done: stats.completed,
+        total: stats.total,
+      }) +
+        " (" +
+        stats.percent +
+        "%)"
     );
     setBarScale(refs.fill, stats.percent / 100);
 
@@ -3712,13 +3858,18 @@
     setAttr(
       refs.openBtn,
       "title",
-      group.dir ? "Abrir carpeta: " + group.dir : "La carpeta del lote aún no está disponible"
+      group.dir
+        ? t("downloads.groupOpenTitleWithDir", { dir: group.dir })
+        : t("downloads.groupOpenUnavailable")
     );
 
     if (refs.removeBtn.disabled !== removing) {
       refs.removeBtn.disabled = removing;
     }
-    setText(refs.removeLabel, removing ? "Quitando…" : "Quitar lote");
+    setText(
+      refs.removeLabel,
+      removing ? t("downloads.groupRemoving") : t("downloads.groupRemoveLabel")
+    );
 
     state.groupSignatures.set(groupId, signature);
   }
@@ -3964,7 +4115,12 @@
     const count = state.selectedTaskIds.size;
     if (els.batchBar) {
       setHidden(els.batchBar, count === 0);
-      setText(els.batchCount, count + (count === 1 ? " seleccionado" : " seleccionados"));
+      setText(
+        els.batchCount,
+        count === 1
+          ? t("downloads.batchCountOne", { count })
+          : t("downloads.batchCountMany", { count })
+      );
       if (els.batchPauseBtn) {
         els.batchPauseBtn.disabled = state.batchBusy || pauseable === 0;
       }
@@ -4017,16 +4173,18 @@
       const collapsed = searching ? false : Boolean(state.groupCollapsed.get(group.id));
       setHidden(refs.taskList, collapsed);
       setAttr(refs.toggleBtn, "aria-expanded", collapsed ? "false" : "true");
-      setText(refs.toggleLabel, collapsed ? "Expandir" : "Contraer");
+      setText(
+        refs.toggleLabel,
+        collapsed ? t("downloads.groupToggleExpand") : t("downloads.groupToggleCollapse")
+      );
       setAttr(
         refs.toggleBtn,
         "title",
         collapsed
-          ? "Mostrar " +
-              matching.length +
-              (matching.length === 1 ? " archivo" : " archivos") +
-              " del lote"
-          : "Ocultar los archivos del lote"
+          ? matching.length === 1
+            ? t("downloads.groupToggleTitleShowOne", { count: matching.length })
+            : t("downloads.groupToggleTitleShowMany", { count: matching.length })
+          : t("downloads.groupToggleTitleHide")
       );
     }
 
@@ -4044,17 +4202,12 @@
       const hasTasks = state.tasks.length > 0;
       const query = state.searchQuery.trim();
       if (hasTasks && query) {
-        setText(els.emptyTitle, "Sin resultados para la búsqueda");
-        setText(
-          els.emptyText,
-          'Ninguna descarga coincide con "' +
-            query +
-            '" y el filtro actual. Prueba con otro término o limpia la búsqueda.'
-        );
+        setText(els.emptyTitle, t("downloads.searchEmptyTitle"));
+        setText(els.emptyText, t("downloads.searchEmptyText", { query }));
       } else {
         const meta = hasTasks ? FILTERS[state.filter] || FILTERS.all : FILTERS.all;
-        setText(els.emptyTitle, meta.emptyTitle);
-        setText(els.emptyText, meta.emptyText);
+        setText(els.emptyTitle, t(meta.emptyTitleKey));
+        setText(els.emptyText, t(meta.emptyTextKey));
       }
     }
 
@@ -4146,7 +4299,7 @@
   async function handleOpenGroup(groupId) {
     const group = state.groupIndex.get(groupId);
     if (!group || !group.dir) {
-      showToast("La carpeta del lote aún no está disponible.", "info");
+      showToast(t("toast.batchFolderUnavailable"), "info");
       return;
     }
     try {
@@ -4190,21 +4343,20 @@
     if (pending.kind === "group") {
       const group = state.groupIndex.get(pending.groupId);
       const count = group ? group.tasks.length : 0;
-      const noun = count === 1 ? "tarea" : "tareas";
-      summary =
-        "Se quitará el lote «" +
-        (group ? group.title : "") +
-        "» de la lista (" +
-        count +
-        " " +
-        noun +
-        ").";
+      const title = group ? group.title : "";
+      if (count === 0) {
+        summary = t("downloads.deleteSummaryGroupZero", { title });
+      } else if (count === 1) {
+        summary = t("downloads.deleteSummaryGroupOne", { title });
+      } else {
+        summary = t("downloads.deleteSummaryGroup", { title, count });
+      }
     } else {
       const count = pending.ids.length;
       summary =
         count === 1
-          ? "Se eliminará 1 tarea de la lista."
-          : "Se eliminarán " + count + " tareas de la lista.";
+          ? t("downloads.deleteSummaryTaskOne")
+          : t("downloads.deleteSummaryTaskMany", { count });
     }
     setText(els.deleteModalSummary, summary);
     if (els.deleteFromDiskCheckbox) {
@@ -4239,7 +4391,7 @@
     const deleteFromDisk = Boolean(
       els.deleteFromDiskCheckbox && els.deleteFromDiskCheckbox.checked
     );
-    const diskSuffix = deleteFromDisk ? " Archivos borrados del disco." : "";
+    const diskSuffix = deleteFromDisk ? t("toast.deleteDiskSuffix") : "";
 
     if (pending.kind === "group") {
       const group = state.groupIndex.get(pending.groupId);
@@ -4263,8 +4415,8 @@
         state.deleteTarget = null;
         showToast(
           (count === 1
-            ? "Se quitó 1 tarea del lote."
-            : "Lote eliminado de la cola (" + count + " tareas).") + diskSuffix,
+            ? t("toast.deleteGroupOne")
+            : t("toast.deleteGroupMany", { count })) + diskSuffix,
           "success"
         );
       } catch (error) {
@@ -4297,8 +4449,8 @@
       state.deleteTarget = null;
       showToast(
         (removed === 1
-          ? "1 tarea eliminada de la cola."
-          : removed + " tareas eliminadas de la cola.") + diskSuffix,
+          ? t("toast.deleteTaskOne")
+          : t("toast.deleteTaskMany", { count: removed })) + diskSuffix,
         "success"
       );
     } catch (error) {
@@ -4326,7 +4478,7 @@
       return key === "queued" || key === "downloading";
     });
     if (ids.length === 0) {
-      showToast("No hay tareas activas o en cola entre las seleccionadas.", "info");
+      showToast(t("toast.noActiveSelected"), "info");
       return;
     }
     state.batchBusy = true;
@@ -4339,7 +4491,9 @@
       syncQueueView();
       updateQueueSummary();
       showToast(
-        ids.length === 1 ? "1 tarea pausada." : ids.length + " tareas pausadas.",
+        ids.length === 1
+          ? t("toast.pausedOne")
+          : t("toast.pausedMany", { count: ids.length }),
         "success"
       );
     } catch (error) {
@@ -4365,7 +4519,7 @@
       return key === "paused" || key === "failed";
     });
     if (ids.length === 0) {
-      showToast("No hay tareas pausadas o fallidas entre las seleccionadas.", "info");
+      showToast(t("toast.noPausedFailedSelected"), "info");
       return;
     }
     state.batchBusy = true;
@@ -4380,8 +4534,8 @@
       updateQueueSummary();
       showToast(
         ids.length === 1
-          ? "1 tarea reanudada o reintentada."
-          : ids.length + " tareas reanudadas o reintentadas.",
+          ? t("toast.resumedOne")
+          : t("toast.resumedMany", { count: ids.length }),
         "success"
       );
     } catch (error) {
@@ -4407,7 +4561,7 @@
       return key === "queued" || key === "downloading";
     });
     if (ids.length === 0) {
-      showToast("No hay tareas activas o en cola entre las seleccionadas.", "info");
+      showToast(t("toast.noActiveSelected"), "info");
       return;
     }
     state.batchBusy = true;
@@ -4420,7 +4574,9 @@
       syncQueueView();
       updateQueueSummary();
       showToast(
-        ids.length === 1 ? "1 tarea cancelada." : ids.length + " tareas canceladas.",
+        ids.length === 1
+          ? t("toast.cancelledOne")
+          : t("toast.cancelledMany", { count: ids.length }),
         "success"
       );
     } catch (error) {
@@ -4469,7 +4625,7 @@
     const completed = counts.completed;
     const percent = total > 0 ? Math.round((completed / total) * 100) : 0;
     const percentText = percent + "%";
-    const countText = completed + " / " + total + " completadas";
+    const countText = t("dashboard.countCompleted", { done: completed, total });
 
     setText(els.kpiProgressValue, percentText);
     setText(els.kpiProgressCount, countText);
@@ -4502,15 +4658,16 @@
         : metrics.lastEtaSeconds
       : null;
 
-    let kpiEtaText = "Sin descargas activas";
-    let speedDetail = total > 0 ? "En espera de descargas" : "Sin actividad";
+    let kpiEtaText = t("dashboard.noActiveDownloads");
+    let speedDetail =
+      total > 0 ? t("dashboard.waitingForDownloads") : t("dashboard.noActivity");
     if (runningWithPending) {
       if (etaSeconds !== null && Number.isFinite(etaSeconds)) {
         kpiEtaText = formatEta(etaSeconds);
-        speedDetail = "Ritmo global de la cola";
+        speedDetail = t("dashboard.globalPace");
       } else {
-        kpiEtaText = "Descargando lote...";
-        speedDetail = "Descargando lote...";
+        kpiEtaText = t("dashboard.downloadingBatch");
+        speedDetail = t("dashboard.downloadingBatch");
       }
     }
 
@@ -4552,10 +4709,9 @@
     setText(els.kpiTotalValue, formatDataSize(totalBytes));
     setText(
       els.kpiTotalDetail,
-      completedCount +
-        (completedCount === 1 ? " completada · " : " completadas · ") +
-        progressCount +
-        " en progreso"
+      completedCount === 1
+        ? t("dashboard.totalDetailOne", { completed: completedCount, progress: progressCount })
+        : t("dashboard.totalDetailMany", { completed: completedCount, progress: progressCount })
     );
 
     // Resumen por plataforma y fallidas.
@@ -4564,14 +4720,18 @@
       const provider =
         typeof task.provider === "string" && task.provider.trim()
           ? task.provider.trim()
-          : "Otros";
+          : t("common.providerOthers");
       platforms.set(provider, (platforms.get(provider) || 0) + 1);
     }
     if (platforms.size === 0) {
-      setText(els.kpiPlatformsValue, "Sin tareas");
+      setText(els.kpiPlatformsValue, t("dashboard.noTasks"));
     } else {
       const parts = Array.from(platforms.entries())
-        .sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0], "es"))
+        .sort(
+          (left, right) =>
+            right[1] - left[1] ||
+            left[0].localeCompare(right[0], activeLocale() === "en" ? "en" : "es")
+        )
         .map(([name, count]) => name + ": " + count);
       setText(els.kpiPlatformsValue, parts.join(" · "));
     }
@@ -4580,8 +4740,10 @@
     setText(
       els.kpiFailedValue,
       failed > 0
-        ? failed + (failed === 1 ? " fallida por reintentar" : " fallidas por reintentar")
-        : "Sin fallidas"
+        ? failed === 1
+          ? t("dashboard.failedRetryOne")
+          : t("dashboard.failedRetryMany", { count: failed })
+        : t("dashboard.noFailed")
     );
     setClass(els.kpiFailedValue, "is-warning", failed > 0);
     setClass(
@@ -4705,21 +4867,37 @@
       els.navDownloadsCount.hidden = total === 0;
     }
     if (total === 0) {
-      els.queueSummary.textContent = "Sin tareas";
+      els.queueSummary.textContent = t("downloads.summaryInitial");
       return;
     }
 
     const counts = countTasks();
     const active = counts.queued + counts.downloading + counts.paused;
-    const parts = [total + (total === 1 ? " tarea" : " tareas")];
+    const parts = [
+      total === 1
+        ? t("downloads.summaryTotalOne")
+        : t("downloads.summaryTotalMany", { count: total }),
+    ];
     if (active > 0) {
-      parts.push(active + (active === 1 ? " pendiente" : " pendientes"));
+      parts.push(
+        active === 1
+          ? t("downloads.summaryPendingOne")
+          : t("downloads.summaryPendingMany", { count: active })
+      );
     }
     if (counts.completed > 0) {
-      parts.push(counts.completed + (counts.completed === 1 ? " completada" : " completadas"));
+      parts.push(
+        counts.completed === 1
+          ? t("downloads.summaryCompletedOne")
+          : t("downloads.summaryCompletedMany", { count: counts.completed })
+      );
     }
     if (counts.failed > 0) {
-      parts.push(counts.failed + (counts.failed === 1 ? " fallida" : " fallidas"));
+      parts.push(
+        counts.failed === 1
+          ? t("downloads.summaryFailedOne")
+          : t("downloads.summaryFailedMany", { count: counts.failed })
+      );
     }
     els.queueSummary.textContent = parts.join(" · ");
   }
@@ -4730,8 +4908,12 @@
 
     els.pauseBtn.disabled = state.queueBusy || state.control === "stopped";
     els.pauseBtn.classList.toggle("is-resume", paused);
-    els.pauseBtn.title = paused ? "Reanudar la cola" : "Pausar la cola";
-    els.pauseLabel.textContent = paused ? "Reanudar" : "Pausar";
+    els.pauseBtn.title = paused
+      ? t("common.resumeQueueTitle")
+      : t("common.pauseQueueTitle");
+    els.pauseLabel.textContent = paused
+      ? t("downloads.batchResume")
+      : t("downloads.batchPause");
     els.pauseIcon.hidden = paused;
     els.resumeIcon.hidden = !paused;
 
@@ -4749,10 +4931,10 @@
     els.statusEngine.classList.add("is-" + engineKey);
     els.statusEngineLabel.textContent =
       engineKey === "running"
-        ? "Motor activo"
+        ? t("common.engineActive")
         : engineKey === "paused"
-          ? "Pausado"
-          : "Detenido";
+          ? t("common.enginePaused")
+          : t("common.engineStopped");
 
     updateAddButton();
     updateConfigControls();
@@ -4795,9 +4977,7 @@
       state.control = resuming ? "running" : "paused";
       syncQueueView();
       showToast(
-        resuming
-          ? "Cola reanudada."
-          : "Cola pausada. Puedes reanudarla cuando quieras.",
+        resuming ? t("toast.queueResumed") : t("toast.queuePaused"),
         "success"
       );
     } catch (error) {
@@ -4824,7 +5004,7 @@
       state.control = "paused";
       syncQueueView();
       updateQueueSummary();
-      showToast("Descargas detenidas. Puedes reanudarlas cuando quieras.", "success");
+      showToast(t("toast.stopped"), "success");
     } catch (error) {
       showToast(normalizeError(error), "error");
       await resyncRuntimeState();
@@ -4848,7 +5028,7 @@
         syncQueueView();
       }
       updateQueueSummary();
-      showToast("Las tareas fallidas volvieron a la cola.", "success");
+      showToast(t("toast.retryDone"), "success");
     } catch (error) {
       showToast(normalizeError(error), "error");
       await resyncRuntimeState();
@@ -4872,7 +5052,7 @@
         syncQueueView();
       }
       updateQueueSummary();
-      showToast("Tareas completadas eliminadas de la cola.", "success");
+      showToast(t("toast.completedCleared"), "success");
     } catch (error) {
       showToast(normalizeError(error), "error");
       await resyncRuntimeState();
@@ -4910,7 +5090,8 @@
     if (entry) {
       entry.className = "log-entry log-" + level;
       entry.querySelector(".log-time").textContent = formatClock(payload.timestamp);
-      entry.querySelector(".log-level").textContent = LOG_LEVELS[level];
+      entry.querySelector(".log-level").textContent =
+        level === "warn" ? t("common.logWarn") : LOG_LEVELS[level];
       entry.querySelector(".log-message").textContent = payload.message;
 
       const nearBottom = isNearBottom(els.logList);
@@ -4960,7 +5141,7 @@
     if (entries.length === 0) {
       const empty = document.createElement("p");
       empty.className = "recent-empty";
-      empty.textContent = "Sin actividad reciente.";
+      empty.textContent = t("dashboard.noRecentActivity");
       container.appendChild(empty);
       return;
     }
@@ -4999,7 +5180,7 @@
      --------------------------------------------------------------------- */
 
   function showFatal(message) {
-    els.fatalMessage.textContent = String(message || "Error desconocido.");
+    els.fatalMessage.textContent = String(message || t("common.unknownErrorPeriod"));
     els.fatalBanner.hidden = false;
   }
 
@@ -5020,7 +5201,7 @@
     const close = document.createElement("button");
     close.type = "button";
     close.className = "toast-close";
-    close.setAttribute("aria-label", "Cerrar aviso");
+    close.setAttribute("aria-label", t("common.closeToast"));
     close.textContent = "×";
     close.addEventListener("click", () => removeToast(toast));
 
@@ -5050,17 +5231,18 @@
   }
 
   function normalizeError(error) {
+    const fallback = t("common.unexpectedError");
     if (typeof error === "string") {
-      return error.trim() || "Ocurrió un error inesperado.";
+      return error.trim() || fallback;
     }
     if (error && typeof error.message === "string") {
-      return error.message.trim() || "Ocurrió un error inesperado.";
+      return error.message.trim() || fallback;
     }
     try {
       const text = JSON.stringify(error);
-      return text && text !== "{}" ? text : "Ocurrió un error inesperado.";
+      return text && text !== "{}" ? text : fallback;
     } catch (_error) {
-      return "Ocurrió un error inesperado.";
+      return fallback;
     }
   }
 
@@ -5077,7 +5259,7 @@
     const index = Math.min(Math.floor(Math.log(value) / Math.log(1024)), units.length - 1);
     const scaled = value / Math.pow(1024, index);
     try {
-      return `${scaled.toLocaleString("es-ES", { maximumFractionDigits: index === 0 ? 0 : 1 })} ${units[index]}`;
+      return `${scaled.toLocaleString(activeLocale() === "en" ? "en-US" : "es-ES", { maximumFractionDigits: index === 0 ? 0 : 1 })} ${units[index]}`;
     } catch (_error) {
       return `${scaled.toFixed(index === 0 ? 0 : 1)} ${units[index]}`;
     }
@@ -5091,7 +5273,7 @@
       date = new Date();
     }
     try {
-      return date.toLocaleTimeString("es-ES", {
+      return date.toLocaleTimeString(activeLocale() === "en" ? "en-US" : "es-ES", {
         hour12: false,
         hour: "2-digit",
         minute: "2-digit",
@@ -5117,6 +5299,6 @@
   }
 
   init().catch((error) => {
-    showFatal(`Error inesperado al iniciar la interfaz: ${normalizeError(error)}`);
+    showFatal(t("nav.fatalUnexpected", { error: normalizeError(error) }));
   });
 })();

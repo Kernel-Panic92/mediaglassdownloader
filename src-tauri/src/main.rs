@@ -52,6 +52,9 @@ const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const GITHUB_RELEASES_URL: &str = "https://github.com/Kernel-Panic92/mediaglassdownloader/releases";
 const GITHUB_RELEASES_PREFIX: &str =
     "https://github.com/Kernel-Panic92/mediaglassdownloader/releases/";
+/// Única URL de apoyo voluntario aceptada por el comando dedicado de Ko-fi.
+const KOFI_URL: &str = "https://ko-fi.com/MediaGlassDownloaderMGD";
+const SUPPORTED_LANGUAGES: &[&str] = &["auto", "es", "en"];
 const GITHUB_LATEST_RELEASE_API_URL: &str =
     "https://api.github.com/repos/Kernel-Panic92/mediaglassdownloader/releases/latest";
 const STARTUP_RUN_KEY: &str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -61,6 +64,14 @@ const EVENT_LINKGRABBER_CAPTURE_RESULT: &str = "linkgrabber-capture-result";
 
 type LoginSignal = Result<String, String>;
 type LoginSignalSlot = Arc<StdMutex<Option<oneshot::Sender<LoginSignal>>>>;
+
+/// Ítems del menú de la bandeja para poder traducirlos en caliente.
+struct TrayMenuItems {
+    open: MenuItem<Wry>,
+    pause: MenuItem<Wry>,
+    clipboard: MenuItem<Wry>,
+    quit: MenuItem<Wry>,
+}
 
 /// Estado global compartido por los comandos Tauri.
 struct AppState {
@@ -80,7 +91,7 @@ struct AppState {
     update_installing: AtomicBool,
     window_save_pending: AtomicBool,
     window_save_scheduled: AtomicBool,
-    tray_clipboard_item: StdMutex<Option<MenuItem<Wry>>>,
+    tray_menu_items: StdMutex<Option<TrayMenuItems>>,
 }
 
 impl Drop for AppState {
@@ -113,9 +124,145 @@ fn normalize_default_youtube_quality(value: &str) -> String {
     }
 }
 
+fn normalize_language_setting(value: &str) -> Option<String> {
+    let normalized = value.trim().to_ascii_lowercase();
+    SUPPORTED_LANGUAGES
+        .iter()
+        .any(|language| *language == normalized)
+        .then_some(normalized)
+}
+
+fn validate_language_setting(value: &str) -> Result<String, String> {
+    normalize_language_setting(value)
+        .ok_or_else(|| "Idioma no compatible. Usa auto, es o en.".to_string())
+}
+
+/// Resuelve el idioma activo para una preferencia y un locale del sistema.
+fn resolve_language_from_locale(setting: &str, system_locale: &str) -> &'static str {
+    match setting.trim().to_ascii_lowercase().as_str() {
+        "es" => "es",
+        "en" => "en",
+        _ => {
+            if system_locale.trim().to_ascii_lowercase().starts_with("es") {
+                "es"
+            } else {
+                "en"
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn detect_system_locale() -> String {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if let Ok(output) = Command::new("reg")
+        .args([
+            "query",
+            "HKCU\\Control Panel\\International",
+            "/v",
+            "LocaleName",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        let text = String::from_utf8_lossy(&output.stdout);
+        if let Some(line) = text.lines().find(|line| line.contains("LocaleName")) {
+            if let Some(value) = line.split_whitespace().last() {
+                return value.trim().to_string();
+            }
+        }
+    }
+    std::env::var("LANG")
+        .or_else(|_| std::env::var("LC_ALL"))
+        .unwrap_or_default()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn detect_system_locale() -> String {
+    std::env::var("LANG")
+        .or_else(|_| std::env::var("LC_ALL"))
+        .unwrap_or_default()
+}
+
+fn resolve_active_language(setting: &str) -> &'static str {
+    match setting.trim().to_ascii_lowercase().as_str() {
+        "es" => "es",
+        "en" => "en",
+        _ => resolve_language_from_locale("auto", &detect_system_locale()),
+    }
+}
+
+struct TrayLabels {
+    open: &'static str,
+    pause: &'static str,
+    clipboard_prefix: &'static str,
+    enabled: &'static str,
+    disabled: &'static str,
+    quit: &'static str,
+}
+
+fn tray_labels(language: &str) -> TrayLabels {
+    if language == "es" {
+        TrayLabels {
+            open: "Abrir MediaGlass",
+            pause: "Pausar / Reanudar cola",
+            clipboard_prefix: "Monitor de portapapeles",
+            enabled: "Activado",
+            disabled: "Desactivado",
+            quit: "Salir",
+        }
+    } else {
+        TrayLabels {
+            open: "Open MediaGlass",
+            pause: "Pause / Resume queue",
+            clipboard_prefix: "Clipboard monitor",
+            enabled: "Enabled",
+            disabled: "Disabled",
+            quit: "Quit",
+        }
+    }
+}
+
+fn clipboard_menu_label(language: &str, enabled: bool) -> String {
+    let labels = tray_labels(language);
+    format!(
+        "{} ({})",
+        labels.clipboard_prefix,
+        if enabled {
+            labels.enabled
+        } else {
+            labels.disabled
+        }
+    )
+}
+
+fn refresh_tray_language(app: &AppHandle, language_setting: &str) {
+    let language = resolve_active_language(language_setting);
+    let labels = tray_labels(language);
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let clipboard_enabled = state.clipboard_enabled.load(Ordering::Relaxed);
+    let guard = state
+        .tray_menu_items
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(items) = guard.as_ref() {
+        let _ = items.open.set_text(labels.open);
+        let _ = items.pause.set_text(labels.pause);
+        let _ = items
+            .clipboard
+            .set_text(clipboard_menu_label(language, clipboard_enabled));
+        let _ = items.quit.set_text(labels.quit);
+    }
+}
+
 fn normalize_loaded_config(config: &mut AppConfig) {
     config.max_concurrent_downloads = normalize_max_concurrent(config.max_concurrent_downloads);
     config.speed_limit_kbps = normalize_speed_limit(config.speed_limit_kbps);
+    config.language =
+        normalize_language_setting(&config.language).unwrap_or_else(|| "auto".to_string());
     config.youtube_cookies_browser =
         normalize_cookie_browser(config.youtube_cookies_browser.as_deref()).unwrap_or_default();
     config.default_youtube_quality =
@@ -146,7 +293,7 @@ fn sync_runtime_preferences(app: &AppHandle, state: &AppState, config: &AppConfi
         .notifications_enabled
         .store(config.notifications_enabled, Ordering::Relaxed);
     set_notifications_enabled(config.notifications_enabled);
-    set_tray_clipboard_label(app, config.clipboard_monitor);
+    refresh_tray_language(app, &config.language);
 }
 
 fn show_native_notification(app: &AppHandle, title: &str, body: &str) {
@@ -226,8 +373,8 @@ fn exit_application_cleanly(app: &AppHandle) {
         drop(tray);
     }
     if let Some(state) = app.try_state::<AppState>() {
-        if let Ok(mut item) = state.tray_clipboard_item.lock() {
-            *item = None;
+        if let Ok(mut items) = state.tray_menu_items.lock() {
+            *items = None;
         }
     }
     app.exit(0);
@@ -289,24 +436,6 @@ fn restore_window_state(window: &tauri::WebviewWindow, config: &AppConfig) {
         let _ = window.maximize();
     } else {
         let _ = window.center();
-    }
-}
-
-fn clipboard_menu_label(enabled: bool) -> String {
-    format!(
-        "Monitor de portapapeles ({})",
-        if enabled { "Activado" } else { "Desactivado" }
-    )
-}
-
-fn set_tray_clipboard_label(app: &AppHandle, enabled: bool) {
-    let state = app.state::<AppState>();
-    let guard = state
-        .tray_clipboard_item
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(item) = guard.as_ref() {
-        let _ = item.set_text(clipboard_menu_label(enabled));
     }
 }
 
@@ -662,7 +791,7 @@ fn toggle_clipboard_from_tray(app: &AppHandle) {
             state.clipboard_enabled.store(!new_value, Ordering::Relaxed);
             let safe_error = redact_config_secrets(&error, &updated);
             drop(config);
-            set_tray_clipboard_label(&app_for_task, !new_value);
+            refresh_tray_language(&app_for_task, &updated.language);
             emit_log(
                 &app_for_task,
                 "error",
@@ -673,7 +802,7 @@ fn toggle_clipboard_from_tray(app: &AppHandle) {
         }
         *config = updated.clone();
         drop(config);
-        set_tray_clipboard_label(&app_for_task, new_value);
+        refresh_tray_language(&app_for_task, &updated.language);
         emit_config_updated(&app_for_task, &updated);
         emit_log(
             &app_for_task,
@@ -688,26 +817,26 @@ fn toggle_clipboard_from_tray(app: &AppHandle) {
     });
 }
 
-fn setup_system_tray(app: &tauri::App, clipboard_enabled: bool) -> Result<(), String> {
-    let open_item = MenuItem::with_id(app, TRAY_OPEN_ID, "Abrir MediaGlass", true, None::<&str>)
+fn setup_system_tray(
+    app: &tauri::App,
+    clipboard_enabled: bool,
+    language_setting: &str,
+) -> Result<(), String> {
+    let language = resolve_active_language(language_setting);
+    let labels = tray_labels(language);
+    let open_item = MenuItem::with_id(app, TRAY_OPEN_ID, labels.open, true, None::<&str>)
         .map_err(|error| format!("No se pudo crear el menú de la bandeja: {error}"))?;
-    let pause_item = MenuItem::with_id(
-        app,
-        TRAY_PAUSE_ID,
-        "Pausar / Reanudar cola",
-        true,
-        None::<&str>,
-    )
-    .map_err(|error| format!("No se pudo crear el menú de la bandeja: {error}"))?;
+    let pause_item = MenuItem::with_id(app, TRAY_PAUSE_ID, labels.pause, true, None::<&str>)
+        .map_err(|error| format!("No se pudo crear el menú de la bandeja: {error}"))?;
     let clipboard_item = MenuItem::with_id(
         app,
         TRAY_CLIPBOARD_ID,
-        clipboard_menu_label(clipboard_enabled),
+        clipboard_menu_label(language, clipboard_enabled),
         true,
         None::<&str>,
     )
     .map_err(|error| format!("No se pudo crear el menú de la bandeja: {error}"))?;
-    let quit_item = MenuItem::with_id(app, TRAY_QUIT_ID, "Salir", true, None::<&str>)
+    let quit_item = MenuItem::with_id(app, TRAY_QUIT_ID, labels.quit, true, None::<&str>)
         .map_err(|error| format!("No se pudo crear el menú de la bandeja: {error}"))?;
     let separator_one = PredefinedMenuItem::separator(app)
         .map_err(|error| format!("No se pudo crear el menú de la bandeja: {error}"))?;
@@ -767,9 +896,14 @@ fn setup_system_tray(app: &tauri::App, clipboard_enabled: bool) -> Result<(), St
 
     let state = app.state::<AppState>();
     *state
-        .tray_clipboard_item
+        .tray_menu_items
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(clipboard_item);
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(TrayMenuItems {
+        open: open_item,
+        pause: pause_item,
+        clipboard: clipboard_item,
+        quit: quit_item,
+    });
     Ok(())
 }
 
@@ -1091,6 +1225,7 @@ struct PublicConfig {
     youtube_cookies_browser: Option<String>,
     start_with_windows: bool,
     auto_check_updates: bool,
+    language: String,
     window_width: u32,
     window_height: u32,
     window_maximized: bool,
@@ -1115,6 +1250,8 @@ impl PublicConfig {
             youtube_cookies_browser: config.youtube_cookies_browser.clone(),
             start_with_windows: config.start_with_windows,
             auto_check_updates: config.auto_check_updates,
+            language: normalize_language_setting(&config.language)
+                .unwrap_or_else(|| "auto".to_string()),
             window_width: normalize_window_size(config.window_width, config.window_height).0,
             window_height: normalize_window_size(config.window_width, config.window_height).1,
             window_maximized: config.window_maximized,
@@ -1228,6 +1365,7 @@ async fn save_config(
     clipboard_auto_enqueue: Option<bool>,
     notifications_enabled: Option<bool>,
     auto_check_updates: Option<bool>,
+    language: Option<String>,
     default_youtube_quality: Option<String>,
     start_with_windows: Option<bool>,
 ) -> Result<PublicConfig, String> {
@@ -1284,6 +1422,9 @@ async fn save_config(
     }
     if let Some(value) = auto_check_updates {
         updated.auto_check_updates = value;
+    }
+    if let Some(value) = language {
+        updated.language = validate_language_setting(&value)?;
     }
     if let Some(value) = default_youtube_quality {
         updated.default_youtube_quality = normalize_default_youtube_quality(&value);
@@ -2528,6 +2669,7 @@ async fn save_preferences(
     clipboard_auto_enqueue: Option<bool>,
     notifications_enabled: Option<bool>,
     auto_check_updates: Option<bool>,
+    language: Option<String>,
     default_youtube_quality: Option<String>,
     start_with_windows: Option<bool>,
 ) -> Result<PublicConfig, String> {
@@ -2556,6 +2698,9 @@ async fn save_preferences(
     }
     if let Some(value) = auto_check_updates {
         updated.auto_check_updates = value;
+    }
+    if let Some(value) = language {
+        updated.language = validate_language_setting(&value)?;
     }
     if let Some(value) = default_youtube_quality {
         updated.default_youtube_quality = normalize_default_youtube_quality(&value);
@@ -2956,6 +3101,26 @@ async fn install_live_update(app: AppHandle, state: State<'_, AppState>) -> Resu
     result
 }
 
+fn is_allowed_kofi_url(url: &str) -> bool {
+    url == KOFI_URL
+}
+
+/// Abre la página oficial de apoyo voluntario (URL fija, nunca arbitraria).
+#[tauri::command]
+async fn open_kofi_page(app: AppHandle) -> Result<(), String> {
+    if !is_allowed_kofi_url(KOFI_URL) {
+        return Err("El enlace de apoyo no es válido.".to_string());
+    }
+    open_external_url(KOFI_URL)?;
+    emit_log(
+        &app,
+        "info",
+        "Página de apoyo de Ko-fi abierta en el navegador.",
+        None,
+    );
+    Ok(())
+}
+
 #[tauri::command]
 async fn open_external_link(app: AppHandle, url: String) -> Result<(), String> {
     let trimmed = url.trim();
@@ -3122,10 +3287,10 @@ fn main() {
                 update_installing: AtomicBool::new(false),
                 window_save_pending: AtomicBool::new(false),
                 window_save_scheduled: AtomicBool::new(false),
-                tray_clipboard_item: StdMutex::new(None),
+                tray_menu_items: StdMutex::new(None),
             });
 
-            setup_system_tray(app, startup_clipboard)?;
+            setup_system_tray(app, startup_clipboard, &config.language)?;
             start_clipboard_monitor(app.handle().clone());
 
             set_notifications_enabled(config.notifications_enabled);
@@ -3222,6 +3387,7 @@ fn main() {
             check_for_updates,
             check_live_update,
             install_live_update,
+            open_kofi_page,
             open_external_link,
             quit_app,
             copy_diagnostic_info,
@@ -3616,5 +3782,77 @@ mod tests {
         std::fs::write(dir.join("uninstall.exe"), b"nsis").unwrap();
         assert!(!detect_portable_mode_for(&exe));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_config_language_defaults_to_auto_and_rejects_invalid_locale() {
+        assert_eq!(AppConfig::default().language, "auto");
+
+        let mut invalid = AppConfig {
+            language: "fr".to_string(),
+            ..AppConfig::default()
+        };
+        normalize_loaded_config(&mut invalid);
+        assert_eq!(invalid.language, "auto");
+
+        let mut english = AppConfig {
+            language: "EN".to_string(),
+            ..AppConfig::default()
+        };
+        normalize_loaded_config(&mut english);
+        assert_eq!(english.language, "en");
+
+        assert_eq!(validate_language_setting("auto").unwrap(), "auto");
+        assert_eq!(validate_language_setting("es").unwrap(), "es");
+        assert_eq!(validate_language_setting("en").unwrap(), "en");
+        assert!(validate_language_setting("fr").is_err());
+        assert!(validate_language_setting("es-ES").is_err());
+        assert!(validate_language_setting("").is_err());
+        assert!(normalize_language_setting("de").is_none());
+    }
+
+    #[test]
+    fn tray_labels_and_locale_resolution_cover_es_en_and_auto() {
+        assert_eq!(resolve_language_from_locale("auto", "es-MX"), "es");
+        assert_eq!(resolve_language_from_locale("auto", "es"), "es");
+        assert_eq!(resolve_language_from_locale("auto", "fr-FR"), "en");
+        assert_eq!(resolve_language_from_locale("auto", "en-US"), "en");
+        assert_eq!(resolve_language_from_locale("en", "es-ES"), "en");
+        assert_eq!(resolve_language_from_locale("es", "en-US"), "es");
+
+        let es = tray_labels("es");
+        assert_eq!(es.open, "Abrir MediaGlass");
+        assert_eq!(es.pause, "Pausar / Reanudar cola");
+        assert_eq!(es.quit, "Salir");
+        let en = tray_labels("en");
+        assert_eq!(en.open, "Open MediaGlass");
+        assert_eq!(en.pause, "Pause / Resume queue");
+        assert_eq!(en.quit, "Quit");
+
+        assert_eq!(
+            clipboard_menu_label("es", true),
+            "Monitor de portapapeles (Activado)"
+        );
+        assert_eq!(
+            clipboard_menu_label("es", false),
+            "Monitor de portapapeles (Desactivado)"
+        );
+        assert_eq!(
+            clipboard_menu_label("en", true),
+            "Clipboard monitor (Enabled)"
+        );
+        assert_eq!(
+            clipboard_menu_label("en", false),
+            "Clipboard monitor (Disabled)"
+        );
+    }
+
+    #[test]
+    fn kofi_url_is_the_official_support_page() {
+        assert_eq!(KOFI_URL, "https://ko-fi.com/MediaGlassDownloaderMGD");
+        assert!(is_allowed_kofi_url(KOFI_URL));
+        assert!(is_allowed_external_url(KOFI_URL));
+        assert!(!is_allowed_kofi_url("https://ko-fi.com/otro"));
+        assert!(!is_allowed_kofi_url("https://evil.example/ko-fi"));
     }
 }

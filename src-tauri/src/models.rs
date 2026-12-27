@@ -303,6 +303,9 @@ pub struct AppConfig {
     /// Buscar actualizaciones automáticamente al iniciar.
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    /// Idioma de la interfaz: "auto" (sistema), "es" o "en".
+    #[serde(default = "default_language")]
+    pub language: String,
     /// Último ancho lógico conocido de la ventana principal.
     #[serde(default = "default_window_width")]
     pub window_width: u32,
@@ -335,6 +338,10 @@ pub fn normalize_window_size(width: u32, height: u32) -> (u32, u32) {
         width.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_DIMENSION),
         height.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_DIMENSION),
     )
+}
+
+fn default_language() -> String {
+    "auto".to_string()
 }
 
 fn default_youtube_quality() -> String {
@@ -419,6 +426,7 @@ impl Default for AppConfig {
             default_youtube_quality: default_youtube_quality(),
             start_with_windows: false,
             auto_check_updates: true,
+            language: default_language(),
             window_width: default_window_width(),
             window_height: default_window_height(),
             window_maximized: false,
