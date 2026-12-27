@@ -1,155 +1,215 @@
-# MediaGlass v1.1.1
+<div align="center">
 
-Descargador de escritorio ultraliviano para Windows con diseño por paneles **Liquid Glass**, tema claro/oscuro sincronizado con Windows y descargas pausables/reanudables. Construido con **Rust (edition 2021) + Tauri v2** y una interfaz **HTML/CSS/JS Vanilla**.
+<img src="src-tauri/icons/128x128@2x.png" alt="MediaGlass logo" width="120" height="120" />
 
-## Instalación (Usuarios)
+# MediaGlass
 
-**No necesitas instalar Rust, Node.js ni ningún paquete adicional.** MediaGlass se distribuye como aplicación lista para usar:
+**Ultralight Windows downloader with a Liquid Glass Pro interface, resilient downloads and cryptographically signed updates.**
 
-1. Descarga el instalador **`MediaGlass_1.1.1_x64-setup.exe`** o el ejecutable portable **`MediaGlass-portable.exe`** desde **[GitHub Releases](https://github.com/Kernel-Panic92/mediaglassdownloader/releases/latest)**.
-2. Ejecuta el archivo descargado:
-   - El **instalador** instala MediaGlass y crea los accesos directos.
-   - El **portable** se ejecuta directamente sin instalación.
-3. Empieza a descargar. Windows 10/11 ya incluye **WebView2** o el instalador lo gestiona automáticamente, y **`yt-dlp` se descarga bajo demanda** desde la propia aplicación cuando se necesita (no hay que instalarlo por separado).
+🌐 **English** | [Español](README.es.md)
 
-> Rust y Tauri CLI son solo para desarrolladores que quieran compilar el proyecto desde el código fuente. Consulta la sección [Desarrollo (Compilar desde código fuente)](#desarrollo-compilar-desde-código-fuente) al final.
+[![Latest Release v1.1.1](https://img.shields.io/github/v/release/Kernel-Panic92/mediaglassdownloader?style=for-the-badge&label=Latest%20Release&labelColor=1C1C1E&color=007AFF)](https://github.com/Kernel-Panic92/mediaglassdownloader/releases/latest)
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-007AFF?style=for-the-badge&labelColor=1C1C1E)](LICENSE)
+[![Platform: Windows 10/11](https://img.shields.io/badge/Platform-Windows%2010%2F11-007AFF?style=for-the-badge&labelColor=1C1C1E)](#installation)
+[![Built with Rust + Tauri v2](https://img.shields.io/badge/Built%20with-Rust%20%2B%20Tauri%20v2-007AFF?style=for-the-badge&labelColor=1C1C1E)](#development-build-from-source)
+[![Downloads](https://img.shields.io/github/downloads/Kernel-Panic92/mediaglassdownloader/total?style=for-the-badge&label=Downloads&labelColor=1C1C1E&color=007AFF)](https://github.com/Kernel-Panic92/mediaglassdownloader/releases)
+[![Voluntary Support: Ko-fi](https://img.shields.io/badge/Voluntary%20Support-Ko--fi-FF5E5B?style=for-the-badge&logo=kofi&logoColor=white&labelColor=1C1C1E)](https://ko-fi.com/MediaGlassDownloaderMGD)
 
-## Funciones
+</div>
 
-### Plataformas compatibles
+## 🖼️ Interface
 
-- **Pixiv**: obras individuales, álbumes multipágina (`/artworks/ID`), perfiles completos (`/users/ID`) y animaciones **Ugoira** convertidas nativamente a GIF animado. Inicio de sesión integrado con OAuth 2.0 + PKCE o `refresh_token` manual.
-- **X / Twitter**: publicaciones individuales (`/status/ID`) y perfiles completos con sesión iniciada (cookies `auth_token`/`ct0` manuales o importadas desde `cookies.txt`). Paginación segura con detección de cursores repetidos, corte si una página no aporta medios nuevos, límite de 50 páginas, timeout estricto de 20 s, mensajes claros para HTTP 401/403/404/429 y progreso en vivo en el registro.
-- **yt-dlp multi-sitio**: YouTube (videos, Shorts y listas), TikTok, Instagram, Reddit, Twitch, Facebook, Vimeo, SoundCloud, Bandcamp, Bilibili, Kick, Pinterest y respaldo genérico para cualquier otro sitio soportado por `yt-dlp`. Selector de cookies de YouTube (Ninguno, Firefox, Edge, Chrome, Brave), calidad configurable (mejor, 1080p, 720p, solo audio), nombres de archivo seguros y errores amigables (contenido solo de imágenes en Instagram, contenido que requiere sesión, fallback si las cookies del navegador están bloqueadas).
-- **File Hosters**: MediaFire, Pixeldrain (archivos individuales y listas/álbumes), Gofile (carpetas con token de invitado), Google Drive y Dropbox (`dl=1` forzado). Cada plataforma crea su propia subcarpeta cuando `organize_by_platform` está activo y funciona también desde el Capturador.
-- **Descargas directas HTTP/HTTPS**: cualquier archivo directo con el motor reanudable.
+<div align="center">
 
-### Capturador de enlaces
+<img src="docs/screenshots/downloads-dark-en.png" alt="MediaGlass Downloads view in dark mode" width="100%" />
 
-- Monitor de portapapeles opcional que captura enlaces compatibles y los envía al **Capturador de enlaces** en lugar de descargarlos directamente, con notificación nativa.
-- Paquetes persistentes en `linkgrabber.json` con expansión/colapso, edición de título, carpeta de destino y calidad, eliminación de archivos individuales o del paquete completo, inicio de un paquete o de todos, y limpieza total.
-- Modal **Nueva descarga** con detección de plataforma en tiempo real, carga masiva de enlaces o archivo `.txt`, botón **Agregar a cola** y **Enviar al Capturador**. La resolución ocurre en segundo plano: el modal se cierra de inmediato mostrando `Resolviendo enlace en segundo plano...`.
+</div>
 
-### Gestión de Descargas
+| Dashboard · Light | Link Grabber · Dark | About · Dark (ES) |
+| :---: | :---: | :---: |
+| ![Dashboard in light mode](docs/screenshots/dashboard-light-en.png) | ![Link Grabber in dark mode](docs/screenshots/linkgrabber-dark-en.png) | ![About in dark mode in Spanish](docs/screenshots/about-dark-es.png) |
 
-- **Selección múltiple**: casillas por lote (con estado indeterminado), por tarea individual y **Seleccionar todo** limitado a los ítems visibles por el filtro y la búsqueda actuales.
-- **Barra flotante de acciones en lote**: pausar seleccionados, reanudar/reintentar seleccionados, cancelar seleccionados, eliminar seleccionados y limpiar selección.
-- **Eliminación segura con confirmación**: modal de confirmación Liquid Glass para eliminar seleccionados, quitar un lote o eliminar una tarea individual, con opción opcional y desmarcada por defecto **Eliminar también los archivos descargados del disco** (archivo final, temporal `.part` y GIF final de Ugoira; solo archivos regulares, sin fallar si ya no existen).
-- **Filtros persistentes** (`Todas`, `En curso`, `Completadas`, `Fallidas`): se recuerda el último filtro en `localStorage` tras cerrar y reabrir la aplicación.
-- **Buscador en tiempo real** por título, archivo, lote o plataforma, insensible a mayúsculas y acentos, con botón rápido `×` y sin mutar la cola.
-- **Limpiar completadas** disponible únicamente dentro del panel Descargas.
-- **Controles globales compactos en la barra de estado inferior**: Pausar/Reanudar, Reintentar fallidas y Detener, junto al estado del motor, velocidad, ETA y progreso global.
+---
 
-### Motor, interfaz y escritorio
+## ✨ Features
 
-- **Descargas reanudables**: streaming a `.part` + `HTTP Range` (206/200/416), pausa entre bloques con `tokio::sync::watch`, reintentos con backoff exponencial (2 s, 4 s, 8 s) y renombrado atómico al finalizar. Descargas concurrentes configurables (1–4) y límite de velocidad opcional.
-- **Cola persistente**: `queue.json` en `%APPDATA%\com.mediaglass.downloader\`; las tareas pendientes o interrumpidas se recuperan al iniciar.
-- **Dashboard**: tarjetas KPI de progreso global, velocidad/ETA, total descargado y plataformas, gráfica de velocidad, progreso global y actividad reciente.
-- **Ventana e instancia única**: recuerda el último tamaño lógico (`window_width`, `window_height`, mínimos seguros 900×600) y el estado maximizado (`window_maximized`), restaurándolos antes de mostrar la ventana. Si MediaGlass ya está abierto en la bandeja, abrir de nuevo el ejecutable restaura y enfoca la ventana existente sin crear otra instancia ni otro ícono. Minimizar a la bandeja es opcional.
-- **Bandeja del sistema limpia**: al salir desde el menú de la bandeja o desde **Acerca de → Salir de MediaGlass**, se elimina explícitamente el ícono de la bandeja antes de cerrar la aplicación para evitar íconos fantasma en Windows.
-- **Liquid Glass Pro (v0.9.0)**: rediseño visual con paleta neutra (grafito profundo en oscuro y alabastro cálido en claro), un solo acento azul sistema (`#007AFF` / `#0A84FF`), tipografía nativa del sistema con cifras tabulares, superficies translúcidas con bordes *hairline*, sidebar minimalista de 216 px con **Omnibar** superior para pegar un enlace y pulsar Enter (destino Capturador o Descargas), listas planas sin cajas anidadas en Descargas y Capturador, acciones fantasma con tooltips, badges de plataforma con punto de color, barras de progreso de 3 px, píldora flotante de selección múltiple, toasts discretos y gráfica de velocidad estilo Monitor de Actividad. Mica en Windows 11 con Acrylic de respaldo en Windows 10, modo oscuro automático con `prefers-color-scheme`, notificaciones nativas y bandeja del sistema.
-- **Actualizaciones en vivo verificadas (v1.0.0)**: al iniciar se consulta GitHub como máximo una vez cada 12 horas si `auto_check_updates` está activo (interruptor **Buscar actualizaciones automáticamente al iniciar** en Configuración). Si hay una versión SemVer más nueva muestra el badge **Nueva** en Acerca de y un aviso discreto con **Ver actualización**, **Más tarde** (la versión descartada se guarda en `localStorage`) y, en instalaciones NSIS, **Actualizar ahora**. Las actualizaciones en vivo usan `tauri-plugin-updater` contra `latest.json` de GitHub Releases con firma minisign verificada criptográficamente, muestran progreso de descarga/verificación/instalación en tiempo real y se reinician al finalizar. La versión **portable** no instala automáticamente y conserva el enlace a la Release oficial. Si la app está en la bandeja también envía una notificación nativa de Windows. La URL de la Release se valida estrictamente contra `https://github.com/Kernel-Panic92/mediaglassdownloader/releases/`.
-- **Multi-idioma ES/EN (v1.1.0)**: interfaz traducida al español e inglés con detección automática del idioma del sistema (`auto`, `es`, `en`), cambio de idioma en vivo desde **Configuración → Apariencia e Idioma** con persistencia inmediata, menú de la bandeja del sistema traducido y diccionarios locales con paridad 100 % de claves. Sin dependencias externas y compatible con la CSP estricta.
-- **Updater firmado y verificado en CI (v1.1.1)**: se corrigió un error tipográfico de un carácter en `plugins.updater.pubkey` que impedía verificar las firmas Ed25519; el workflow ahora valida la firma del instalador y de `latest.json` contra la pubkey configurada antes de publicar artefactos.
-- **Apoyo voluntario discreto (v1.1.0)**: enlace **Apoyar el proyecto (Ko-fi)** únicamente dentro del panel **Acerca de**. La URL oficial fija `https://ko-fi.com/MediaGlassDownloaderMGD` se valida en el backend mediante el comando `open_kofi_page`; no hay anuncios, nagware ni donaciones en el resto de la interfaz.
-- **Panel Acerca de**: versión, actualizaciones, repositorio, diagnóstico seguro, licencia, apoyo voluntario y cierre de la aplicación.
-- **Licencia GPL v3.0**: software libre bajo **GNU General Public License v3.0 o posterior (GPL-3.0-or-later)**.
-- **Privacidad de credenciales**: tokens y cookies solo se usan en el backend. `pixiv_refresh_token`, `x_auth_token` y `x_ct0` se guardan en el **Administrador de Credenciales de Windows** (servicio `com.mediaglass.downloader`) y nunca se escriben en `config.json` ni se envían al frontend o al registro. La información de diagnóstico redacta secretos.
+| Feature | What it delivers |
+| --- | --- |
+| **Liquid Glass Pro UI** | Native-feeling Windows 10/11 design with a neutral graphite/alabaster palette, a single system-blue accent, system typography with tabular numerals, Mica on Windows 11 with Acrylic fallback, automatic light/dark mode, a minimal 216 px sidebar, a header Omnibar, flat queue lists, ghost actions, 3 px progress bars and discreet toasts. |
+| **Resilient download engine** | Streaming to `.part` files with `HTTP Range` resume (206/200/416), exponential-backoff retries (2 s, 4 s, 8 s), atomic rename on completion, pause/resume between chunks, configurable concurrency (1–4) and an optional bandwidth limit. |
+| **Multi-platform downloads** | First-class providers for Pixiv, X / Twitter, yt-dlp sites, direct file hosters and plain HTTP/HTTPS files, with per-platform folders and safe file names. |
+| **Link Grabber** | Optional clipboard monitor that captures supported links into persistent packages instead of downloading immediately. Edit package title, destination and quality, expand files, start one package or all of them, remove files/packages or clear the list. |
+| **Bilingual ES/EN interface** | Complete Spanish and English UI with system language auto-detection (`auto` → `es-*` or fallback `en`), instant live switching from **Settings → Appearance & Language**, persisted preference and a translated Windows system-tray menu. Dictionaries live in local JSON files with 100% key parity, zero external dependencies and strict CSP compatibility. |
+| **Signed live updates (Minisign)** | `tauri-plugin-updater` reads `latest.json` from GitHub Releases, verifies the Ed25519 minisign signature against the public key embedded in the app, shows download/verification/install progress and restarts into the new version. The portable build never self-installs updates and links to the official release instead. CI verifies the signature, manifest and `SHA256SUMS.txt` before publishing. |
+| **Credentials in Windows Credential Manager** | Pixiv tokens and X cookies (`pixiv_refresh_token`, `x_auth_token`, `x_ct0`) are stored only in Windows Credential Manager under `com.mediaglass.downloader`. They are never written to `config.json`, logs or the frontend; legacy plaintext credentials are migrated and erased automatically. |
+| **Smart queue & dashboard** | Live KPIs, speed history chart, recent activity, per-platform breakdown, persistent filters, real-time search, multi-select with batch pause/resume/cancel/delete, and safe confirmation with an optional “delete downloaded files from disk” step. |
 
-## Estructura
+### Supported platforms
 
-```text
-ui/                                  Interfaz (index.html, styles.css, app.js, i18n.js)
-ui/locales/es.json, en.json          Diccionarios i18n (paridad 100 % de claves)
-scripts/verify-updater-signature.mjs Verificación Ed25519 de la firma y latest.json en CI
-src-tauri/src/main.rs                Estado global, comandos Tauri, bandeja e instancia única
-src-tauri/src/models.rs              Tareas, estados, configuración y eventos
-src-tauri/src/core/queue.rs          Persistencia y operaciones de cola (incl. borrado seguro)
-src-tauri/src/core/downloader.rs     Motor de descargas, reintentos y eventos
-src-tauri/src/core/linkgrabber.rs    Capturador de enlaces persistente
-src-tauri/src/core/clipboard.rs      Monitor de portapapeles y deduplicación
-src-tauri/src/core/secrets.rs        Almacén seguro (Windows Credential Manager) y store en memoria para pruebas
-src-tauri/src/providers/             Trait PlatformProvider, registro y proveedores:
-  pixiv.rs, x.rs, ytdlp.rs, hosters.rs, direct.rs
-.github/workflows/build-windows.yml  CI: pruebas, .exe portable + instalador NSIS y Release
+- **Pixiv** — single artworks, multi-page albums (`/artworks/ID`), complete profiles (`/users/ID`) and **Ugoira** animations converted natively to GIF. Sign in with OAuth 2.0 + PKCE in your browser, the integrated window or a manual `refresh_token`.
+- **X / Twitter** — individual posts (`/status/ID`) and full profiles with a signed-in session (manual `auth_token` / `ct0` cookies or Netscape-format `cookies.txt` import). Safe pagination stops on repeated cursors or pages with no new media.
+- **yt-dlp multi-site** — YouTube (videos, Shorts and playlists), TikTok, Instagram, Reddit, Twitch, Facebook, Vimeo, SoundCloud, Bandcamp, Bilibili, Kick, Pinterest and generic fallback for any other supported site. Choose browser cookies, quality (best MP4, 1080p, 720p, audio only) and get friendly error messages.
+- **File hosters** — MediaFire, Pixeldrain (files and albums), Gofile (folders with guest token), Google Drive and Dropbox, plus **direct HTTP/HTTPS** files.
+
+---
+
+## 📦 Installation
+
+> **For regular users:** you do **not** need Rust, Node.js, Tauri CLI or `yt-dlp`. Download a ready-to-run build from [GitHub Releases](https://github.com/Kernel-Panic92/mediaglassdownloader/releases/latest).
+
+| Build | Best for | Notes |
+| --- | --- | --- |
+| **Installer `.exe` (recommended)** — `MediaGlass_1.1.1_x64-setup.exe` | Most users | Installs MediaGlass and Start Menu shortcuts, registers WebView2 if needed and enables **signed live auto-updates**. |
+| **Portable `.exe`** — `MediaGlass-portable.exe` | No-install usage / USB drives | Runs directly with no installation. The portable build does **not** self-install updates; it offers the official GitHub Releases link when a new version is available. |
+
+**Requirements:** Windows 10 or Windows 11 (64-bit) with Microsoft Edge WebView2. No additional runtime is required; `yt-dlp` is downloaded on demand and verified with its official SHA-256 checksums.
+
+### Verify your download
+
+Every release publishes `SHA256SUMS.txt` alongside the installer, the portable executable and `latest.json`. After downloading, calculate the hash in PowerShell and compare it with the matching line:
+
+```powershell
+Get-FileHash .\MediaGlass_1.1.1_x64-setup.exe -Algorithm SHA256
+# or
+certutil -hashfile .\MediaGlass_1.1.1_x64-setup.exe SHA256
 ```
 
-## Configuración local
+If the hash does not match, do not run the file and download it again from the official [Releases page](https://github.com/Kernel-Panic92/mediaglassdownloader/releases/latest).
 
-- `config.json`: carpeta de destino, preferencias del motor, cookies de YouTube, ajustes de actualizaciones, idioma de la interfaz (`language`: `auto` | `es` | `en`) y tamaño/estado de la ventana. **Nunca contiene credenciales.**
-- `queue.json`: cola de descargas y progreso.
-- `linkgrabber.json`: paquetes pendientes del Capturador.
-- **Administrador de Credenciales de Windows**: guarda `pixiv_refresh_token`, `x_auth_token` y `x_ct0` bajo el servicio `com.mediaglass.downloader` mediante el crate `keyring`.
+> [!IMPORTANT]
+> **Updating from v1.0.0 or v1.1.0:** those builds embedded an outdated updater public key, so install **v1.1.1** manually once. From v1.1.1 onward, signed live updates work normally.
 
-Si un `config.json` antiguo contiene credenciales en texto plano, al cargarse se migran automáticamente al Administrador de Credenciales de Windows y el archivo se reescribe sin esos campos. Las credenciales no se muestran en la interfaz después de guardarlas y pueden eliminarse desde **Cuentas** o **Configuración**. Si el Credential Manager devuelve un error del sistema, MediaGlass lo notifica con un mensaje claro y no guarda secretos en texto plano como respaldo.
+---
 
-## Seguridad
+## 🔒 Privacy (Zero Telemetry)
 
-- **CSP estricta** en Tauri v2: `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'`.
-- **Integridad de yt-dlp.exe**: antes de instalarlo se descarga `SHA2-256SUMS` del release oficial, se verifica su SHA-256 con `sha2` y se elimina el temporal si no coincide. Las consultas de metadatos pasan `--` antes de la URL y la búsqueda de `yt-dlp.exe` ignora entradas relativas del `PATH`.
-- **Hosters**: MediaFire solo acepta enlaces directos HTTPS de `mediafire.com`; Gofile solo adjunta su cookie a enlaces HTTPS de `gofile.io` y limita la profundidad de carpetas a 16 niveles.
-- **Archivos y enlaces**: `open_external_link` solo acepta URLs `https://`; `open_file` valida archivos regulares con `symlink_metadata` y bloquea extensiones ejecutables (`.exe`, `.msi`, `.bat`, `.cmd`, `.ps1`, `.vbs`, `.scr`, `.com`, `.pif`, `.lnk`), abriendo la carpeta contenedora en su lugar. Las ventanas de login solo navegan por HTTPS a dominios de autenticación legítimos (`pixiv.net`, `x.com`, `twitter.com`, `accounts.google.com`, `appleid.apple.com`).
-- **ZIP / Ugoira**: cada frame se lee con un límite de 32 MiB para mitigar ZIP bombs; los errores de red omiten la URL para no filtrar tokens. La dependencia `zip` se actualizó a 9.x (9.0.5 o superior, resuelto en 9.10.1) para cerrar las alertas de Dependabot (GHSA-8hxf-qr8p-62x4, GHSA-q7v9-x93c-xqv3, GHSA-m665-v7pm-7grj), manteniendo el límite de 32 MiB por frame y la lectura en memoria.
-- **Credenciales**: `pixiv_refresh_token`, `x_auth_token` y `x_ct0` se guardan en el Administrador de Credenciales de Windows mediante `keyring`; `AppConfig` usa `skip_serializing` para esos campos, nunca se escriben en `config.json` y las credenciales legadas en claro se migran y eliminan automáticamente.
+MediaGlass **does not collect telemetry, analytics, identifiers or personal data**, and it never sends usage information to third parties. There are no accounts, ads or tracking SDKs.
 
-## Seguridad y reporte de vulnerabilidades
+| Data | Where it stays |
+| --- | --- |
+| Settings, destination folder, YouTube cookie browser choice and interface language | Local `config.json` in your Windows user profile |
+| Download queue and progress | Local `queue.json` |
+| Link Grabber packages | Local `linkgrabber.json` |
+| Pixiv tokens and X cookies | **Windows Credential Manager** (service `com.mediaglass.downloader`) — never in plaintext config |
+| Clipboard monitoring | Optional and fully local; disable it at any time in Settings |
+| Update check | Only reads public GitHub Releases metadata; sends no credentials or personal identifiers and can be disabled in Settings |
 
-Consulta [SECURITY.md](SECURITY.md) para la política de seguridad, versiones soportadas y el canal privado de reporte mediante **GitHub Security Advisories** (sin abrir Issues públicos).
+Downloads connect directly to the platforms you choose. Nothing passes through a MediaGlass server.
 
-## Privacidad
+---
 
-MediaGlass **no recolecta telemetría ni envía datos personales a servidores de terceros**. Las credenciales de Pixiv y X se guardan en el Administrador de Credenciales de Windows; el resto de la configuración y las cookies de YouTube se guardan en `config.json` dentro de tu perfil de usuario, y la cola y el Capturador en `queue.json` y `linkgrabber.json` locales. El monitor de portapapeles es opcional y funciona en local. Las descargas se conectan directamente a las plataformas que elijas.
-
-La comprobación de actualizaciones solo consulta la API pública de GitHub Releases para leer la última etiqueta de versión y su URL; no envía credenciales ni identificadores personales y puede desactivarse en Configuración.
-
-## Firma de código y verificación
+## ✍️ Code Signing Policy (SignPath Foundation)
 
 Free code signing provided by SignPath.io, certificate by SignPath Foundation.
 
-Microsoft Defender SmartScreen puede mostrar temporalmente un aviso al ejecutar el instalador o el portable (`Windows protected your PC`) mientras se consolida la reputación de la firma. Antes de continuar, confirma que descargaste el archivo desde la página oficial de [GitHub Releases](https://github.com/Kernel-Panic92/mediaglassdownloader/releases/latest). Si aparece el aviso, puedes revisar los detalles y elegir ejecutarlo igualmente solo después de verificar su integridad.
+Windows SmartScreen may temporarily show *“Windows protected your PC”* for the installer or portable executable while reputation builds. Before continuing, confirm that the file came from the official [GitHub Releases](https://github.com/Kernel-Panic92/mediaglassdownloader/releases/latest) page and verify its SHA-256 checksum against `SHA256SUMS.txt`. Only bypass the warning after verifying the file's integrity.
 
-Cada Release publica un archivo `SHA256SUMS.txt` con los hashes SHA-256 de los artefactos. Para verificar tu descarga:
+---
 
-1. Descarga `SHA256SUMS.txt` desde la misma Release que el instalador o el portable.
-2. Calcula el hash del archivo en PowerShell:
-   ```powershell
-   Get-FileHash .\MediaGlass_1.1.1_x64-setup.exe -Algorithm SHA256
-   # o también: certutil -hashfile .\MediaGlass_1.1.1_x64-setup.exe SHA256
-   ```
-3. Compara el resultado con la línea correspondiente en `SHA256SUMS.txt`; deben coincidir exactamente (sin distinguir mayúsculas/minúsculas). Si no coincide, no ejecutes el archivo y vuelve a descargarlo desde la Release oficial.
+## 🛡️ Security (`SECURITY.md`)
 
-## Licencia
+For the full security policy, supported versions, coordinated disclosure process and response targets, see **[SECURITY.md](SECURITY.md)**.
 
-MediaGlass se distribuye bajo la **GNU General Public License v3.0 o posterior (GPL-3.0-or-later)**. Puedes usar, estudiar, compartir y modificar el software libremente; si lo redistribuyes, debes hacerlo bajo la misma licencia y poner el código fuente a disposición de los usuarios.
+- **Report vulnerabilities privately** through [GitHub Security Advisories](https://github.com/Kernel-Panic92/mediaglassdownloader/security/advisories/new). Do **not** open public issues for security problems.
+- **Strict CSP and safe DOM:** local UI only, no inline scripts or event handlers, no `innerHTML`, no external fonts or assets.
+- **Supply-chain hardening:** GitHub Actions are pinned to full commit SHAs, workflow permissions follow least privilege, release checksums are verified in CI, and updater signatures are verified against the configured Ed25519 public key by [scripts/verify-updater-signature.mjs](scripts/verify-updater-signature.mjs).
+- **Hardened inputs and binaries:** strict HTTPS host allowlists, Gofile folder-depth limits, 32 MiB Ugoira frame limit, executable blocking in `open_file`, `https://` validation for external links, and SHA-256 verification of `yt-dlp.exe` before installation.
 
-Consulta el texto completo en [LICENSE](LICENSE) o en https://www.gnu.org/licenses/gpl-3.0.html.
+---
 
-## Desarrollo (Compilar desde código fuente)
+## 🤝 Contributing (Including New Translations)
 
-Esta sección es **solo para desarrolladores**. Si solo quieres usar MediaGlass, descarga el instalador o el portable desde [GitHub Releases](https://github.com/Kernel-Panic92/mediaglassdownloader/releases/latest); no necesitas Rust, Tauri CLI ni Node.js.
+Contributions, bug reports, UI ideas and documentation improvements are welcome.
 
-Requisitos para compilar: Windows 10/11 con WebView2, Rust estable (MSVC) y, para el instalador, Tauri CLI v2.
+1. Open an issue to discuss larger changes, or fork the repository and create a focused branch.
+2. Keep changes consistent with the existing structure and style (Rust 2021 + Tauri v2 backend, vanilla HTML/CSS/JS frontend, strict CSP, no external runtime dependencies).
+3. Run the checks before opening a pull request:
 
 ```powershell
 cd src-tauri
 cargo fmt --check
 cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
+```
+
+```powershell
+node --check ui/i18n.js
+node --check ui/app.js
+```
+
+### Adding or improving translations
+
+- All interface dictionaries live in **`ui/locales/*.json`** (`es.json`, `en.json`). Keep **100% key parity** between every locale file; missing or extra keys break the UI contract.
+- Use `ui/locales/en.json` as the reference structure and preserve placeholders such as `{count}`, `{version}`, `{error}` and attribute keys for `data-i18n`, `data-i18n-placeholder`, `data-i18n-title` and `data-i18n-aria`.
+- To add a new language, create `ui/locales/<code>.json`, register the code in `SUPPORTED_LANGUAGES` / locale resolution in `src-tauri/src/main.rs`, expose it in `ui/i18n.js` and the language selector, and keep Spanish/English fallbacks working.
+- i18n must remain dependency-free and use `textContent` / `setAttribute` only — never `innerHTML` — so the strict CSP stays intact.
+
+Please report security vulnerabilities privately through [SECURITY.md](SECURITY.md), not in public issues.
+
+---
+
+## ☕ Voluntary Support (Ko-fi)
+
+MediaGlass is **100% free, open source and ad-free**. There is no nagware, paywall or feature locked behind a donation.
+
+If you enjoy the app and want to support its development, you can buy me a coffee on Ko-fi — completely voluntary:
+
+[![Support on Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20the%20project-FF5E5B?style=flat-square&logo=kofi&logoColor=white)](https://ko-fi.com/MediaGlassDownloaderMGD)
+
+The discreet support link appears **only inside About**, never as a popup, banner or interruption. Thank you for using MediaGlass!
+
+---
+
+## 📄 License
+
+MediaGlass is free software under the **GNU General Public License v3.0 or later (GPL-3.0-or-later)**. You are free to use, study, share and modify it; if you distribute it, you must keep the same license and make the source code available.
+
+See [LICENSE](LICENSE) or <https://www.gnu.org/licenses/gpl-3.0.html> for the full text.
+
+---
+
+## 🧱 Project Structure
+
+```text
+ui/                                  Frontend: index.html, styles.css, app.js, i18n.js
+ui/locales/                          es.json, en.json — 100% key parity
+docs/screenshots/                    Liquid Glass Pro documentation screenshots
+src-tauri/src/main.rs                App state, Tauri commands, tray, single instance, updater
+src-tauri/src/models.rs              Tasks, statuses, configuration and events
+src-tauri/src/core/                  Queue persistence, downloader, link grabber, clipboard, secrets
+src-tauri/src/providers/             Platform providers: pixiv, x, ytdlp, hosters, direct
+scripts/verify-updater-signature.mjs Ed25519/manifest/SHA verification used by CI
+src-tauri/tauri.conf.json            Window, CSP, bundle and updater configuration
+.github/workflows/build-windows.yml  CI: fmt, clippy, tests, portable + NSIS build, signed release
+SECURITY.md / LICENSE                Security policy and GPL-3.0 license
+README.md / README.es.md             English and Spanish documentation
+```
+
+---
+
+## 🛠️ Development (Build from Source)
+
+This section is for developers. For normal use, download the installer or portable build from [GitHub Releases](https://github.com/Kernel-Panic92/mediaglassdownloader/releases/latest).
+
+**Prerequisites:** Windows 10/11 with WebView2, stable Rust (MSVC) and Tauri CLI v2 for bundling.
+
+```powershell
+cd src-tauri
 cargo tauri dev
 ```
 
-### Compilación release
+### Release build
 
 ```powershell
 cd src-tauri
 
-# Ejecutable portable (recursos web embebidos mediante custom-protocol)
+# Portable executable (web assets embedded via custom-protocol)
 cargo build --release --locked --features tauri/custom-protocol
-# Resultado: target/release/media-glass.exe
+# Output: target/release/media-glass.exe
 
-# Instalador NSIS
+# NSIS installer + signed updater artifacts
 cargo tauri build --bundles nsis
-# Resultado: target/release/bundle/nsis/MediaGlass_<versión>_x64-setup.exe
+# Output: target/release/bundle/nsis/MediaGlass_<version>_x64-setup.exe
 ```
 
-En GitHub, el workflow **Build Windows** ejecuta formato, clippy, pruebas y compila los artefactos `MediaGlass-portable.exe` y el instalador NSIS. Se ejecuta manualmente (`workflow_dispatch`), en cada push a `main` y en tags `v*` (en cuyo caso también crea una Release de GitHub con los binarios adjuntos).
+The **Build Windows** GitHub Actions workflow runs formatting, Clippy and tests, builds the portable executable and NSIS installer, stages `latest.json` and `SHA256SUMS.txt`, verifies the updater signature against `plugins.updater.pubkey` and the artifact checksums, and publishes a GitHub Release for tags matching `v*`.
