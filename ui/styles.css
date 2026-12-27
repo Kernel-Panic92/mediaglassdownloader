@@ -7015,3 +7015,13 @@ input[type="checkbox"] {
 .grabber-package-controls {
   gap: 4px;
 }
+
+/* ---------- v0.9.1: los toasts nunca tapan la píldora de selección ---------- */
+
+.toast-stack {
+  transition: bottom 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+body:has(#batch-bar:not([hidden])) .toast-stack {
+  bottom: 96px;
+}

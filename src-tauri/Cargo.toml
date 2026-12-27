@@ -1,6 +1,6 @@
 [package]
 name = "media-glass"
-version = "0.9.0"
+version = "0.9.1"
 description = "Descargador de escritorio ultraliviano con estetica Liquid Glass"
 authors = ["MediaGlass"]
 edition = "2021"
@@ -29,7 +29,7 @@ sha2 = "0.10"
 rand = "0.8"
 base64 = "0.22"
 url = "2"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 gif = "0.14"
 

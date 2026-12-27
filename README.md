@@ -1,4 +1,4 @@
-# MediaGlass v0.9.0
+# MediaGlass v0.9.1
 
 Descargador de escritorio ultraliviano para Windows con diseño por paneles **Liquid Glass**, tema claro/oscuro sincronizado con Windows y descargas pausables/reanudables. Construido con **Rust (edition 2021) + Tauri v2** y una interfaz **HTML/CSS/JS Vanilla**.
 
@@ -6,7 +6,7 @@ Descargador de escritorio ultraliviano para Windows con diseño por paneles **Li
 
 **No necesitas instalar Rust, Node.js ni ningún paquete adicional.** MediaGlass se distribuye como aplicación lista para usar:
 
-1. Descarga el instalador **`MediaGlass_0.9.0_x64-setup.exe`** o el ejecutable portable **`MediaGlass-portable.exe`** desde **[GitHub Releases](https://github.com/Kernel-Panic92/mediaglassdownloader/releases/latest)**.
+1. Descarga el instalador **`MediaGlass_0.9.1_x64-setup.exe`** o el ejecutable portable **`MediaGlass-portable.exe`** desde **[GitHub Releases](https://github.com/Kernel-Panic92/mediaglassdownloader/releases/latest)**.
 2. Ejecuta el archivo descargado:
    - El **instalador** instala MediaGlass y crea los accesos directos.
    - El **portable** se ejecuta directamente sin instalación.
@@ -84,7 +84,7 @@ Si un `config.json` antiguo contiene credenciales en texto plano, al cargarse se
 - **Integridad de yt-dlp.exe**: antes de instalarlo se descarga `SHA2-256SUMS` del release oficial, se verifica su SHA-256 con `sha2` y se elimina el temporal si no coincide. Las consultas de metadatos pasan `--` antes de la URL y la búsqueda de `yt-dlp.exe` ignora entradas relativas del `PATH`.
 - **Hosters**: MediaFire solo acepta enlaces directos HTTPS de `mediafire.com`; Gofile solo adjunta su cookie a enlaces HTTPS de `gofile.io` y limita la profundidad de carpetas a 16 niveles.
 - **Archivos y enlaces**: `open_external_link` solo acepta URLs `https://`; `open_file` valida archivos regulares con `symlink_metadata` y bloquea extensiones ejecutables (`.exe`, `.msi`, `.bat`, `.cmd`, `.ps1`, `.vbs`, `.scr`, `.com`, `.pif`, `.lnk`), abriendo la carpeta contenedora en su lugar. Las ventanas de login solo navegan por HTTPS a dominios de autenticación legítimos (`pixiv.net`, `x.com`, `twitter.com`, `accounts.google.com`, `appleid.apple.com`).
-- **ZIP / Ugoira**: cada frame se lee con un límite de 32 MiB para mitigar ZIP bombs; los errores de red omiten la URL para no filtrar tokens. La dependencia `zip` se mantiene en 2.6.1 (rama 2.x) con esta mitigación como control compensatorio.
+- **ZIP / Ugoira**: cada frame se lee con un límite de 32 MiB para mitigar ZIP bombs; los errores de red omiten la URL para no filtrar tokens. La dependencia `zip` se actualizó a 9.x (9.0.5 o superior, resuelto en 9.10.1) para cerrar las alertas de Dependabot (GHSA-8hxf-qr8p-62x4, GHSA-q7v9-x93c-xqv3, GHSA-m665-v7pm-7grj), manteniendo el límite de 32 MiB por frame y la lectura en memoria.
 - **Credenciales**: `pixiv_refresh_token`, `x_auth_token` y `x_ct0` se guardan en el Administrador de Credenciales de Windows mediante `keyring`; `AppConfig` usa `skip_serializing` para esos campos, nunca se escriben en `config.json` y las credenciales legadas en claro se migran y eliminan automáticamente.
 
 ## Privacidad
@@ -104,8 +104,8 @@ Cada Release publica un archivo `SHA256SUMS.txt` con los hashes SHA-256 de los a
 1. Descarga `SHA256SUMS.txt` desde la misma Release que el instalador o el portable.
 2. Calcula el hash del archivo en PowerShell:
    ```powershell
-   Get-FileHash .\MediaGlass_0.9.0_x64-setup.exe -Algorithm SHA256
-   # o también: certutil -hashfile .\MediaGlass_0.9.0_x64-setup.exe SHA256
+   Get-FileHash .\MediaGlass_0.9.1_x64-setup.exe -Algorithm SHA256
+   # o también: certutil -hashfile .\MediaGlass_0.9.1_x64-setup.exe SHA256
    ```
 3. Compara el resultado con la línea correspondiente en `SHA256SUMS.txt`; deben coincidir exactamente (sin distinguir mayúsculas/minúsculas). Si no coincide, no ejecutes el archivo y vuelve a descargarlo desde la Release oficial.
 
