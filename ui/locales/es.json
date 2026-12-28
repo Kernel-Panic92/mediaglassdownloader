@@ -71,7 +71,10 @@
     "closeToast": "Cerrar aviso",
     "unexpectedError": "Ocurrió un error inesperado.",
     "themeToggle": "Cambiar entre tema claro y oscuro",
-    "themeToggleAria": "Tema actual: {theme}. Cambiar tema"
+    "themeToggleAria": "Tema actual: {theme}. Cambiar tema",
+    "paginationPrev": "Anterior",
+    "paginationNext": "Siguiente",
+    "paginationInfo": "Mostrando {from}–{to} de {total} · Página {page} de {pages}"
   },
   "nav": {
     "primaryAria": "Navegación principal",
@@ -189,7 +192,7 @@
     "searchClear": "Limpiar búsqueda",
     "clearCompleted": "Limpiar completadas",
     "clearCompletedTitle": "Eliminar de la cola las tareas completadas",
-    "selectAll": "Seleccionar todo",
+    "selectAll": "Seleccionar todos los filtrados",
     "summaryInitial": "Sin tareas",
     "summaryTotalOne": "1 tarea",
     "summaryTotalMany": "{count} tareas",
@@ -308,7 +311,8 @@
     "qualityBest": "Mejor MP4",
     "quality1080": "1080p",
     "quality720": "720p",
-    "qualityAudio": "Solo audio"
+    "qualityAudio": "Solo audio",
+    "tasksTruncated": "Mostrando {shown} de {total} archivos"
   },
   "accounts": {
     "pixivName": "Pixiv",

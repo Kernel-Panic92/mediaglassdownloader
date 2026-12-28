@@ -321,7 +321,14 @@
                 <button id="grabber-clear-btn" class="btn btn-ghost" type="button" data-i18n="linkgrabber.clearAll">Limpiar capturador</button>
               </div>
             </div>
-            <div id="grabber-list" class="grabber-list"></div>
+            <div id="linkgrabber-list" class="list-window">
+              <div id="grabber-list" class="grabber-list"></div>
+              <div id="grabber-pagination" class="pagination-bar" hidden>
+                <button id="grabber-prev-page" class="btn btn-glass btn-tiny" type="button" data-i18n="common.paginationPrev">Anterior</button>
+                <span id="grabber-page-info" class="pagination-info" aria-live="polite"></span>
+                <button id="grabber-next-page" class="btn btn-glass btn-tiny" type="button" data-i18n="common.paginationNext">Siguiente</button>
+              </div>
+            </div>
             <div id="grabber-empty" class="grabber-empty glass">
               <p class="grabber-empty-title" data-i18n="linkgrabber.emptyTitle">El Capturador está vacío</p>
               <p class="field-help" data-i18n="linkgrabber.emptyText">Copia un enlace compatible con el monitor activo o usa Nueva descarga → Enviar al Capturador.</p>
@@ -363,7 +370,7 @@
                 <div class="downloads-toolbar-row downloads-toolbar-meta">
                   <label class="select-all-control" for="select-all-checkbox">
                     <input id="select-all-checkbox" type="checkbox" />
-                    <span data-i18n="downloads.selectAll">Seleccionar todo</span>
+                    <span data-i18n="downloads.selectAll">Seleccionar todos los filtrados</span>
                   </label>
                   <p id="queue-summary" class="queue-summary" aria-live="polite" data-i18n="dashboard.noTasks">Sin tareas</p>
                 </div>
@@ -381,7 +388,14 @@
                   <p id="empty-title" class="empty-title" data-i18n="downloads.emptyTitle">Tu cola está vacía</p>
                   <p id="empty-text" class="empty-text" data-i18n="downloads.emptyText">Pega un enlace de Pixiv o X arriba para empezar. Las descargas se pueden pausar y reanudar sin perder lo avanzado.</p>
                 </div>
-                <div id="group-list" class="group-list" data-i18n-aria="downloads.groupListAria" aria-label="Lotes de descargas" hidden></div>
+                <div id="downloads-list" class="list-window">
+                  <div id="group-list" class="group-list" data-i18n-aria="downloads.groupListAria" aria-label="Lotes de descargas" hidden></div>
+                  <div id="downloads-pagination" class="pagination-bar" hidden>
+                    <button id="downloads-prev-page" class="btn btn-glass btn-tiny" type="button" data-i18n="common.paginationPrev">Anterior</button>
+                    <span id="downloads-page-info" class="pagination-info" aria-live="polite"></span>
+                    <button id="downloads-next-page" class="btn btn-glass btn-tiny" type="button" data-i18n="common.paginationNext">Siguiente</button>
+                  </div>
+                </div>
               </div>
             </div>
           </section>
