@@ -8,7 +8,7 @@
 
 🌐 **English** | [Español](README.es.md)
 
-[![Latest Release v1.1.1](https://img.shields.io/github/v/release/Kernel-Panic92/mediaglassdownloader?style=for-the-badge&label=Latest%20Release&labelColor=1C1C1E&color=007AFF)](https://github.com/Kernel-Panic92/mediaglassdownloader/releases/latest)
+[![Latest Release v1.2.0](https://img.shields.io/github/v/release/Kernel-Panic92/mediaglassdownloader?style=for-the-badge&label=Latest%20Release&labelColor=1C1C1E&color=007AFF)](https://github.com/Kernel-Panic92/mediaglassdownloader/releases/latest)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-007AFF?style=for-the-badge&labelColor=1C1C1E)](LICENSE)
 [![Platform: Windows 10/11](https://img.shields.io/badge/Platform-Windows%2010%2F11-007AFF?style=for-the-badge&labelColor=1C1C1E)](#installation)
 [![Built with Rust + Tauri v2](https://img.shields.io/badge/Built%20with-Rust%20%2B%20Tauri%20v2-007AFF?style=for-the-badge&labelColor=1C1C1E)](#development-build-from-source)
@@ -21,13 +21,13 @@
 
 <div align="center">
 
-<img src="docs/screenshots/downloads-dark-en.png" alt="MediaGlass Downloads view in dark mode" width="100%" />
+<img src="docs/screenshots/v1.2-downloads-player.png" alt="MediaGlass Downloads view in dark mode with the Quick-Play mini-player" width="100%" />
 
 </div>
 
-| Dashboard · Light | Link Grabber · Dark | About · Dark (ES) |
+| Dashboard · Light | Omnibar Search · Dark | Link Grabber Multi-select · Dark |
 | :---: | :---: | :---: |
-| ![Dashboard in light mode](docs/screenshots/dashboard-light-en.png) | ![Link Grabber in dark mode](docs/screenshots/linkgrabber-dark-en.png) | ![About in dark mode in Spanish](docs/screenshots/about-dark-es.png) |
+| ![Dashboard with live speed chart and active metrics](docs/screenshots/v1.2-dashboard-compact.png) | ![Integrated Omnibar search results with thumbnails and durations](docs/screenshots/v1.2-omnibar-search.png) | ![Link Grabber with multi-selection and Audio Mode packages](docs/screenshots/v1.2-grabber-audio.png) |
 
 ---
 
@@ -35,14 +35,20 @@
 
 | Feature | What it delivers |
 | --- | --- |
-| **Liquid Glass Pro UI** | Native-feeling Windows 10/11 design with a neutral graphite/alabaster palette, a single system-blue accent, system typography with tabular numerals, Mica on Windows 11 with Acrylic fallback, automatic light/dark mode, a minimal 216 px sidebar, a header Omnibar, flat queue lists, ghost actions, 3 px progress bars and discreet toasts. |
+| **Liquid Glass Pro UI** | Native-feeling Windows 10/11 design with a neutral graphite/alabaster palette, a single system-blue accent, system typography with tabular numerals, Mica on Windows 11 with Acrylic fallback, automatic light/dark mode, a 220 px sidebar with a centered 68 px icon-only compact mode, a header Omnibar, flat queue rows, visible-row pagination, ghost actions, 3 px progress bars and discreet toasts. |
 | **Resilient download engine** | Streaming to `.part` files with `HTTP Range` resume (206/200/416), exponential-backoff retries (2 s, 4 s, 8 s), atomic rename on completion, pause/resume between chunks, configurable concurrency (1–4) and an optional bandwidth limit. |
-| **Multi-platform downloads** | First-class providers for Pixiv, X / Twitter, yt-dlp sites, direct file hosters and plain HTTP/HTTPS files, with per-platform folders and safe file names. |
-| **Link Grabber** | Optional clipboard monitor that captures supported links into persistent packages instead of downloading immediately. Edit package title, destination and quality, expand files, start one package or all of them, remove files/packages or clear the list. |
+| **Multi-platform downloads** | First-class providers for Pixiv, X / Twitter, yt-dlp sites, direct file hosters and plain HTTP/HTTPS files, with per-platform folders, safe file names, OAuth popup support and resilient Pixiv profiles (courtesy pauses, `HTTP 429` backoff and partial-result preservation). |
+| **Audio Mode (DRM-free)** | Open-platform audio-only downloads with **MP3, M4A, Opus or FLAC**, selectable bitrate quality, embedded metadata and cover art. No DRM circumvention and no external music-library bloat. |
+| **Quick-Play Mini-Player** | Persistent Liquid Glass audio bar with play/pause, interactive seek, current/total time, volume, previous/next through visible completed audio tracks and `Space`/`Esc` shortcuts. A lightweight Quick-Look modal previews downloaded video, images and GIFs with native WebView2 elements, an “open in default player” action and full resource cleanup on close. |
+| **Omnibar Search** | Integrated YouTube and SoundCloud search from the header Omnibar with thumbnails, uploader, duration and one-click **Audio**, **Video** or **Grabber** actions. Search state is fully decoupled from the local Downloads filter. |
+| **Local Thumbnail Cache** | SSRF-safe, disk-backed local thumbnail cache with previews in Downloads, Link Grabber and Search, lazy loading for visible rows only and automatic memory cleanup when rows unmount. |
+| **Massive-Queue RAM Optimization** | Incremental `task-delta` IPC events carry only changed tasks (coalesced with a ~250 ms throttle) and update the frontend `Map` in place; full `queue-updated` snapshots are reserved for bulk changes and debounced. Pagination and DOM row caps keep 30,000+ task queues responsive. |
+| **Smart URL Routing** | Routes links through dedicated providers first, then safe `HTTP HEAD` probing for direct files and finally yt-dlp as fallback, with strict HTTPS validation, SSRF protection and friendly unsupported-URL errors. |
+| **Link Grabber** | Optional clipboard monitor that captures supported links into persistent packages instead of downloading immediately. Multi-select packages with checkboxes, `Shift+click` ranges and **Select all** to start or remove them in batch; edit title, destination, quality and Audio Mode format/bitrate, expand files, or clear the list. Large packages stay collapsed by default and are capped at 80 DOM rows per page. |
+| **Stable/Beta update channels** | Signed live updates with Minisign verification and a selector in **About** to choose **Stable** (`latest.json`) or **Beta** (`beta.json` from the fixed `beta` pre-release). Beta builds are published as pre-releases without touching `latest.json`; CI validates every manifest and signature before publishing. |
 | **Bilingual ES/EN interface** | Complete Spanish and English UI with system language auto-detection (`auto` → `es-*` or fallback `en`), instant live switching from **Settings → Appearance & Language**, persisted preference and a translated Windows system-tray menu. Dictionaries live in local JSON files with 100% key parity, zero external dependencies and strict CSP compatibility. |
-| **Signed live updates (Minisign)** | `tauri-plugin-updater` reads `latest.json` from GitHub Releases, verifies the Ed25519 minisign signature against the public key embedded in the app, shows download/verification/install progress and restarts into the new version. The portable build never self-installs updates and links to the official release instead. CI verifies the signature, manifest and `SHA256SUMS.txt` before publishing. |
 | **Credentials in Windows Credential Manager** | Pixiv tokens and X cookies (`pixiv_refresh_token`, `x_auth_token`, `x_ct0`) are stored only in Windows Credential Manager under `com.mediaglass.downloader`. They are never written to `config.json`, logs or the frontend; legacy plaintext credentials are migrated and erased automatically. |
-| **Smart queue & dashboard** | Live KPIs, speed history chart, recent activity, per-platform breakdown, persistent filters, real-time search, multi-select with batch pause/resume/cancel/delete, and safe confirmation with an optional “delete downloaded files from disk” step. |
+| **Smart queue & dashboard** | Live KPIs, speed history chart, recent activity, per-platform breakdown, persistent filters, local search, multi-select with batch pause/resume/cancel/delete, a live link-resolution banner with cancellation, and safe confirmation with an optional “delete downloaded files from disk” step. |
 
 ### Supported platforms
 
@@ -59,7 +65,7 @@
 
 | Build | Best for | Notes |
 | --- | --- | --- |
-| **Installer `.exe` (recommended)** — `MediaGlass_1.1.1_x64-setup.exe` | Most users | Installs MediaGlass and Start Menu shortcuts, registers WebView2 if needed and enables **signed live auto-updates**. |
+| **Installer `.exe` (recommended)** — `MediaGlass_1.2.0_x64-setup.exe` | Most users | Installs MediaGlass and Start Menu shortcuts, registers WebView2 if needed and enables **signed live auto-updates**. |
 | **Portable `.exe`** — `MediaGlass-portable.exe` | No-install usage / USB drives | Runs directly with no installation. The portable build does **not** self-install updates; it offers the official GitHub Releases link when a new version is available. |
 
 **Requirements:** Windows 10 or Windows 11 (64-bit) with Microsoft Edge WebView2. No additional runtime is required; `yt-dlp` is downloaded on demand and verified with its official SHA-256 checksums.
@@ -69,9 +75,9 @@
 Every release publishes `SHA256SUMS.txt` alongside the installer, the portable executable and `latest.json`. After downloading, calculate the hash in PowerShell and compare it with the matching line:
 
 ```powershell
-Get-FileHash .\MediaGlass_1.1.1_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\MediaGlass_1.2.0_x64-setup.exe -Algorithm SHA256
 # or
-certutil -hashfile .\MediaGlass_1.1.1_x64-setup.exe SHA256
+certutil -hashfile .\MediaGlass_1.2.0_x64-setup.exe SHA256
 ```
 
 If the hash does not match, do not run the file and download it again from the official [Releases page](https://github.com/Kernel-Panic92/mediaglassdownloader/releases/latest).
