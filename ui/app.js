@@ -67,6 +67,9 @@
   const SPEED_CHART_WIDTH = 640;
   const SPEED_CHART_BASELINE = 128;
   const SPEED_CHART_TOP = 14;
+  const DOWNLOADS_PAGE_SIZE = 80;
+  const GRABBER_PAGE_SIZE = 50;
+  const GRABBER_TASK_ROW_BUDGET = 60;
 
   const STATUS = {
     queued: { labelKey: "common.statusQueued" },
@@ -110,6 +113,15 @@
     queueSyncPending: false,
     pendingProgressTasks: new Set(),
     pendingProgressGroups: new Set(),
+    pendingLogEntries: [],
+    downloadsPage: 0,
+    downloadsPageCount: 1,
+    linkGrabberPage: 0,
+    linkGrabberPageCount: 1,
+    grabberDirty: false,
+    windowHiddenByTray: false,
+    uiSuspended: false,
+    dashboardDirty: false,
     filter: "all",
     omnibarTarget: "grabber",
     activeView: "dashboard",
@@ -237,6 +249,10 @@
       "delete-cancel-btn",
       "delete-confirm-btn",
       "grabber-list",
+      "grabber-pagination",
+      "grabber-prev-page",
+      "grabber-next-page",
+      "grabber-page-info",
       "grabber-empty",
       "grabber-start-all-btn",
       "grabber-clear-btn",
@@ -244,6 +260,10 @@
       "empty-title",
       "empty-text",
       "group-list",
+      "downloads-pagination",
+      "downloads-prev-page",
+      "downloads-next-page",
+      "downloads-page-info",
       "log-count",
       "clear-log-btn",
       "log-empty",
@@ -390,6 +410,7 @@
     }
     document.documentElement.lang = activeLocale();
     updateThemeLabel();
+    updateUiSuspension();
     updateConfigUi();
     showView("dashboard");
     updateAllUi();
@@ -458,6 +479,12 @@
     await listen("log", (event) => {
       routeBackendEvent({ type: "log", payload: event ? event.payload : null });
     });
+    await listen("window-visibility-changed", (event) => {
+      routeBackendEvent({
+        type: "window-visibility-changed",
+        payload: event ? event.payload : null,
+      });
+    });
   }
 
   function routeBackendEvent(event) {
@@ -519,6 +546,10 @@
   }
 
   function renderSpeedHistory() {
+    if (state.uiSuspended) {
+      state.dashboardDirty = true;
+      return;
+    }
     if (!els.speedHistoryLine || !els.speedHistoryArea) {
       return;
     }
@@ -676,6 +707,10 @@
       applyProgressEvent(event.payload);
       return;
     }
+    if (event.type === "window-visibility-changed") {
+      applyWindowVisibilityEvent(event.payload);
+      return;
+    }
     if (event.type === "log") {
       appendLog(event.payload);
     }
@@ -705,6 +740,9 @@
     state.accountsXCookiesError = false;
     state.taskSpeeds.clear();
     state.selectedTaskIds.clear();
+    state.pendingLogEntries = [];
+    state.downloadsPage = 0;
+    state.linkGrabberPage = 0;
     state.deleteTarget = null;
     resetMetrics();
     state.groupCollapsed.clear();
@@ -944,6 +982,19 @@
     if (els.themeToggle) {
       els.themeToggle.addEventListener("click", handleThemeToggle);
     }
+    if (els.downloadsPrevPage) {
+      els.downloadsPrevPage.addEventListener("click", () => changeDownloadsPage(-1));
+    }
+    if (els.downloadsNextPage) {
+      els.downloadsNextPage.addEventListener("click", () => changeDownloadsPage(1));
+    }
+    if (els.grabberPrevPage) {
+      els.grabberPrevPage.addEventListener("click", () => changeLinkGrabberPage(-1));
+    }
+    if (els.grabberNextPage) {
+      els.grabberNextPage.addEventListener("click", () => changeLinkGrabberPage(1));
+    }
+    document.addEventListener("visibilitychange", updateUiSuspension);
     initTheme();
   }
 
@@ -1006,6 +1057,70 @@
       els.themeToggle.setAttribute("title", t("common.themeToggle"));
       els.themeToggle.setAttribute("aria-label", t("common.themeToggleAria", { theme: label }));
     }
+  }
+
+  function isDocumentHidden() {
+    return typeof document.hidden === "boolean" && document.hidden;
+  }
+
+  function applyWindowVisibilityEvent(payload) {
+    let visible = true;
+    if (typeof payload === "boolean") {
+      visible = payload;
+    } else if (
+      payload &&
+      typeof payload === "object" &&
+      typeof payload.visible === "boolean"
+    ) {
+      visible = payload.visible;
+    }
+    state.windowHiddenByTray = !visible;
+    updateUiSuspension();
+  }
+
+  function updateUiSuspension() {
+    const suspended = Boolean(isDocumentHidden() || state.windowHiddenByTray);
+    if (state.uiSuspended === suspended) {
+      return;
+    }
+    state.uiSuspended = suspended;
+    document.documentElement.classList.toggle("is-ui-suspended", suspended);
+    if (suspended) {
+      if (state.visualFrame !== null) {
+        window.cancelAnimationFrame(state.visualFrame);
+        state.visualFrame = null;
+      }
+      state.dashboardDirty = true;
+      return;
+    }
+    resumeVisualUpdatesFromSuspension();
+  }
+
+  function resumeVisualUpdatesFromSuspension() {
+    if (state.uiSuspended) {
+      return;
+    }
+    const hadPendingVisuals =
+      state.queueSyncPending ||
+      state.pendingProgressTasks.size > 0 ||
+      state.pendingProgressGroups.size > 0;
+    state.dashboardDirty = false;
+    if (hadPendingVisuals) {
+      flushVisualUpdates();
+    }
+    if (state.grabberDirty) {
+      updateLinkGrabberUi();
+    }
+    flushPendingLogs();
+    updateQueueSummary();
+    updateFilterCounts();
+    updateControls();
+    updateDashboard();
+    renderSpeedHistory();
+    updateDashboardRecent();
+    updateLogMeta();
+    updateLiveUpdateProgressUi();
+    updateSelectionUi();
   }
 
   function disableInterface() {
@@ -1826,6 +1941,11 @@
   }
 
   function updateLinkGrabberUi() {
+    if (state.uiSuspended) {
+      state.grabberDirty = true;
+      return;
+    }
+    state.grabberDirty = false;
     const totalLinks = state.linkPackages.reduce(
       (sum, item) => sum + (Array.isArray(item.tasks) ? item.tasks.length : 0),
       0
@@ -2005,7 +2125,7 @@
     }
   }
 
-  function buildGrabberPackageElement(pkg) {
+  function buildGrabberPackageElement(pkg, taskRowBudget) {
     const tasks = Array.isArray(pkg.tasks) ? pkg.tasks : [];
     const expanded = state.grabberExpanded.has(pkg.id);
     const card = makeElement("article", "grabber-package glass");
@@ -2126,8 +2246,11 @@
 
     const taskList = makeElement("div", "grabber-package-tasks");
     taskList.hidden = !expanded;
+    let renderedRows = 0;
     if (expanded) {
-      for (const task of tasks) {
+      const allowedRows = Math.max(0, Math.floor(Number(taskRowBudget) || 0));
+      const visibleTasks = tasks.slice(0, allowedRows);
+      for (const task of visibleTasks) {
         const row = makeElement("div", "grabber-task-row");
         row.appendChild(
           makeElement(
@@ -2145,25 +2268,91 @@
         );
         row.appendChild(removeTaskBtn);
         taskList.appendChild(row);
+        renderedRows += 1;
+      }
+      if (tasks.length > visibleTasks.length) {
+        taskList.appendChild(
+          makeElement(
+            "p",
+            "grabber-task-truncated",
+            t("linkgrabber.tasksTruncated", {
+              shown: visibleTasks.length,
+              total: tasks.length,
+            })
+          )
+        );
       }
     }
     card.appendChild(taskList);
-    return card;
+    return { element: card, renderedRows };
+  }
+
+  function changeLinkGrabberPage(delta) {
+    const pageCount = Math.max(1, state.linkGrabberPageCount || 1);
+    const next = Math.max(0, Math.min(pageCount - 1, state.linkGrabberPage + delta));
+    if (next === state.linkGrabberPage) {
+      return;
+    }
+    state.linkGrabberPage = next;
+    renderLinkGrabberList();
+    if (els.mainBody) {
+      els.mainBody.scrollTop = 0;
+    }
   }
 
   function renderLinkGrabberList() {
     if (!els.grabberList) {
       return;
     }
-    els.grabberList.replaceChildren();
-    const hasPackages = state.linkPackages.length > 0;
-    setHidden(els.grabberEmpty, hasPackages);
-    setHidden(els.grabberList, !hasPackages);
-    if (!hasPackages) {
+    if (state.uiSuspended) {
+      state.grabberDirty = true;
       return;
     }
-    for (const pkg of state.linkPackages) {
-      els.grabberList.appendChild(buildGrabberPackageElement(pkg));
+    const total = state.linkPackages.length;
+    const hasPackages = total > 0;
+    setHidden(els.grabberEmpty, hasPackages);
+    setHidden(els.grabberList, !hasPackages);
+    const pageCount = Math.max(1, Math.ceil(total / GRABBER_PAGE_SIZE));
+    state.linkGrabberPageCount = pageCount;
+    state.linkGrabberPage = Math.max(0, Math.min(state.linkGrabberPage, pageCount - 1));
+    els.grabberList.replaceChildren();
+    if (!hasPackages) {
+      setHidden(els.grabberPagination, true);
+      return;
+    }
+
+    const start = state.linkGrabberPage * GRABBER_PAGE_SIZE;
+    const pagePackages = state.linkPackages.slice(start, start + GRABBER_PAGE_SIZE);
+    let remainingTaskRows = GRABBER_TASK_ROW_BUDGET;
+    for (const pkg of pagePackages) {
+      const rendered = buildGrabberPackageElement(pkg, remainingTaskRows);
+      remainingTaskRows = Math.max(0, remainingTaskRows - rendered.renderedRows);
+      els.grabberList.appendChild(rendered.element);
+    }
+
+    if (els.grabberPagination) {
+      const show = total > GRABBER_PAGE_SIZE;
+      setHidden(els.grabberPagination, !show);
+      if (show) {
+        const from = start + 1;
+        const to = start + pagePackages.length;
+        setText(
+          els.grabberPageInfo,
+          t("common.paginationInfo", {
+            from,
+            to,
+            total,
+            page: state.linkGrabberPage + 1,
+            pages: pageCount,
+          })
+        );
+        if (els.grabberPrevPage) {
+          els.grabberPrevPage.disabled = state.linkGrabberPage <= 0;
+        }
+        if (els.grabberNextPage) {
+          els.grabberNextPage.disabled = state.linkGrabberPage >= pageCount - 1;
+        }
+      }
     }
   }
 
@@ -2881,6 +3070,9 @@
   }
 
   function updateLiveUpdateProgressUi() {
+    if (state.uiSuspended) {
+      return;
+    }
     const labels = {
       downloading: t("updater.stageDownloading"),
       verifying: t("updater.stageVerifying"),
@@ -3933,97 +4125,14 @@
   }
 
   function syncQueueView() {
+    rebuildGroups();
+    if (state.uiSuspended) {
+      state.queueSyncPending = true;
+      return;
+    }
     state.queueSyncPending = false;
     state.pendingProgressTasks.clear();
     state.pendingProgressGroups.clear();
-
-    rebuildGroups();
-
-    const desiredGroupIds = state.groups.map((group) => group.id);
-    const activeTaskIds = new Set(state.taskIndex.keys());
-
-    // 1) Solo elimina nodos de tareas que ya no existen.
-    for (const [taskId, refs] of Array.from(state.taskElements.entries())) {
-      if (!activeTaskIds.has(taskId)) {
-        refs.root.remove();
-        state.taskElements.delete(taskId);
-        state.taskSignatures.delete(taskId);
-        state.taskStatusKeys.delete(taskId);
-      }
-    }
-
-    // 2) Crea únicamente grupos/tareas nuevos; los existentes se actualizan en sitio.
-    for (const group of state.groups) {
-      if (!state.groupCollapsed.has(group.id)) {
-        state.groupCollapsed.set(group.id, group.tasks.length > 3);
-      }
-      const groupRefs = ensureGroupElement(group);
-      if (!groupRefs) {
-        continue;
-      }
-
-      const nextTaskIds = group.tasks.map((task) => task.id);
-      const previousTaskIds = state.groupTaskOrder.get(group.id);
-      const taskMembershipChanged =
-        !previousTaskIds ||
-        previousTaskIds.length !== nextTaskIds.length ||
-        previousTaskIds.some((id, index) => id !== nextTaskIds[index]);
-
-      // Crear solo nodos de tareas nuevas (o reubicar si cambiara de grupo).
-      for (const task of group.tasks) {
-        let refs = state.taskElements.get(task.id);
-        if (!refs) {
-          refs = ensureTaskElement(task, groupRefs);
-          if (refs) {
-            syncTaskStatic(refs, task);
-          }
-        } else if (refs.root.parentElement !== groupRefs.taskList) {
-          groupRefs.taskList.appendChild(refs.root);
-        }
-      }
-
-      // Solo tocar el orden del DOM si cambió la membresía/orden de IDs del grupo.
-      if (taskMembershipChanged) {
-        const desiredTaskNodes = group.tasks
-          .map((task) => state.taskElements.get(task.id))
-          .filter(Boolean)
-          .map((refs) => refs.root);
-        syncChildOrder(groupRefs.taskList, desiredTaskNodes);
-        state.groupTaskOrder.set(group.id, nextTaskIds);
-      }
-
-      // Solo aplicar cambios visuales a tareas cuya firma cambió.
-      for (const task of group.tasks) {
-        if (state.taskSignatures.get(task.id) !== taskVisualSignature(task)) {
-          applyTaskToElement(task);
-        }
-      }
-      updateGroupCard(group.id);
-    }
-
-    // 3) Elimina tarjetas de grupo obsoletas.
-    for (const [gid, refs] of Array.from(state.groupElements.entries())) {
-      if (!state.groupIndex.has(gid)) {
-        refs.root.remove();
-        state.groupElements.delete(gid);
-        state.groupTaskOrder.delete(gid);
-        state.groupSignatures.delete(gid);
-      }
-    }
-
-    // 4) Solo reordena grupos si cambió la secuencia de IDs de grupo.
-    const previousGroupIds = state.renderedGroupOrder || [];
-    const groupOrderChanged =
-      previousGroupIds.length !== desiredGroupIds.length ||
-      previousGroupIds.some((id, index) => id !== desiredGroupIds[index]);
-    if (groupOrderChanged) {
-      const desiredGroupRoots = state.groups
-        .map((group) => state.groupElements.get(group.id))
-        .filter(Boolean)
-        .map((refs) => refs.root);
-      syncChildOrder(els.groupList, desiredGroupRoots);
-      state.renderedGroupOrder = desiredGroupIds;
-    }
 
     applyVisibility();
     updateQueueSummary();
@@ -4103,6 +4212,9 @@
   }
 
   function updateSelectionUi(visibleTaskIds) {
+    if (state.uiSuspended) {
+      return;
+    }
     const visibleIds =
       visibleTaskIds instanceof Set
         ? visibleTaskIds
@@ -4197,37 +4309,153 @@
     }
   }
 
-  function applyVisibility() {
-    let visibleGroups = 0;
+  function filteredTaskEntries() {
     const terms = currentSearchTerms();
-    const visibleTaskIds = new Set();
-
+    const entries = [];
     for (const group of state.groups) {
-      const refs = state.groupElements.get(group.id);
+      for (const task of group.tasks) {
+        if (matchesCurrentView(task, group, terms)) {
+          entries.push({ task, group });
+        }
+      }
+    }
+    return entries;
+  }
+
+  function updateDownloadsPagination(total, from, shown) {
+    if (!els.downloadsPagination) {
+      return;
+    }
+    const pageCount = Math.max(1, Math.ceil(total / DOWNLOADS_PAGE_SIZE));
+    const show = total > DOWNLOADS_PAGE_SIZE;
+    setHidden(els.downloadsPagination, !show);
+    if (!show) {
+      return;
+    }
+    const page = state.downloadsPage + 1;
+    const to = shown > 0 ? from + shown : from;
+    setText(
+      els.downloadsPageInfo,
+      t("common.paginationInfo", { from: from + 1, to, total, page, pages: pageCount })
+    );
+    if (els.downloadsPrevPage) {
+      els.downloadsPrevPage.disabled = state.downloadsPage <= 0;
+    }
+    if (els.downloadsNextPage) {
+      els.downloadsNextPage.disabled = state.downloadsPage >= pageCount - 1;
+    }
+  }
+
+  function changeDownloadsPage(delta) {
+    const pageCount = Math.max(1, state.downloadsPageCount || 1);
+    const next = Math.max(0, Math.min(pageCount - 1, state.downloadsPage + delta));
+    if (next === state.downloadsPage) {
+      return;
+    }
+    state.downloadsPage = next;
+    applyVisibility();
+    if (els.mainBody) {
+      els.mainBody.scrollTop = 0;
+    }
+  }
+
+  function applyVisibility() {
+    if (state.uiSuspended) {
+      state.queueSyncPending = true;
+      return;
+    }
+
+    const entries = filteredTaskEntries();
+    const total = entries.length;
+    const pageCount = Math.max(1, Math.ceil(total / DOWNLOADS_PAGE_SIZE));
+    state.downloadsPageCount = pageCount;
+    state.downloadsPage = Math.max(0, Math.min(state.downloadsPage, pageCount - 1));
+    const pageStart = state.downloadsPage * DOWNLOADS_PAGE_SIZE;
+    const pageEntries = entries.slice(pageStart, pageStart + DOWNLOADS_PAGE_SIZE);
+    const visibleTaskIds = new Set(entries.map((entry) => entry.task.id));
+    const pageTaskIds = new Set(pageEntries.map((entry) => entry.task.id));
+
+    const groupMatchCounts = new Map();
+    for (const entry of entries) {
+      groupMatchCounts.set(
+        entry.group.id,
+        (groupMatchCounts.get(entry.group.id) || 0) + 1
+      );
+    }
+
+    const pageGroups = new Map();
+    for (const entry of pageEntries) {
+      let bucket = pageGroups.get(entry.group.id);
+      if (!bucket) {
+        bucket = { group: entry.group, tasks: [] };
+        pageGroups.set(entry.group.id, bucket);
+      }
+      bucket.tasks.push(entry.task);
+    }
+
+    // Desmonta tareas que salieron de la ventana acotada.
+    for (const [taskId, refs] of Array.from(state.taskElements.entries())) {
+      if (!pageTaskIds.has(taskId)) {
+        refs.root.remove();
+        state.taskElements.delete(taskId);
+        state.taskSignatures.delete(taskId);
+        state.taskStatusKeys.delete(taskId);
+      }
+    }
+
+    // Desmonta tarjetas de grupos que no tienen filas en la página actual.
+    for (const [gid, refs] of Array.from(state.groupElements.entries())) {
+      if (!pageGroups.has(gid)) {
+        refs.root.remove();
+        state.groupElements.delete(gid);
+        state.groupTaskOrder.delete(gid);
+        state.groupSignatures.delete(gid);
+      }
+    }
+
+    const searching = state.searchQuery.trim().length > 0;
+    for (const { group, tasks } of pageGroups.values()) {
+      if (!state.groupCollapsed.has(group.id)) {
+        state.groupCollapsed.set(group.id, group.tasks.length > 3);
+      }
+      const refs = ensureGroupElement(group);
       if (!refs) {
         continue;
       }
-      const matching = group.tasks.filter((task) => matchesCurrentView(task, group, terms));
-      const visible = matching.length > 0;
-      setHidden(refs.root, !visible);
-      if (!visible) {
-        continue;
-      }
-      visibleGroups += 1;
 
-      const matchingIds = new Set(matching.map((task) => task.id));
-      for (const task of group.tasks) {
-        const taskRefs = state.taskElements.get(task.id);
-        if (taskRefs) {
-          setHidden(taskRefs.root, !matchingIds.has(task.id));
+      const nextTaskIds = tasks.map((task) => task.id);
+      for (const task of tasks) {
+        let taskRefs = state.taskElements.get(task.id);
+        if (!taskRefs) {
+          taskRefs = ensureTaskElement(task, refs);
+          if (taskRefs) {
+            syncTaskStatic(taskRefs, task);
+          }
+        } else if (taskRefs.root.parentElement !== refs.taskList) {
+          refs.taskList.appendChild(taskRefs.root);
         }
-        if (matchingIds.has(task.id)) {
-          visibleTaskIds.add(task.id);
+        if (
+          taskRefs &&
+          state.taskSignatures.get(task.id) !== taskVisualSignature(task)
+        ) {
+          applyTaskToElement(task);
         }
       }
 
-      // Durante una búsqueda los lotes con coincidencias se muestran expandidos.
-      const searching = state.searchQuery.trim().length > 0;
+      const previousTaskIds = state.groupTaskOrder.get(group.id);
+      const taskOrderChanged =
+        !previousTaskIds ||
+        previousTaskIds.length !== nextTaskIds.length ||
+        previousTaskIds.some((id, index) => id !== nextTaskIds[index]);
+      if (taskOrderChanged) {
+        const desiredTaskNodes = tasks
+          .map((task) => state.taskElements.get(task.id))
+          .filter(Boolean)
+          .map((taskRefs) => taskRefs.root);
+        syncChildOrder(refs.taskList, desiredTaskNodes);
+        state.groupTaskOrder.set(group.id, nextTaskIds);
+      }
+
       const collapsed = searching ? false : Boolean(state.groupCollapsed.get(group.id));
       setHidden(refs.taskList, collapsed);
       setAttr(refs.toggleBtn, "aria-expanded", collapsed ? "false" : "true");
@@ -4235,15 +4463,33 @@
         refs.toggleLabel,
         collapsed ? t("downloads.groupToggleExpand") : t("downloads.groupToggleCollapse")
       );
+      const matchingCount = groupMatchCounts.get(group.id) || tasks.length;
       setAttr(
         refs.toggleBtn,
         "title",
         collapsed
-          ? matching.length === 1
-            ? t("downloads.groupToggleTitleShowOne", { count: matching.length })
-            : t("downloads.groupToggleTitleShowMany", { count: matching.length })
+          ? matchingCount === 1
+            ? t("downloads.groupToggleTitleShowOne", { count: matchingCount })
+            : t("downloads.groupToggleTitleShowMany", { count: matchingCount })
           : t("downloads.groupToggleTitleHide")
       );
+      updateGroupCard(group.id);
+    }
+
+    const pageGroupIds = state.groups
+      .filter((group) => pageGroups.has(group.id))
+      .map((group) => group.id);
+    const previousGroupIds = state.renderedGroupOrder || [];
+    const groupOrderChanged =
+      previousGroupIds.length !== pageGroupIds.length ||
+      previousGroupIds.some((id, index) => id !== pageGroupIds[index]);
+    if (groupOrderChanged) {
+      const desiredGroupRoots = pageGroupIds
+        .map((group) => state.groupElements.get(group))
+        .filter(Boolean)
+        .map((refs) => refs.root);
+      syncChildOrder(els.groupList, desiredGroupRoots);
+      state.renderedGroupOrder = pageGroupIds;
     }
 
     // La selección solo conserva tareas visibles con el filtro/búsqueda actual.
@@ -4253,7 +4499,7 @@
       }
     }
 
-    const showEmpty = visibleGroups === 0;
+    const showEmpty = total === 0;
     setHidden(els.emptyState, !showEmpty);
     setHidden(els.groupList, showEmpty);
     if (showEmpty) {
@@ -4269,6 +4515,7 @@
       }
     }
 
+    updateDownloadsPagination(total, pageStart, pageEntries.length);
     updateSelectionUi(visibleTaskIds);
   }
 
@@ -4277,6 +4524,7 @@
       return;
     }
     state.filter = filter;
+    state.downloadsPage = 0;
     persistStoredFilter(filter);
     syncFilterPills();
     applyVisibility();
@@ -4332,6 +4580,7 @@
 
   function handleSearchInput() {
     state.searchQuery = els.queueSearchInput ? els.queueSearchInput.value : "";
+    state.downloadsPage = 0;
     if (els.queueSearchClear) {
       els.queueSearchClear.hidden = state.searchQuery.length === 0;
     }
@@ -4655,6 +4904,9 @@
   }
 
   function updateFilterCounts() {
+    if (state.uiSuspended) {
+      return;
+    }
     const counts = { all: state.tasks.length, active: 0, completed: 0, failed: 0 };
     for (const task of state.tasks) {
       const key = statusInfo(task.status).key;
@@ -4675,6 +4927,10 @@
   }
 
   function updateDashboard() {
+    if (state.uiSuspended) {
+      state.dashboardDirty = true;
+      return;
+    }
     if (!els.kpiProgressValue) {
       return;
     }
@@ -4867,6 +5123,9 @@
   }
 
   function scheduleVisualFlush() {
+    if (state.uiSuspended) {
+      return;
+    }
     if (state.visualFrame !== null) {
       return;
     }
@@ -4874,6 +5133,9 @@
   }
 
   function flushVisualUpdates() {
+    if (state.uiSuspended) {
+      return;
+    }
     state.visualFrame = null;
     const hadQueueSync = state.queueSyncPending;
     state.queueSyncPending = false;
@@ -4919,6 +5181,9 @@
   }
 
   function updateQueueSummary() {
+    if (state.uiSuspended) {
+      return;
+    }
     const total = state.tasks.length;
     if (els.navDownloadsCount) {
       els.navDownloadsCount.textContent = String(total);
@@ -4961,6 +5226,9 @@
   }
 
   function updateControls() {
+    if (state.uiSuspended) {
+      return;
+    }
     const counts = countTasks();
     const paused = state.control === "paused" || state.control === "stopped";
 
@@ -5129,20 +5397,8 @@
     return hasOwn(LOG_LEVELS, raw) ? raw : "info";
   }
 
-  function appendLog(payload) {
-    if (!payload || typeof payload.message !== "string") {
-      return;
-    }
+  function appendLogEntryToDom(payload) {
     const level = normalizeLogLevel(payload.level);
-    state.recentLogs.push({
-      level,
-      message: payload.message,
-      timestamp: payload.timestamp,
-    });
-    if (state.recentLogs.length > 24) {
-      state.recentLogs.splice(0, state.recentLogs.length - 24);
-    }
-
     const fragment = els.logTemplate.content.cloneNode(true);
     const entry = fragment.querySelector(".log-entry");
     if (entry) {
@@ -5168,17 +5424,58 @@
     } else {
       updateLogMeta();
     }
+  }
+
+  function flushPendingLogs() {
+    if (state.pendingLogEntries.length === 0) {
+      return;
+    }
+    const pending = state.pendingLogEntries.splice(0);
+    for (const entry of pending) {
+      appendLogEntryToDom(entry);
+    }
+  }
+
+  function appendLog(payload) {
+    if (!payload || typeof payload.message !== "string") {
+      return;
+    }
+    const level = normalizeLogLevel(payload.level);
+    const entry = {
+      level,
+      message: payload.message,
+      timestamp: payload.timestamp,
+    };
+    state.recentLogs.push(entry);
+    if (state.recentLogs.length > 24) {
+      state.recentLogs.splice(0, state.recentLogs.length - 24);
+    }
+    if (state.uiSuspended) {
+      state.pendingLogEntries.push(entry);
+      if (state.pendingLogEntries.length > MAX_LOGS) {
+        state.pendingLogEntries.splice(
+          0,
+          state.pendingLogEntries.length - MAX_LOGS
+        );
+      }
+      return;
+    }
+    appendLogEntryToDom(entry);
     updateDashboardRecent();
   }
 
   function handleClearLog() {
     els.logList.replaceChildren();
     state.recentLogs = [];
+    state.pendingLogEntries = [];
     updateLogMeta();
     updateDashboardRecent();
   }
 
   function updateLogMeta() {
+    if (state.uiSuspended) {
+      return;
+    }
     const count = els.logList.childElementCount;
     els.logCount.textContent = String(count);
     els.logEmpty.hidden = count > 0;
@@ -5190,7 +5487,7 @@
   }
 
   function updateDashboardRecent() {
-    if (!els.dashboardRecent) {
+    if (state.uiSuspended || !els.dashboardRecent) {
       return;
     }
     const container = els.dashboardRecent;

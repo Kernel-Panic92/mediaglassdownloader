@@ -21,6 +21,8 @@ pub const EVENT_CLIPBOARD_URL_DETECTED: &str = "clipboard-url-detected";
 pub const EVENT_CONFIG_UPDATED: &str = "config-updated";
 /// Evento emitido cuando el estado reactivo del motor cambia (pausa/reanudación).
 pub const EVENT_QUEUE_CONTROL_UPDATED: &str = "queue-control-updated";
+/// Evento emitido al ocultar o mostrar la ventana principal (por ejemplo, bandeja).
+pub const EVENT_WINDOW_VISIBILITY_CHANGED: &str = "window-visibility-changed";
 
 /// Devuelve la marca de tiempo actual en segundos desde la época UNIX.
 pub fn now_unix_secs() -> u64 {
@@ -211,6 +213,12 @@ pub struct ClipboardAutoEnqueueEvent {
     pub success: bool,
     pub message: String,
     pub platform: String,
+}
+
+/// Evento "window-visibility-changed": estado visible de la ventana principal.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WindowVisibilityEvent {
+    pub visible: bool,
 }
 
 /// Evento "log" para el panel de registro de la interfaz.
@@ -479,6 +487,13 @@ mod tests {
         assert_eq!(value["totalCount"], 5);
         assert!(value.get("speed_bps").is_none());
         assert!(value.get("eta_seconds").is_none());
+    }
+
+    #[test]
+    fn window_visibility_event_serializes_visible_flag() {
+        let value = serde_json::to_value(WindowVisibilityEvent { visible: false }).unwrap();
+        assert_eq!(value["visible"], false);
+        assert_eq!(EVENT_WINDOW_VISIBILITY_CHANGED, "window-visibility-changed");
     }
 
     #[test]

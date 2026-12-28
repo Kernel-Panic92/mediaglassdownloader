@@ -33,8 +33,8 @@ use crate::core::queue::{ConfigStore, QueueControl, QueueManager, QueueStore};
 use crate::core::secrets::default_secret_store;
 use crate::models::{
     normalize_window_size, now_unix_secs, AppConfig, ClipboardAutoEnqueueEvent, ClipboardUrlEvent,
-    DownloadTask, TaskStatus, XSession, EVENT_CLIPBOARD_URL_DETECTED, EVENT_CONFIG_UPDATED,
-    EVENT_QUEUE_CONTROL_UPDATED,
+    DownloadTask, TaskStatus, WindowVisibilityEvent, XSession, EVENT_CLIPBOARD_URL_DETECTED,
+    EVENT_CONFIG_UPDATED, EVENT_QUEUE_CONTROL_UPDATED, EVENT_WINDOW_VISIBILITY_CHANGED,
 };
 use crate::providers::pixiv::{
     build_login_url, exchange_code_for_refresh_token, extract_auth_code, generate_pkce_pair,
@@ -439,11 +439,19 @@ fn restore_window_state(window: &tauri::WebviewWindow, config: &AppConfig) {
     }
 }
 
+fn emit_window_visibility(app: &AppHandle, visible: bool) {
+    let _ = app.emit(
+        EVENT_WINDOW_VISIBILITY_CHANGED,
+        WindowVisibilityEvent { visible },
+    );
+}
+
 fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
+        emit_window_visibility(app, true);
     }
 }
 
@@ -3332,6 +3340,7 @@ fn main() {
                         if minimize {
                             api.prevent_close();
                             let _ = window.hide();
+                            emit_window_visibility(window.app_handle(), false);
                         }
                     }
                     _ => {}

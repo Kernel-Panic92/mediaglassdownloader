@@ -71,7 +71,10 @@
     "closeToast": "Close notification",
     "unexpectedError": "An unexpected error occurred.",
     "themeToggle": "Switch between light and dark theme",
-    "themeToggleAria": "Current theme: {theme}. Switch theme"
+    "themeToggleAria": "Current theme: {theme}. Switch theme",
+    "paginationPrev": "Previous",
+    "paginationNext": "Next",
+    "paginationInfo": "Showing {from}–{to} of {total} · Page {page} of {pages}"
   },
   "nav": {
     "primaryAria": "Main navigation",
@@ -189,7 +192,7 @@
     "searchClear": "Clear search",
     "clearCompleted": "Clear completed",
     "clearCompletedTitle": "Remove completed tasks from the queue",
-    "selectAll": "Select all",
+    "selectAll": "Select all filtered",
     "summaryInitial": "No tasks",
     "summaryTotalOne": "1 task",
     "summaryTotalMany": "{count} tasks",
@@ -308,7 +311,8 @@
     "qualityBest": "Best MP4",
     "quality1080": "1080p",
     "quality720": "720p",
-    "qualityAudio": "Audio only"
+    "qualityAudio": "Audio only",
+    "tasksTruncated": "Showing {shown} of {total} files"
   },
   "accounts": {
     "pixivName": "Pixiv",
