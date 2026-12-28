@@ -7383,3 +7383,221 @@ html.is-ui-suspended *::after {
     grid-column: auto;
   }
 }
+
+
+/* ---------- Buscador integrado desde Omnibar (Issue #11) ---------- */
+.pane-header {
+  position: relative;
+}
+
+.search-panel {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 22px;
+  width: min(720px, calc(100vw - 44px));
+  max-height: min(70vh, 560px);
+  overflow-y: auto;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px 14px;
+  border-radius: 18px;
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-shadow), var(--glass-inset);
+}
+
+.search-panel[hidden] {
+  display: none;
+}
+
+.search-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.search-source-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 10px;
+  background: var(--chip-bg);
+  border: 1px solid var(--chip-border);
+}
+
+.search-source-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--text-soft);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 5px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background 0.16s ease, color 0.16s ease;
+}
+
+.search-source-btn:hover:not(.is-active) {
+  background: var(--chip-bg-hover);
+  color: var(--text);
+}
+
+.search-source-btn.is-active {
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+
+.search-panel-close {
+  appearance: none;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-faint);
+  font: inherit;
+  font-size: 17px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.search-panel-close:hover {
+  background: var(--chip-bg-hover);
+  color: var(--text);
+}
+
+.search-source-btn:focus-visible,
+.search-panel-close:focus-visible,
+.search-result-actions .btn:focus-visible {
+  outline: 2px solid var(--accent-strong);
+  outline-offset: 2px;
+}
+
+.search-status {
+  margin: 0;
+  padding: 16px 6px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-faint);
+}
+
+.search-status[data-state="error"] {
+  color: var(--danger);
+}
+
+.search-results {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.search-result-item {
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 8px;
+  border-radius: 12px;
+  border: 1px solid transparent;
+  transition: background 0.16s ease, border-color 0.16s ease;
+}
+
+.search-result-item:hover {
+  background: var(--summary-hover);
+  border-color: var(--chip-border);
+}
+
+.search-result-thumb {
+  position: relative;
+  width: 40px;
+  height: 40px;
+  border-radius: 8px;
+  overflow: hidden;
+  display: grid;
+  place-items: center;
+  color: var(--text-soft);
+  background: var(--chip-bg);
+  border: 1px solid var(--chip-border);
+}
+
+.search-result-thumb .item-thumb {
+  width: 100%;
+  height: 100%;
+  border-radius: 8px;
+}
+
+.search-result-thumb.has-thumb {
+  background: transparent;
+  border-color: transparent;
+}
+
+.search-result-thumb.has-thumb > svg {
+  display: none;
+}
+
+.search-result-thumb svg {
+  width: 18px;
+  height: 18px;
+}
+
+.search-result-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.search-result-title {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.search-result-meta {
+  margin: 0;
+  font-size: 11px;
+  color: var(--text-faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.search-result-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  justify-content: flex-end;
+}
+
+.search-result-actions .btn {
+  height: 27px;
+  padding: 0 9px;
+  border-radius: 8px;
+  font-size: 11px;
+}
+
+@media (max-width: 760px) {
+  .search-panel {
+    left: 16px;
+    right: 16px;
+    width: auto;
+  }
+
+  .search-result-item {
+    grid-template-columns: 40px minmax(0, 1fr);
+  }
+
+  .search-result-actions {
+    grid-column: 1 / -1;
+    justify-content: flex-start;
+  }
+}

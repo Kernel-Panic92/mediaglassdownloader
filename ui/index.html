@@ -136,7 +136,7 @@
               <path d="M10 13a5 5 0 0 0 7.07 0l2.12-2.12a5 5 0 0 0-7.07-7.07L11 4.93" />
               <path d="M14 11a5 5 0 0 0-7.07 0L4.81 13.12a5 5 0 0 0 7.07 7.07L13 19.07" />
             </svg>
-            <input id="omnibar-input" class="omnibar-input" type="text" data-i18n-placeholder="omnibar.placeholder" placeholder="Pega un enlace o presiona Ctrl+N..." data-i18n-aria="omnibar.aria" aria-label="Pega un enlace para enviarlo al Capturador o a Descargas" autocomplete="off" spellcheck="false" />
+            <input id="omnibar-input" class="omnibar-input" type="text" data-i18n-placeholder="omnibar.placeholder" placeholder="Pega un enlace o escribe para buscar..." data-i18n-aria="omnibar.aria" aria-label="Pega un enlace o escribe para buscar música y videos" autocomplete="off" spellcheck="false" />
             <div class="omnibar-targets" role="group" data-i18n-aria="omnibar.targetsAria" aria-label="Destino del enlace">
               <button id="omnibar-target-grabber" class="omnibar-target is-active" type="button" data-omnibar-target="grabber" aria-pressed="true" data-i18n-title="omnibar.grabberTitle" title="Enviar al Capturador de enlaces" data-i18n="nav.linkgrabber">Capturador</button>
               <button id="omnibar-target-downloads" class="omnibar-target" type="button" data-omnibar-target="downloads" aria-pressed="false" data-i18n-title="omnibar.downloadsTitle" title="Agregar directamente a Descargas" data-i18n="nav.downloads">Descargas</button>
@@ -154,6 +154,18 @@
               </svg>
             </button>
           </form>
+
+          <section id="search-panel" class="search-panel glass" hidden role="region" data-i18n-aria="search.panelAria" aria-label="Resultados de búsqueda">
+            <div class="search-panel-head">
+              <div class="search-source-tabs" role="group" data-i18n-aria="search.sourceAria" aria-label="Fuente de búsqueda">
+                <button id="search-source-youtube" class="search-source-btn is-active" type="button" data-search-source="youtube" aria-pressed="true" data-i18n="search.sourceYoutube">YouTube</button>
+                <button id="search-source-soundcloud" class="search-source-btn" type="button" data-search-source="soundcloud" aria-pressed="false" data-i18n="search.sourceSoundcloud">SoundCloud</button>
+              </div>
+              <button id="search-panel-close" class="search-panel-close" type="button" data-i18n-aria="search.closeAria" aria-label="Cerrar búsqueda">×</button>
+            </div>
+            <p id="search-status" class="search-status" role="status" aria-live="polite" hidden></p>
+            <div id="search-results" class="search-results"></div>
+          </section>
         </header>
 
         <div id="main-body" class="main-body">

@@ -164,6 +164,13 @@
     ffmpegVersionLoaded: false,
     qualityUserOverride: false,
     lastDetectedPlatform: null,
+    searchOpen: false,
+    searchSource: "youtube",
+    searchQuery: "",
+    searchSeq: 0,
+    searchLoading: false,
+    searchError: "",
+    searchResults: [],
     dismissedUpdateVersion: "",
     autoUpdateTimer: null,
     pixivBrowserOpening: false,
@@ -337,6 +344,12 @@
       "omnibar-target-grabber",
       "omnibar-target-downloads",
       "omnibar-submit",
+      "search-panel",
+      "search-source-youtube",
+      "search-source-soundcloud",
+      "search-panel-close",
+      "search-status",
+      "search-results",
       "modal-close-btn",
       "modal-config-btn",
       "modal-destination",
@@ -1012,6 +1025,19 @@
     if (els.omnibarTargetDownloads) {
       els.omnibarTargetDownloads.addEventListener("click", () => setOmnibarTarget("downloads"));
     }
+    if (els.searchSourceYoutube) {
+      els.searchSourceYoutube.addEventListener("click", () =>
+        handleSearchSourceChange("youtube")
+      );
+    }
+    if (els.searchSourceSoundcloud) {
+      els.searchSourceSoundcloud.addEventListener("click", () =>
+        handleSearchSourceChange("soundcloud")
+      );
+    }
+    if (els.searchPanelClose) {
+      els.searchPanelClose.addEventListener("click", closeSearchPanel);
+    }
     els.modalCloseBtn.addEventListener("click", closeNewDownloadModal);
     els.modalConfigBtn.addEventListener("click", () => {
       closeNewDownloadModal();
@@ -1307,6 +1333,309 @@
     }
   }
 
+  function formatSearchDuration(value) {
+    const seconds = Number(value);
+    if (!Number.isFinite(seconds) || seconds <= 0) {
+      return "";
+    }
+    const total = Math.round(seconds);
+    const hours = Math.floor(total / 3600);
+    const minutes = Math.floor((total % 3600) / 60);
+    const remaining = total % 60;
+    if (hours > 0) {
+      return (
+        hours +
+        ":" +
+        String(minutes).padStart(2, "0") +
+        ":" +
+        String(remaining).padStart(2, "0")
+      );
+    }
+    return minutes + ":" + String(remaining).padStart(2, "0");
+  }
+
+  function updateSearchSourceButtons() {
+    for (const [button, source] of [
+      [els.searchSourceYoutube, "youtube"],
+      [els.searchSourceSoundcloud, "soundcloud"],
+    ]) {
+      if (!button) {
+        continue;
+      }
+      const active = state.searchSource === source;
+      button.classList.toggle("is-active", active);
+      button.setAttribute("aria-pressed", active ? "true" : "false");
+    }
+  }
+
+  function clearSearchResultsDom() {
+    if (!els.searchResults) {
+      return;
+    }
+    releaseThumbnailsIn(els.searchResults);
+    els.searchResults.replaceChildren();
+  }
+
+  function renderSearchPanel() {
+    if (!els.searchPanel) {
+      return;
+    }
+    els.searchPanel.hidden = !state.searchOpen;
+    if (!state.searchOpen) {
+      return;
+    }
+    updateSearchSourceButtons();
+    if (els.searchStatus) {
+      let statusText = "";
+      let statusState = "";
+      if (state.searchLoading) {
+        statusText = t("search.loading", { query: state.searchQuery });
+        statusState = "loading";
+      } else if (state.searchError) {
+        statusText = state.searchError;
+        statusState = "error";
+      } else if (state.searchResults.length === 0 && state.searchQuery.trim()) {
+        statusText = t("search.empty", { query: state.searchQuery });
+        statusState = "empty";
+      }
+      els.searchStatus.hidden = !statusText;
+      setText(els.searchStatus, statusText);
+      els.searchStatus.dataset.state = statusState;
+    }
+    if (state.searchLoading || state.searchError || state.searchResults.length === 0) {
+      clearSearchResultsDom();
+      return;
+    }
+    renderSearchResults();
+  }
+
+  function renderSearchResults() {
+    if (!els.searchResults) {
+      return;
+    }
+    clearSearchResultsDom();
+    for (const item of state.searchResults) {
+      if (!item || typeof item !== "object") {
+        continue;
+      }
+      const row = makeElement("article", "search-result-item");
+      const thumbWrap = makeElement("div", "search-result-thumb");
+      if (els.thumbFallbackTemplate && els.thumbFallbackTemplate.content) {
+        thumbWrap.appendChild(els.thumbFallbackTemplate.content.cloneNode(true));
+      }
+      const thumb = makeElement("img", "item-thumb");
+      thumb.alt = "";
+      thumb.loading = "lazy";
+      thumb.decoding = "async";
+      thumb.hidden = true;
+      thumbWrap.appendChild(thumb);
+      row.appendChild(thumbWrap);
+
+      const main = makeElement("div", "search-result-main");
+      const titleText =
+        typeof item.title === "string" && item.title.trim()
+          ? item.title.trim()
+          : typeof item.id === "string"
+            ? item.id
+            : "";
+      const title = makeElement("p", "search-result-title", titleText);
+      title.title = titleText;
+      main.appendChild(title);
+      const uploader =
+        typeof item.uploader === "string" && item.uploader.trim()
+          ? item.uploader.trim()
+          : t("search.noUploader");
+      const duration = formatSearchDuration(
+        item.duration_secs !== undefined ? item.duration_secs : item.durationSecs
+      );
+      const meta = makeElement(
+        "p",
+        "search-result-meta",
+        duration ? uploader + " · " + duration : uploader
+      );
+      main.appendChild(meta);
+      row.appendChild(main);
+
+      const actions = makeElement("div", "search-result-actions");
+      const audioBtn = makeElement(
+        "button",
+        "btn btn-primary btn-tiny",
+        t("search.audioAction")
+      );
+      audioBtn.type = "button";
+      audioBtn.addEventListener("click", () => {
+        void handleSearchResultAction("audio", item, audioBtn);
+      });
+      const videoBtn = makeElement(
+        "button",
+        "btn btn-glass btn-tiny",
+        t("search.videoAction")
+      );
+      videoBtn.type = "button";
+      videoBtn.addEventListener("click", () => {
+        void handleSearchResultAction("video", item, videoBtn);
+      });
+      const grabberBtn = makeElement(
+        "button",
+        "btn btn-ghost btn-tiny",
+        t("search.grabberAction")
+      );
+      grabberBtn.type = "button";
+      grabberBtn.addEventListener("click", () => {
+        void handleSearchResultAction("grabber", item, grabberBtn);
+      });
+      actions.append(audioBtn, videoBtn, grabberBtn);
+      row.appendChild(actions);
+      els.searchResults.appendChild(row);
+
+      const thumbnailUrl =
+        typeof item.thumbnail_url === "string"
+          ? item.thumbnail_url
+          : typeof item.thumbnailUrl === "string"
+            ? item.thumbnailUrl
+            : "";
+      applyThumbnail(thumb, thumbnailUrl);
+    }
+  }
+
+  async function handleSearchResultAction(kind, item, button) {
+    const url =
+      typeof item.webpage_url === "string"
+        ? item.webpage_url.trim()
+        : typeof item.webpageUrl === "string"
+          ? item.webpageUrl.trim()
+          : "";
+    if (!url) {
+      return;
+    }
+    if (button) {
+      button.disabled = true;
+    }
+    const title = typeof item.title === "string" && item.title.trim() ? item.title.trim() : url;
+    try {
+      if (kind === "audio") {
+        await invoke("enqueue_url", {
+          url,
+          quality: "audio",
+          audioFormat: state.config.audioFormat || "mp3",
+          audioQuality: state.config.audioQuality || "best",
+          embedMetadata: state.config.embedMetadata !== false,
+          embedThumbnail: state.config.embedThumbnail !== false,
+        });
+        showToast(t("search.addedAudio", { title }), "success");
+      } else if (kind === "video") {
+        await invoke("enqueue_url", {
+          url,
+          quality: "best",
+          audioFormat: null,
+          audioQuality: null,
+          embedMetadata: null,
+          embedThumbnail: null,
+        });
+        showToast(t("search.addedVideo", { title }), "success");
+      } else if (kind === "grabber") {
+        const result = await invoke("capture_urls", {
+          text: url,
+          quality: null,
+          audioFormat: null,
+          audioQuality: null,
+          embedMetadata: null,
+          embedThumbnail: null,
+        });
+        const packages = Number(result && result.packages) || 0;
+        if (packages <= 0) {
+          throw new Error(t("search.actionError"));
+        }
+        showToast(t("search.addedGrabber", { title }), "success");
+      }
+    } catch (error) {
+      showToast(normalizeError(error) || t("search.actionError"), "error");
+    } finally {
+      if (button) {
+        button.disabled = false;
+      }
+    }
+  }
+
+  async function performSearch(rawQuery) {
+    const query = String(rawQuery || "").trim();
+    if (!query) {
+      showToast(t("errors.searchQueryRequired"), "info");
+      return;
+    }
+    const sequence = ++state.searchSeq;
+    state.searchOpen = true;
+    state.searchQuery = query;
+    state.searchLoading = true;
+    state.searchError = "";
+    state.searchResults = [];
+    renderSearchPanel();
+    try {
+      const results = await invoke("search_media", {
+        source: state.searchSource,
+        query,
+        limit: 10,
+      });
+      if (sequence !== state.searchSeq) {
+        return;
+      }
+      state.searchLoading = false;
+      state.searchResults = Array.isArray(results) ? results : [];
+      renderSearchPanel();
+    } catch (error) {
+      if (sequence !== state.searchSeq) {
+        return;
+      }
+      const raw =
+        typeof error === "string"
+          ? error
+          : error && typeof error.message === "string"
+            ? error.message
+            : "";
+      if (raw.includes("ERR_SEARCH_CANCELLED")) {
+        return;
+      }
+      state.searchLoading = false;
+      state.searchError = normalizeError(error) || t("search.error");
+      state.searchResults = [];
+      renderSearchPanel();
+    }
+  }
+
+  function handleSearchSourceChange(source) {
+    if (source !== "youtube" && source !== "soundcloud") {
+      return;
+    }
+    if (state.searchSource === source) {
+      updateSearchSourceButtons();
+      return;
+    }
+    state.searchSource = source;
+    updateSearchSourceButtons();
+    if (state.searchOpen && state.searchQuery.trim()) {
+      void performSearch(state.searchQuery);
+    }
+  }
+
+  function closeSearchPanel() {
+    state.searchOpen = false;
+    state.searchSeq += 1;
+    state.searchLoading = false;
+    state.searchError = "";
+    state.searchResults = [];
+    state.searchQuery = "";
+    clearSearchResultsDom();
+    if (els.searchStatus) {
+      els.searchStatus.hidden = true;
+      setText(els.searchStatus, "");
+      els.searchStatus.dataset.state = "";
+    }
+    if (els.searchPanel) {
+      els.searchPanel.hidden = true;
+    }
+    updateSearchSourceButtons();
+  }
+
   function handleOmnibarSubmit(event) {
     if (event) {
       event.preventDefault();
@@ -1323,6 +1652,14 @@
       showToast(t("omnibar.emptyToast"), "info");
       els.omnibarInput.focus();
       return;
+    }
+
+    if (!/^https?:\/\//i.test(rawValue)) {
+      void performSearch(rawValue);
+      return;
+    }
+    if (state.searchOpen) {
+      closeSearchPanel();
     }
 
     const target = state.omnibarTarget === "downloads" ? "downloads" : "grabber";
@@ -1428,6 +1765,11 @@
       if (els.deleteModal && !els.deleteModal.hidden) {
         event.preventDefault();
         closeDeleteModal();
+        return;
+      }
+      if (state.searchOpen) {
+        event.preventDefault();
+        closeSearchPanel();
         return;
       }
       if (isModalOpen()) {
@@ -3242,6 +3584,9 @@
     updateAddButton();
     updateLinkGrabberUi();
     updateModalContext();
+    if (state.searchOpen) {
+      renderSearchPanel();
+    }
     updateLogMeta();
     if (state.detectedPlatform) {
       setPlatformBadge(state.detectedPlatform, "detected");
@@ -6016,6 +6361,15 @@
     const message = typeof raw === "string" ? raw.trim() : "";
     if (!message) {
       return fallback;
+    }
+    if (message.includes("ERR_SEARCH_QUERY")) {
+      return t("errors.searchQueryRequired");
+    }
+    if (message.includes("ERR_SEARCH_SOURCE")) {
+      return t("errors.searchSourceInvalid");
+    }
+    if (message.includes("ERR_SEARCH_FAILED")) {
+      return t("errors.searchFailed");
     }
     if (message.includes("ERR_DRM_UNSUPPORTED")) {
       return t("errors.drmUnsupported");

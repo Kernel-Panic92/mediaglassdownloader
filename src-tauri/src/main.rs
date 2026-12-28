@@ -36,7 +36,7 @@ use crate::core::thumbnails::ThumbnailCache;
 use crate::models::{
     default_audio_format, default_audio_quality, normalize_window_size, now_unix_secs,
     validate_audio_format, validate_audio_quality, AppConfig, ClipboardAutoEnqueueEvent,
-    ClipboardUrlEvent, DownloadTask, TaskStatus, WindowVisibilityEvent, XSession,
+    ClipboardUrlEvent, DownloadTask, SearchResultItem, TaskStatus, WindowVisibilityEvent, XSession,
     EVENT_CLIPBOARD_URL_DETECTED, EVENT_CONFIG_UPDATED, EVENT_QUEUE_CONTROL_UPDATED,
     EVENT_WINDOW_VISIBILITY_CHANGED,
 };
@@ -96,6 +96,7 @@ struct AppState {
     window_save_pending: AtomicBool,
     window_save_scheduled: AtomicBool,
     tray_menu_items: StdMutex<Option<TrayMenuItems>>,
+    search_cancel: StdMutex<Option<oneshot::Sender<()>>>,
 }
 
 impl Drop for AppState {
@@ -2962,6 +2963,34 @@ async fn update_yt_dlp(app: AppHandle) -> Result<String, String> {
 }
 
 #[tauri::command]
+async fn search_media(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source: String,
+    query: String,
+    limit: Option<u8>,
+) -> Result<Vec<SearchResultItem>, String> {
+    crate::providers::ytdlp::build_search_args(&source, &query, limit)?;
+    let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+    {
+        let mut guard = state
+            .search_cancel
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(cancel_tx);
+    }
+    crate::providers::ytdlp::search_media_with_timeout(
+        &app,
+        &source,
+        &query,
+        limit,
+        crate::providers::ytdlp::SEARCH_TIMEOUT,
+        Some(cancel_rx),
+    )
+    .await
+}
+
+#[tauri::command]
 fn validate_audio_config(audio_format: String, audio_quality: String) -> Result<(), String> {
     validate_audio_format(&audio_format)?;
     validate_audio_quality(&audio_quality)?;
@@ -3485,6 +3514,7 @@ fn main() {
                 window_save_pending: AtomicBool::new(false),
                 window_save_scheduled: AtomicBool::new(false),
                 tray_menu_items: StdMutex::new(None),
+                search_cancel: StdMutex::new(None),
             });
 
             setup_system_tray(app, startup_clipboard, &config.language)?;
@@ -3583,6 +3613,7 @@ fn main() {
             get_yt_dlp_version,
             validate_audio_config,
             get_ffmpeg_status,
+            search_media,
             get_thumbnail_data,
             clear_thumbnail_cache,
             open_pixiv_login_in_browser,
