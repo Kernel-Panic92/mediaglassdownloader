@@ -2300,6 +2300,26 @@ async fn remove_linkgrabber_package(
 }
 
 #[tauri::command]
+async fn remove_linkgrabber_packages(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    package_ids: Vec<String>,
+) -> Result<usize, String> {
+    let removed = state.linkgrabber.remove_packages(&package_ids).await?;
+    let packages = state.linkgrabber.snapshot().await;
+    emit_linkgrabber_updated(&app, &packages);
+    if removed > 0 {
+        emit_log(
+            &app,
+            "info",
+            format!("{removed} paquete(s) eliminados del Capturador."),
+            None,
+        );
+    }
+    Ok(removed)
+}
+
+#[tauri::command]
 async fn remove_linkgrabber_task(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -2357,6 +2377,55 @@ async fn start_linkgrabber_package(
         "info",
         format!(
             "Paquete iniciado: {package_title} ({} archivos).",
+            added.len()
+        ),
+        None,
+    );
+    Ok(added.len())
+}
+
+#[tauri::command]
+async fn start_linkgrabber_packages(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    package_ids: Vec<String>,
+) -> Result<usize, String> {
+    if package_ids.is_empty() {
+        return Ok(0);
+    }
+    let packages = state.linkgrabber.take_packages(&package_ids).await?;
+    if packages.is_empty() {
+        return Ok(0);
+    }
+    let package_count = packages.len();
+    let mut all_tasks = Vec::new();
+    for package in &packages {
+        all_tasks.extend(package.tasks.iter().cloned());
+    }
+    let added = match state.queue.add_tasks(all_tasks).await {
+        Ok(added) => added,
+        Err(error) => {
+            for package in packages {
+                let _ = state.linkgrabber.add_package(package).await;
+            }
+            emit_log(
+                &app,
+                "error",
+                format!("No se pudieron mover los paquetes seleccionados a Descargas: {error}"),
+                None,
+            );
+            return Err(error);
+        }
+    };
+    let queue_snapshot = state.queue.snapshot().await;
+    queue_queue_snapshot(&app, queue_snapshot);
+    let remaining = state.linkgrabber.snapshot().await;
+    emit_linkgrabber_updated(&app, &remaining);
+    emit_log(
+        &app,
+        "info",
+        format!(
+            "{package_count} paquete(s) iniciados: {} archivos movidos a Descargas.",
             added.len()
         ),
         None,
@@ -4104,9 +4173,11 @@ fn main() {
             capture_urls,
             update_linkgrabber_package,
             remove_linkgrabber_package,
+            remove_linkgrabber_packages,
             remove_linkgrabber_task,
             clear_linkgrabber,
             start_linkgrabber_package,
+            start_linkgrabber_packages,
             start_all_linkgrabber,
             pause_queue,
             resume_queue,

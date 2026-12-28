@@ -101,6 +101,9 @@
     tasks: [],
     linkPackages: [],
     grabberExpanded: new Set(),
+    grabberSelectedIds: new Set(),
+    grabberSelectionAnchor: null,
+    grabberBatchBusy: false,
     groups: [],
     groupIndex: new Map(),
     taskIndex: new Map(),
@@ -287,6 +290,12 @@
       "grabber-page-info",
       "grabber-empty",
       "grabber-start-all-btn",
+      "grabber-select-all-checkbox",
+      "grabber-batch-bar",
+      "grabber-batch-count",
+      "grabber-start-selected-btn",
+      "grabber-remove-selected-btn",
+      "grabber-clear-selection-btn",
       "grabber-clear-btn",
       "empty-state",
       "empty-title",
@@ -959,6 +968,9 @@
     state.tasks = Array.isArray(snapshot.tasks) ? snapshot.tasks.filter(isTaskLike) : [];
     state.linkPackages = Array.isArray(snapshot.linkPackages) ? snapshot.linkPackages : [];
     state.grabberExpanded.clear();
+    state.grabberSelectedIds.clear();
+    state.grabberSelectionAnchor = null;
+    state.grabberBatchBusy = false;
     state.control = normalizeControl(snapshot.control);
     state.pixivLoggingIn = false;
     state.pixivLoginSaving = false;
@@ -1101,6 +1113,22 @@
     els.sendToGrabberBtn.addEventListener("click", handleSendToGrabber);
     els.grabberStartAllBtn.addEventListener("click", handleStartAllGrabber);
     els.grabberClearBtn.addEventListener("click", handleClearGrabber);
+    if (els.grabberSelectAllCheckbox) {
+      els.grabberSelectAllCheckbox.addEventListener("change", handleGrabberSelectAllChange);
+    }
+    if (els.grabberStartSelectedBtn) {
+      els.grabberStartSelectedBtn.addEventListener("click", () => {
+        void handleStartSelectedGrabber();
+      });
+    }
+    if (els.grabberRemoveSelectedBtn) {
+      els.grabberRemoveSelectedBtn.addEventListener("click", () => {
+        void handleRemoveSelectedGrabber();
+      });
+    }
+    if (els.grabberClearSelectionBtn) {
+      els.grabberClearSelectionBtn.addEventListener("click", clearGrabberSelection);
+    }
     els.aboutCheckUpdatesBtn.addEventListener("click", handleCheckUpdates);
     if (els.aboutChannelStable) {
       els.aboutChannelStable.addEventListener("click", () =>
@@ -2811,6 +2839,14 @@
         state.grabberExpanded.delete(id);
       }
     }
+    for (const id of Array.from(state.grabberSelectedIds)) {
+      if (!validIds.has(id)) {
+        state.grabberSelectedIds.delete(id);
+      }
+    }
+    if (state.grabberSelectionAnchor && !validIds.has(state.grabberSelectionAnchor)) {
+      state.grabberSelectionAnchor = null;
+    }
     updateLinkGrabberUi();
   }
 
@@ -2838,6 +2874,181 @@
       els.grabberClearBtn.disabled = state.linkPackages.length === 0;
     }
     renderLinkGrabberList();
+    updateGrabberSelectionUi();
+  }
+
+  function updateGrabberSelectionUi() {
+    const validIds = new Set(state.linkPackages.map((item) => item.id));
+    for (const id of Array.from(state.grabberSelectedIds)) {
+      if (!validIds.has(id)) {
+        state.grabberSelectedIds.delete(id);
+      }
+    }
+    if (state.grabberSelectionAnchor && !validIds.has(state.grabberSelectionAnchor)) {
+      state.grabberSelectionAnchor = null;
+    }
+    if (els.grabberList) {
+      for (const card of els.grabberList.querySelectorAll(".grabber-package")) {
+        const packageId = card.dataset.packageId || "";
+        const selected = state.grabberSelectedIds.has(packageId);
+        card.classList.toggle("is-selected", selected);
+        const checkbox = card.querySelector(".grabber-package-checkbox");
+        if (checkbox && checkbox.checked !== selected) {
+          checkbox.checked = selected;
+        }
+      }
+    }
+    const total = state.linkPackages.length;
+    const count = state.grabberSelectedIds.size;
+    if (els.grabberSelectAllCheckbox) {
+      els.grabberSelectAllCheckbox.disabled = total === 0 || state.grabberBatchBusy;
+      els.grabberSelectAllCheckbox.checked = total > 0 && count === total;
+      els.grabberSelectAllCheckbox.indeterminate = count > 0 && count < total;
+    }
+    if (els.grabberBatchBar) {
+      setHidden(els.grabberBatchBar, count === 0);
+      if (count > 0) {
+        setText(
+          els.grabberBatchCount,
+          count === 1
+            ? t("linkgrabber.selectedOne")
+            : t("linkgrabber.selectedMany", { count })
+        );
+        setText(els.grabberStartSelectedBtn, t("linkgrabber.startSelected", { count }));
+        setText(els.grabberRemoveSelectedBtn, t("linkgrabber.removeSelected", { count }));
+        if (els.grabberStartSelectedBtn) {
+          els.grabberStartSelectedBtn.disabled = state.grabberBatchBusy;
+        }
+        if (els.grabberRemoveSelectedBtn) {
+          els.grabberRemoveSelectedBtn.disabled = state.grabberBatchBusy;
+        }
+        if (els.grabberClearSelectionBtn) {
+          els.grabberClearSelectionBtn.disabled = state.grabberBatchBusy;
+        }
+      }
+    }
+  }
+
+  function handleGrabberPackageSelectionClick(packageId, checked, shiftKey) {
+    const ids = state.linkPackages.map((item) => item.id);
+    const anchor = state.grabberSelectionAnchor;
+    if (shiftKey && anchor && anchor !== packageId) {
+      const from = ids.indexOf(anchor);
+      const to = ids.indexOf(packageId);
+      if (from !== -1 && to !== -1) {
+        const start = Math.min(from, to);
+        const end = Math.max(from, to);
+        for (let index = start; index <= end; index += 1) {
+          if (checked) {
+            state.grabberSelectedIds.add(ids[index]);
+          } else {
+            state.grabberSelectedIds.delete(ids[index]);
+          }
+        }
+      }
+    } else if (checked) {
+      state.grabberSelectedIds.add(packageId);
+    } else {
+      state.grabberSelectedIds.delete(packageId);
+    }
+    state.grabberSelectionAnchor = packageId;
+    updateGrabberSelectionUi();
+  }
+
+  function handleGrabberSelectAllChange() {
+    const checked = Boolean(els.grabberSelectAllCheckbox && els.grabberSelectAllCheckbox.checked);
+    state.grabberSelectedIds.clear();
+    if (checked) {
+      for (const pkg of state.linkPackages) {
+        state.grabberSelectedIds.add(pkg.id);
+      }
+    }
+    state.grabberSelectionAnchor = null;
+    updateGrabberSelectionUi();
+  }
+
+  function clearGrabberSelection() {
+    state.grabberSelectedIds.clear();
+    state.grabberSelectionAnchor = null;
+    updateGrabberSelectionUi();
+  }
+
+  async function handleStartSelectedGrabber() {
+    if (state.grabberBatchBusy) {
+      return;
+    }
+    const ids = Array.from(state.grabberSelectedIds).filter((id) =>
+      state.linkPackages.some((pkg) => pkg.id === id)
+    );
+    if (ids.length === 0) {
+      return;
+    }
+    state.grabberBatchBusy = true;
+    updateGrabberSelectionUi();
+    try {
+      const moved = await invoke("start_linkgrabber_packages", { packageIds: ids });
+      const count = Number(moved) || 0;
+      state.grabberSelectedIds.clear();
+      state.grabberSelectionAnchor = null;
+      if (count > 0) {
+        const selectedSet = new Set(ids);
+        applyLinkGrabberPackages(
+          state.linkPackages.filter((pkg) => !selectedSet.has(pkg.id))
+        );
+        showView("downloads");
+      }
+      showToast(
+        count > 0
+          ? count === 1
+            ? t("toast.grabberMovedOne")
+            : t("toast.grabberMovedMany", { count })
+          : t("toast.grabberEmpty"),
+        count > 0 ? "success" : "info"
+      );
+    } catch (error) {
+      showToast(normalizeError(error), "error");
+    } finally {
+      state.grabberBatchBusy = false;
+      updateGrabberSelectionUi();
+    }
+  }
+
+  async function handleRemoveSelectedGrabber() {
+    if (state.grabberBatchBusy) {
+      return;
+    }
+    const ids = Array.from(state.grabberSelectedIds).filter((id) =>
+      state.linkPackages.some((pkg) => pkg.id === id)
+    );
+    if (ids.length === 0) {
+      return;
+    }
+    state.grabberBatchBusy = true;
+    updateGrabberSelectionUi();
+    try {
+      const removed = Number(await invoke("remove_linkgrabber_packages", { packageIds: ids })) || 0;
+      state.grabberSelectedIds.clear();
+      state.grabberSelectionAnchor = null;
+      if (removed > 0) {
+        const selectedSet = new Set(ids);
+        applyLinkGrabberPackages(
+          state.linkPackages.filter((pkg) => !selectedSet.has(pkg.id))
+        );
+      }
+      showToast(
+        removed === 1
+          ? t("toast.grabberSelectedRemovedOne")
+          : removed > 1
+            ? t("toast.grabberSelectedRemovedMany", { count: removed })
+            : t("toast.grabberEmpty"),
+        removed > 0 ? "success" : "info"
+      );
+    } catch (error) {
+      showToast(normalizeError(error), "error");
+    } finally {
+      state.grabberBatchBusy = false;
+      updateGrabberSelectionUi();
+    }
   }
 
   async function handleStartGrabberPackage(packageId) {
@@ -3015,8 +3226,28 @@
     const expanded = state.grabberExpanded.has(pkg.id);
     const card = makeElement("article", "grabber-package glass");
     card.dataset.packageId = pkg.id;
+    if (state.grabberSelectedIds.has(pkg.id)) {
+      card.classList.add("is-selected");
+    }
 
     const head = makeElement("div", "grabber-package-head");
+    const selectLabel = makeElement("label", "select-check grabber-select");
+    selectLabel.title = t("linkgrabber.selectPackageTitle");
+    const selectCheckbox = makeElement("input", "grabber-package-checkbox");
+    selectCheckbox.type = "checkbox";
+    selectCheckbox.checked = state.grabberSelectedIds.has(pkg.id);
+    selectCheckbox.setAttribute(
+      "aria-label",
+      t("linkgrabber.selectPackageAria", {
+        title: typeof pkg.title === "string" && pkg.title.trim() ? pkg.title.trim() : pkg.id,
+      })
+    );
+    selectCheckbox.addEventListener("click", (event) => {
+      event.stopPropagation();
+      handleGrabberPackageSelectionClick(pkg.id, selectCheckbox.checked, event.shiftKey);
+    });
+    selectLabel.appendChild(selectCheckbox);
+    head.appendChild(selectLabel);
     const thumbWrap = makeElement("div", "grabber-package-thumb task-icon");
     if (els.thumbFallbackTemplate && els.thumbFallbackTemplate.content) {
       thumbWrap.appendChild(els.thumbFallbackTemplate.content.cloneNode(true));

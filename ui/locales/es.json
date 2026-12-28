@@ -327,7 +327,16 @@
     "qualityAudio": "Solo audio / Música",
     "tasksTruncated": "Mostrando {shown} de {total} archivos",
     "audioFormatAria": "Formato de audio del paquete",
-    "audioQualityAria": "Calidad de audio del paquete"
+    "audioQualityAria": "Calidad de audio del paquete",
+    "selectAll": "Seleccionar todos",
+    "selectPackageAria": "Seleccionar paquete {title}",
+    "selectPackageTitle": "Seleccionar paquete",
+    "selectedOne": "1 paquete seleccionado",
+    "selectedMany": "{count} paquetes seleccionados",
+    "startSelected": "Iniciar seleccionados ({count})",
+    "removeSelected": "Eliminar seleccionados ({count})",
+    "clearSelection": "Limpiar selección",
+    "batchRegionAria": "Acciones para los paquetes seleccionados"
   },
   "accounts": {
     "pixivName": "Pixiv",
@@ -578,7 +587,9 @@
     "filterEmptySearchTitle": "Sin resultados para la búsqueda",
     "thumbnailCacheCleared": "Caché de miniaturas limpiada ({count} archivos).",
     "updateChannelChanged": "Canal de actualizaciones cambiado a {channel}.",
-    "updateChannelError": "No se pudo cambiar el canal de actualizaciones."
+    "updateChannelError": "No se pudo cambiar el canal de actualizaciones.",
+    "grabberSelectedRemovedOne": "Paquete seleccionado eliminado.",
+    "grabberSelectedRemovedMany": "{count} paquetes seleccionados eliminados."
   },
   "errors": {
     "unsupportedUrl": "Este sitio o carpeta compartida aún no está soportado. Comprueba que el enlace sea público o intenta con un archivo directo.",
