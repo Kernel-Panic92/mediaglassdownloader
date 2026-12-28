@@ -3098,7 +3098,7 @@ body {
 
 @media (max-width: 940px) {
   .app-shell {
-    grid-template-columns: 76px minmax(0, 1fr);
+    grid-template-columns: 68px minmax(0, 1fr);
   }
 
   .sidebar {
@@ -5323,7 +5323,7 @@ body {
 /* ---------- Shell, sidebar minimalista y Omnibar ---------- */
 
 .app-shell {
-  grid-template-columns: 216px minmax(0, 1fr);
+  grid-template-columns: 220px minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr) 34px;
   background: transparent;
 }
@@ -8413,5 +8413,82 @@ body:has(#mini-player:not([hidden])):has(#batch-bar:not([hidden])) .toast-stack 
     width: 100%;
     transform: none;
     opacity: 0.55;
+  }
+}
+
+
+/* ---------- Sidebar compacta real (≤ 940 px): columna de 68 px centrada ---------- */
+@media (max-width: 940px) {
+  .app-shell {
+    grid-template-columns: 68px minmax(0, 1fr);
+  }
+
+  .sidebar {
+    align-items: center;
+    gap: 12px;
+    padding: 14px 8px 10px;
+  }
+
+  .sidebar .brand {
+    width: 100%;
+    justify-content: center;
+    padding: 0;
+    gap: 0;
+  }
+
+  .sidebar .brand-copy,
+  .sidebar .sidebar-label,
+  .sidebar .new-download-kbd,
+  .sidebar .nav-label,
+  .sidebar .sidebar-version,
+  .sidebar .nav-badge {
+    display: none;
+  }
+
+  .new-download-btn {
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    margin: 0 auto;
+    justify-content: center;
+  }
+
+  .new-download-btn .btn-icon {
+    width: 20px;
+    height: 20px;
+  }
+
+  .sidebar-nav,
+  .sidebar-nav-bottom {
+    width: 100%;
+    align-items: center;
+  }
+
+  .nav-item {
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    gap: 0;
+    justify-content: center;
+  }
+
+  .nav-item > svg {
+    width: 19px;
+    height: 19px;
+  }
+
+  .nav-dot {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    width: 6px;
+    height: 6px;
+    box-shadow: none;
+  }
+
+  .sidebar-foot {
+    width: 100%;
+    padding: 0;
+    text-align: center;
   }
 }

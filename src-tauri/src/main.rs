@@ -1778,6 +1778,31 @@ fn resolution_subject(url: &str) -> String {
         .path_segments()
         .map(|segments| segments.filter(|segment| !segment.is_empty()).collect())
         .unwrap_or_default();
+    let is_pixiv_host = parsed.host_str().is_some_and(|host| {
+        let host = host.to_ascii_lowercase();
+        host == "pixiv.net" || host.ends_with(".pixiv.net")
+    });
+    if is_pixiv_host {
+        let users_index = if segments
+            .first()
+            .is_some_and(|segment| segment.eq_ignore_ascii_case("en"))
+        {
+            1
+        } else {
+            0
+        };
+        if segments
+            .get(users_index)
+            .is_some_and(|segment| segment.eq_ignore_ascii_case("users"))
+        {
+            if let Some(profile_id) = segments
+                .get(users_index + 1)
+                .filter(|segment| segment.chars().all(|character| character.is_ascii_digit()))
+            {
+                return format!("Pixiv #{profile_id}");
+            }
+        }
+    }
     if let Some(handle) = segments.iter().find(|segment| segment.starts_with('@')) {
         return short_resolution_label(handle);
     }
@@ -4807,5 +4832,29 @@ mod tests {
         assert!(label.ends_with('…'));
         assert_eq!(label.chars().count(), 29);
         assert_eq!(resolution_subject("   "), "URL");
+    }
+
+    #[test]
+    fn resolution_subject_shows_pixiv_profile_id() {
+        assert_eq!(
+            resolution_subject("https://www.pixiv.net/users/12345678"),
+            "Pixiv #12345678"
+        );
+        assert_eq!(
+            resolution_subject("https://www.pixiv.net/en/users/987654"),
+            "Pixiv #987654"
+        );
+        assert_eq!(
+            resolution_subject("https://pixiv.net/en/users/555/illustrations?foo=1"),
+            "Pixiv #555"
+        );
+        assert_eq!(
+            resolution_subject("https://example.test/users/12345678"),
+            "users"
+        );
+        assert_eq!(
+            resolution_subject("https://www.pixiv.net/artworks/12345678"),
+            "artworks"
+        );
     }
 }
