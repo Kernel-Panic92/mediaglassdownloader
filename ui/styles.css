@@ -7676,3 +7676,185 @@ html.is-ui-suspended *::after {
   outline: 2px solid var(--accent-strong);
   outline-offset: 2px;
 }
+
+
+/* ==========================================================================
+   Pulido UI: jerarquía de Descargas y popover de búsqueda (basado en beta.1)
+   ========================================================================== */
+
+:root {
+  --group-panel-bg: rgba(0, 0, 0, 0.028);
+  --group-panel-bg-hover: rgba(0, 0, 0, 0.045);
+  --tree-guide: rgba(0, 122, 255, 0.3);
+  --search-panel-bg: rgba(250, 251, 255, 0.97);
+  --search-panel-border: rgba(0, 0, 0, 0.14);
+  --search-panel-shadow: 0 18px 54px rgba(15, 23, 42, 0.24),
+    0 2px 8px rgba(0, 0, 0, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.86);
+}
+
+:root[data-theme="dark"] {
+  --group-panel-bg: rgba(255, 255, 255, 0.045);
+  --group-panel-bg-hover: rgba(255, 255, 255, 0.07);
+  --tree-guide: rgba(100, 168, 255, 0.38);
+  --search-panel-bg: rgba(18, 21, 30, 0.97);
+  --search-panel-border: rgba(255, 255, 255, 0.16);
+  --search-panel-shadow: 0 22px 64px rgba(0, 0, 0, 0.62),
+    0 2px 10px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+/* ---------- Jerarquía de Descargas ---------- */
+
+.group-list {
+  gap: 8px;
+}
+
+/* Lotes reales (2+ archivos): panel sutil + badge/conteo + jerarquía de árbol. */
+.group-card:not(.is-single) {
+  padding: 11px 12px 10px;
+  border-radius: 15px;
+  border: 1px solid var(--chip-border);
+  background: var(--group-panel-bg);
+  box-shadow: inset 0 1px 0 var(--specular);
+}
+
+.group-card:not(.is-single):hover,
+.group-card:not(.is-single).is-selected {
+  background: var(--group-panel-bg-hover);
+}
+
+.group-card:not(.is-single).is-selected {
+  border-color: var(--chip-border-strong);
+}
+
+.group-file-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--chip-border);
+  background: var(--chip-bg);
+  color: var(--text-soft);
+  font-size: 10.5px;
+  font-weight: 650;
+  line-height: 1;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.group-card:not(.is-single) .group-task-list {
+  margin: 9px 0 0 10px;
+  padding: 1px 0 1px 14px;
+  border-left: 2px solid var(--tree-guide);
+}
+
+.group-card:not(.is-single) .task-item {
+  padding: 9px 3px;
+}
+
+/* Lotes de un solo archivo: fila limpia sin cabecera duplicada. */
+.group-card.is-single {
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 13px;
+  background: transparent;
+  box-shadow: none;
+}
+
+.group-card.is-single:hover {
+  background: var(--task-bg-hover);
+}
+
+.group-card.is-single.is-selected {
+  background: var(--accent-soft);
+  border-color: transparent;
+}
+
+.group-card.is-single > .group-head,
+.group-card.is-single > .group-progress-row {
+  display: none;
+}
+
+.group-card.is-single .group-task-list {
+  margin: 0;
+  padding: 0;
+  border-left: 0;
+}
+
+.group-card.is-single .task-item {
+  grid-template-columns: 22px 40px minmax(0, 1fr) auto;
+  padding: 10px 10px;
+  border-top: 0;
+  border-radius: 13px;
+  background: transparent;
+}
+
+.group-card.is-single .task-item:hover,
+.group-card.is-single .task-item.is-selected {
+  background: transparent;
+  border-top-color: transparent;
+}
+
+.task-action-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.task-folder-btn {
+  height: 25px;
+  padding: 0 7px;
+  gap: 4px;
+  border-radius: 7px;
+  font-size: 10.5px;
+  color: var(--text-soft);
+}
+
+.task-folder-btn .btn-icon {
+  width: 13px;
+  height: 13px;
+}
+
+/* En filas aplanadas las acciones se leen como botones completos. */
+.group-card.is-single .task-remove-btn {
+  width: auto;
+  height: 25px;
+  padding: 0 7px;
+  gap: 4px;
+  opacity: 1;
+  font-size: 10.5px;
+  color: var(--text-soft);
+}
+
+.group-card.is-single .task-remove-btn .task-remove-label {
+  position: static;
+  width: auto;
+  height: auto;
+  padding: 0;
+  margin: 0;
+  overflow: visible;
+  clip: auto;
+  white-space: nowrap;
+}
+
+.group-card.is-single .task-remove-btn:hover:not(:disabled) {
+  color: var(--danger);
+  background: var(--danger-soft);
+  border-color: transparent;
+}
+
+/* ---------- Popover del buscador integrado: opaco, elevado y legible ---------- */
+
+.search-panel,
+.search-panel.glass {
+  background: var(--search-panel-bg);
+  border: 1px solid var(--search-panel-border);
+  box-shadow: var(--search-panel-shadow);
+  -webkit-backdrop-filter: blur(18px) saturate(150%);
+  backdrop-filter: blur(18px) saturate(150%);
+  z-index: 70;
+}
