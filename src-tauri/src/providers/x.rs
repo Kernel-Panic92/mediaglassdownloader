@@ -216,6 +216,34 @@ fn ensure_orig_photo_url(raw: &str) -> String {
     parsed.to_string()
 }
 
+/// Deriva una variante pequeña de la URL de foto de X para usarla como miniatura.
+fn ensure_thumbnail_photo_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Ok(mut parsed) = Url::parse(trimmed) else {
+        return trimmed.to_string();
+    };
+    let is_pbs = parsed
+        .host_str()
+        .is_some_and(|host| host.eq_ignore_ascii_case("pbs.twimg.com"));
+    if !is_pbs {
+        return trimmed.to_string();
+    }
+    let existing: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(key, _)| key != "name")
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    {
+        let mut query = parsed.query_pairs_mut();
+        query.clear();
+        for (key, value) in &existing {
+            query.append_pair(key, value);
+        }
+        query.append_pair("name", "small");
+    }
+    parsed.to_string()
+}
+
 fn photo_extension(url: &str, format_hint: Option<&str>) -> String {
     let path = url.split(['?', '#']).next().unwrap_or(url);
     let file_name = path.rsplit('/').next().unwrap_or(path);
@@ -242,6 +270,7 @@ enum XMediaItem {
     },
     Video {
         url: String,
+        thumbnail_url: Option<String>,
     },
 }
 
@@ -300,6 +329,8 @@ struct FxPhoto {
 struct FxVideo {
     #[serde(default)]
     url: String,
+    #[serde(default, alias = "thumbnail_url", alias = "thumb")]
+    thumbnail_url: Option<String>,
     #[serde(default)]
     formats: Vec<FxVideoFormat>,
 }
@@ -360,7 +391,12 @@ fn parse_fxtwitter_response(body: &str) -> Result<ParsedTweet, String> {
         }
         for video in media_block.videos {
             if let Some(url) = select_best_fx_video(&video) {
-                media.push(XMediaItem::Video { url });
+                let thumbnail_url = video
+                    .thumbnail_url
+                    .as_deref()
+                    .map(ensure_thumbnail_photo_url)
+                    .filter(|value| !value.is_empty());
+                media.push(XMediaItem::Video { url, thumbnail_url });
             }
         }
     }
@@ -477,7 +513,9 @@ fn parse_syndication_response(body: &str) -> Result<ParsedTweet, String> {
                 }
             } else if let Some(info) = detail.video_info {
                 if let Some(url) = select_best_syndication_video(&info.variants) {
-                    media.push(XMediaItem::Video { url });
+                    let thumbnail_url = (!detail.media_url.trim().is_empty())
+                        .then(|| ensure_thumbnail_photo_url(&detail.media_url));
+                    media.push(XMediaItem::Video { url, thumbnail_url });
                 }
             }
         }
@@ -493,7 +531,10 @@ fn parse_syndication_response(body: &str) -> Result<ParsedTweet, String> {
         }
         if let Some(video) = video {
             if let Some(url) = select_best_syndication_video(&video.variants) {
-                media.push(XMediaItem::Video { url });
+                media.push(XMediaItem::Video {
+                    url,
+                    thumbnail_url: None,
+                });
             }
         }
     }
@@ -618,12 +659,18 @@ fn tasks_for_media(
     let mut tasks = Vec::with_capacity(total);
     for (index, item) in media.into_iter().enumerate() {
         let page = index + 1;
+        let thumbnail = match &item {
+            XMediaItem::Photo { url, .. } => Some(ensure_thumbnail_photo_url(url)),
+            XMediaItem::Video { thumbnail_url, .. } => thumbnail_url.clone(),
+        };
+        let (thumbnail_url, thumbnail_cache_key) =
+            crate::core::thumbnails::thumbnail_fields(thumbnail);
         let (url, extension) = match item {
             XMediaItem::Photo { url, format_hint } => {
                 let extension = photo_extension(&url, format_hint.as_deref());
                 (url, extension)
             }
-            XMediaItem::Video { url } => (url, "mp4".to_string()),
+            XMediaItem::Video { url, .. } => (url, "mp4".to_string()),
         };
         let file_name = format!("{tweet_id}_{page}.{extension}");
         let dest_path = folder.join(&file_name);
@@ -649,6 +696,8 @@ fn tasks_for_media(
             group_title: group_title.clone(),
             group_dir: group_dir.clone(),
             post_process: None,
+            thumbnail_url,
+            thumbnail_cache_key,
             youtube_quality: None,
 
             youtube_cookies_browser: None,
@@ -1235,7 +1284,7 @@ struct ParsedMediaTweet {
 
 fn media_url(item: &XMediaItem) -> &str {
     match item {
-        XMediaItem::Photo { url, .. } | XMediaItem::Video { url } => url,
+        XMediaItem::Photo { url, .. } | XMediaItem::Video { url, .. } => url,
     }
 }
 
@@ -1327,7 +1376,13 @@ fn extract_media_from_legacy(legacy: &Value) -> Vec<XMediaItem> {
             }
             "video" | "animated_gif" => {
                 if let Some(url) = select_best_gql_video(item) {
-                    media.push(XMediaItem::Video { url });
+                    let thumbnail_url = item
+                        .get("media_url_https")
+                        .or_else(|| item.get("media_url"))
+                        .and_then(Value::as_str)
+                        .map(ensure_thumbnail_photo_url)
+                        .filter(|value| !value.is_empty());
+                    media.push(XMediaItem::Video { url, thumbnail_url });
                 }
             }
             _ => {}
@@ -1539,13 +1594,15 @@ mod tests {
         assert_eq!(
             parsed.media[2],
             XMediaItem::Video {
-                url: "https://video.twimg.com/video/2176.mp4".to_string()
+                url: "https://video.twimg.com/video/2176.mp4".to_string(),
+                thumbnail_url: None,
             }
         );
         assert_eq!(
             parsed.media[3],
             XMediaItem::Video {
-                url: "https://video.twimg.com/gif/loop.mp4".to_string()
+                url: "https://video.twimg.com/gif/loop.mp4".to_string(),
+                thumbnail_url: None,
             }
         );
 
@@ -1570,6 +1627,11 @@ mod tests {
             .get("User-Agent")
             .is_some_and(|agent| agent.starts_with("MediaGlass/")));
         assert_eq!(tasks[2].url, "https://video.twimg.com/video/2176.mp4");
+        assert_eq!(
+            tasks[0].thumbnail_url.as_deref(),
+            Some("https://pbs.twimg.com/media/AAA?format=jpg&name=small")
+        );
+        assert!(tasks[0].thumbnail_cache_key.is_some());
     }
 
     #[test]
@@ -1603,7 +1665,8 @@ mod tests {
         assert_eq!(
             parsed.media[1],
             XMediaItem::Video {
-                url: "https://video.twimg.com/high.mp4".to_string()
+                url: "https://video.twimg.com/high.mp4".to_string(),
+                thumbnail_url: None,
             }
         );
 
@@ -1647,7 +1710,8 @@ mod tests {
         assert_eq!(
             parsed.media[1],
             XMediaItem::Video {
-                url: "https://video.twimg.com/gif.mp4".to_string()
+                url: "https://video.twimg.com/gif.mp4".to_string(),
+                thumbnail_url: Some("https://pbs.twimg.com/thumb.jpg?name=small".to_string()),
             }
         );
 
@@ -1883,12 +1947,14 @@ mod tests {
             tweets[0].media[1],
             XMediaItem::Video {
                 url: "https://video.twimg.com/high.mp4".to_string(),
+                thumbnail_url: None,
             }
         );
         assert_eq!(
             tweets[0].media[2],
             XMediaItem::Video {
                 url: "https://video.twimg.com/loop.mp4".to_string(),
+                thumbnail_url: None,
             }
         );
 

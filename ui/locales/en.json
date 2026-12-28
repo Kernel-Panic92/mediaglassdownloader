@@ -416,7 +416,8 @@
     "clean": "Settings up to date",
     "youtubeBrowserNone": "None",
     "youtubeBrowserNote": "Chrome and Edge lock their cookies...",
-    "appearanceSaved": "Language updated."
+    "appearanceSaved": "Language updated.",
+    "clearThumbnailCache": "Clear thumbnail cache"
   },
   "about": {
     "description": "Ultralight desktop downloader with a Liquid Glass interface, multiple providers and full control over your queue.",
@@ -541,7 +542,8 @@
     "addFailedSkipped": "Could not add any links ({failed} skipped).",
     "addedOne": "1 download added to the queue.",
     "addedMany": "{count} downloads added to the queue.",
-    "filterEmptySearchTitle": "No search results"
+    "filterEmptySearchTitle": "No search results",
+    "thumbnailCacheCleared": "Thumbnail cache cleared ({count} files)."
   },
   "errors": {
     "unsupportedUrl": "This site or shared folder isn't supported yet. Check that the link is public or try a direct file link."

@@ -32,6 +32,12 @@ pub struct LinkPackage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality: Option<String>,
     pub tasks: Vec<DownloadTask>,
+    /// URL HTTPS de la miniatura representativa del paquete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_url: Option<String>,
+    /// Hash SHA-256 de la URL de la miniatura usada por la caché local.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_cache_key: Option<String>,
     pub created_at: u64,
 }
 
@@ -64,6 +70,20 @@ impl LinkPackage {
         } else {
             title
         };
+        let thumbnail_url = tasks.iter().find_map(|task| {
+            task.thumbnail_url
+                .clone()
+                .filter(|url| !url.trim().is_empty())
+        });
+        let thumbnail_cache_key = tasks
+            .iter()
+            .find(|task| task.thumbnail_url.as_deref() == thumbnail_url.as_deref())
+            .and_then(|task| task.thumbnail_cache_key.clone())
+            .or_else(|| {
+                thumbnail_url
+                    .as_deref()
+                    .map(crate::core::thumbnails::cache_key_for_url)
+            });
         let mut package = Self {
             id: Uuid::new_v4().to_string(),
             source_url,
@@ -72,6 +92,8 @@ impl LinkPackage {
             dest_dir,
             quality,
             tasks,
+            thumbnail_url,
+            thumbnail_cache_key,
             created_at: now_unix_secs(),
         };
         let package_title = package.title.clone();
@@ -351,6 +373,8 @@ mod tests {
             group_title: title.to_string(),
             group_dir: format!("{dest}/YouTube"),
             post_process: None,
+            thumbnail_url: None,
+            thumbnail_cache_key: None,
             youtube_quality: Some("best".to_string()),
             youtube_cookies_browser: None,
         }

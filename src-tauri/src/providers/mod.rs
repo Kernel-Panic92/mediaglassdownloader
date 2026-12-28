@@ -492,6 +492,8 @@ mod tests {
             group_title: "Grupo".to_string(),
             group_dir: group_dir.to_string(),
             post_process: None,
+            thumbnail_url: None,
+            thumbnail_cache_key: None,
             youtube_quality: None,
             youtube_cookies_browser: None,
         }

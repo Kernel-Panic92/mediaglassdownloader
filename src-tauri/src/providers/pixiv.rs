@@ -410,6 +410,30 @@ fn collect_image_urls(illust: &Illust) -> Vec<String> {
 }
 
 /// Convierte una obra de Pixiv en una tarea por cada página descargable.
+fn illust_thumbnail_url(illust: &Illust) -> Option<String> {
+    let from_urls = |urls: &ImageUrls| {
+        urls.square_medium
+            .clone()
+            .or_else(|| urls.medium.clone())
+            .or_else(|| urls.large.clone())
+            .or_else(|| urls.original.clone())
+    };
+    if let Some(url) = illust.image_urls.as_ref().and_then(from_urls) {
+        return Some(url);
+    }
+    if let Some(pages) = illust.meta_pages.as_deref() {
+        for page in pages {
+            if let Some(url) = page.image_urls.as_ref().and_then(from_urls) {
+                return Some(url);
+            }
+        }
+    }
+    illust
+        .meta_single_page
+        .as_ref()
+        .and_then(|single| single.original_image_url.clone())
+}
+
 fn build_tasks_for_illust(illust: &Illust, dest_dir: &Path) -> Vec<DownloadTask> {
     let folder = artist_folder(illust);
     let (group_id, group_title, group_dir) = pixiv_group_fields(illust, dest_dir, &folder);
@@ -418,6 +442,8 @@ fn build_tasks_for_illust(illust: &Illust, dest_dir: &Path) -> Vec<DownloadTask>
     let headers = pixiv_download_headers();
     let created_at = now_unix_secs();
     let display_title = display_title(illust);
+    let (thumbnail_url, thumbnail_cache_key) =
+        crate::core::thumbnails::thumbnail_fields(illust_thumbnail_url(illust));
 
     urls.into_iter()
         .enumerate()
@@ -449,6 +475,8 @@ fn build_tasks_for_illust(illust: &Illust, dest_dir: &Path) -> Vec<DownloadTask>
                 group_title: group_title.clone(),
                 group_dir: group_dir.clone(),
                 post_process: None,
+                thumbnail_url: thumbnail_url.clone(),
+                thumbnail_cache_key: thumbnail_cache_key.clone(),
                 youtube_quality: None,
 
                 youtube_cookies_browser: None,
@@ -478,6 +506,8 @@ fn build_ugoira_task(
     let (zip_name, gif_name) = ugoira_file_names(&illust.title, illust.id);
     let zip_path = dest_dir.join(&folder).join(&zip_name);
     let gif_path = dest_dir.join(&folder).join(&gif_name);
+    let (thumbnail_url, thumbnail_cache_key) =
+        crate::core::thumbnails::thumbnail_fields(illust_thumbnail_url(illust));
 
     DownloadTask {
         id: Uuid::new_v4().to_string(),
@@ -504,6 +534,8 @@ fn build_ugoira_task(
             frames,
             output_gif_path: gif_path.to_string_lossy().into_owned(),
         }),
+        thumbnail_url,
+        thumbnail_cache_key,
         youtube_quality: None,
 
         youtube_cookies_browser: None,
@@ -625,6 +657,8 @@ struct Illust {
     meta_single_page: Option<MetaSinglePage>,
     #[serde(default)]
     meta_pages: Option<Vec<MetaPage>>,
+    #[serde(default)]
+    image_urls: Option<ImageUrls>,
 }
 
 impl Illust {
@@ -669,6 +703,10 @@ struct ImageUrls {
     original: Option<String>,
     #[serde(default)]
     large: Option<String>,
+    #[serde(default)]
+    medium: Option<String>,
+    #[serde(default)]
+    square_medium: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1268,6 +1306,7 @@ mod tests {
                 original_image_url: Some("https://i.pximg.net/img/9001_p0.jpg".to_string()),
             }),
             meta_pages: None,
+            image_urls: None,
         };
         let tasks = build_tasks_for_illust(&illust, Path::new("C:\\Descargas"));
         assert_eq!(tasks.len(), 1);
@@ -1291,6 +1330,11 @@ mod tests {
         assert_eq!(task.group_id, "pixiv-user-55");
         assert_eq!(task.group_title, "Artista: Uno");
         assert!(Path::new(&task.group_dir).ends_with(Path::new("Artista_ Uno (55)")));
+        assert_eq!(
+            task.thumbnail_url.as_deref(),
+            Some("https://i.pximg.net/img/9001_p0.jpg")
+        );
+        assert!(task.thumbnail_cache_key.is_some());
     }
 
     #[test]
@@ -1309,15 +1353,20 @@ mod tests {
                     image_urls: Some(ImageUrls {
                         original: Some("https://i.pximg.net/img/123_p0.jpg".to_string()),
                         large: None,
+                        medium: None,
+                        square_medium: None,
                     }),
                 },
                 MetaPage {
                     image_urls: Some(ImageUrls {
                         original: None,
                         large: Some("https://i.pximg.net/img/123_p1.png".to_string()),
+                        medium: None,
+                        square_medium: None,
                     }),
                 },
             ]),
+            image_urls: None,
         };
         let tasks = build_tasks_for_illust(&illust, Path::new("D:\\Media"));
         assert_eq!(tasks.len(), 2);
@@ -1533,6 +1582,7 @@ mod tests {
             }),
             meta_single_page: None,
             meta_pages: None,
+            image_urls: None,
         };
         assert!(illust.is_ugoira());
 
