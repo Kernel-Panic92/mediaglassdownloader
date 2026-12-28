@@ -26,6 +26,14 @@
     return LANGUAGE_SETTINGS.includes(raw) ? raw : "auto";
   }
 
+  function normalizeUpdateChannel(value) {
+    return String(value || "")
+      .trim()
+      .toLowerCase() === "beta"
+      ? "beta"
+      : "stable";
+  }
+
   const MAX_RETRIES = 3;
   const MAX_LOGS = 250;
   const DETECT_DELAY_MS = 150;
@@ -34,6 +42,7 @@
   const GITHUB_ISSUES_URL = GITHUB_REPO_URL + "/issues";
   const GPL_LICENSE_URL = "https://www.gnu.org/licenses/gpl-3.0.html";
   const DOWNLOADS_FILTER_KEY = "mediaglass.downloads.filter";
+  const THEME_STORAGE_KEY = "mediaglass.theme";
   const AUTO_UPDATE_CHECK_DELAY_MS = 5000;
   const AUTO_UPDATE_CHECK_INTERVAL_MS = 12 * 60 * 60 * 1000;
   const LAST_UPDATE_CHECK_KEY = "mediaglass.lastUpdateCheck";
@@ -49,6 +58,7 @@
   };
   const YTDLP_PLATFORMS = [
     "YouTube",
+    "YouTube Music",
     "TikTok",
     "Instagram",
     "Reddit",
@@ -62,10 +72,17 @@
     "Pinterest",
     "yt-dlp",
   ];
+  const AUTO_AUDIO_PLATFORMS = ["YouTube Music", "SoundCloud", "Bandcamp"];
+  const AUDIO_FORMATS = ["mp3", "m4a", "opus", "flac"];
+  const AUDIO_QUALITIES = ["best", "320", "192", "128"];
   const SPEED_HISTORY_LIMIT = 120;
   const SPEED_CHART_WIDTH = 640;
   const SPEED_CHART_BASELINE = 128;
   const SPEED_CHART_TOP = 14;
+  const DOWNLOADS_PAGE_SIZE = 80;
+  const GRABBER_PAGE_SIZE = 50;
+  // Máximo de filas DOM por página del Capturador (tarjetas de paquete + tareas).
+  const GRABBER_MAX_ROWS_PER_PAGE = 80;
 
   const STATUS = {
     queued: { labelKey: "common.statusQueued" },
@@ -84,6 +101,9 @@
     tasks: [],
     linkPackages: [],
     grabberExpanded: new Set(),
+    grabberSelectedIds: new Set(),
+    grabberSelectionAnchor: null,
+    grabberBatchBusy: false,
     groups: [],
     groupIndex: new Map(),
     taskIndex: new Map(),
@@ -93,6 +113,8 @@
     removingGroups: new Set(),
     selectedTaskIds: new Set(),
     searchQuery: "",
+    downloadsSearchQuery: "",
+    resolveJobs: new Map(),
     deleteTarget: null,
     deleteBusy: false,
     batchBusy: false,
@@ -109,6 +131,15 @@
     queueSyncPending: false,
     pendingProgressTasks: new Set(),
     pendingProgressGroups: new Set(),
+    pendingLogEntries: [],
+    downloadsPage: 0,
+    downloadsPageCount: 1,
+    linkGrabberPage: 0,
+    linkGrabberPageCount: 1,
+    grabberDirty: false,
+    windowHiddenByTray: false,
+    uiSuspended: false,
+    dashboardDirty: false,
     filter: "all",
     omnibarTarget: "grabber",
     activeView: "dashboard",
@@ -125,9 +156,14 @@
       clipboardAutoEnqueue: true,
       notificationsEnabled: true,
       defaultYoutubeQuality: "best",
+      audioFormat: "mp3",
+      audioQuality: "best",
+      embedMetadata: true,
+      embedThumbnail: true,
       youtubeCookiesBrowser: "",
       startWithWindows: false,
       autoCheckUpdates: true,
+      updateChannel: "stable",
       language: "auto",
     },
     savedDownloadDir: "",
@@ -139,6 +175,17 @@
     updatingYtDlp: false,
     ytDlpVersion: null,
     ytDlpVersionLoaded: false,
+    ffmpegVersion: null,
+    ffmpegVersionLoaded: false,
+    qualityUserOverride: false,
+    lastDetectedPlatform: null,
+    searchOpen: false,
+    searchSource: "youtube",
+    searchQuery: "",
+    searchSeq: 0,
+    searchLoading: false,
+    searchError: "",
+    searchResults: [],
     dismissedUpdateVersion: "",
     autoUpdateTimer: null,
     pixivBrowserOpening: false,
@@ -155,6 +202,7 @@
     accountsXCookiesParams: null,
     accountsXCookiesError: false,
     updatingCheck: false,
+    updateChannelBusy: false,
     updateInfo: null,
     updateError: null,
     liveUpdate: null,
@@ -236,13 +284,27 @@
       "delete-cancel-btn",
       "delete-confirm-btn",
       "grabber-list",
+      "grabber-pagination",
+      "grabber-prev-page",
+      "grabber-next-page",
+      "grabber-page-info",
       "grabber-empty",
       "grabber-start-all-btn",
+      "grabber-select-all-checkbox",
+      "grabber-batch-bar",
+      "grabber-batch-count",
+      "grabber-start-selected-btn",
+      "grabber-remove-selected-btn",
+      "grabber-clear-selection-btn",
       "grabber-clear-btn",
       "empty-state",
       "empty-title",
       "empty-text",
       "group-list",
+      "downloads-pagination",
+      "downloads-prev-page",
+      "downloads-next-page",
+      "downloads-page-info",
       "log-count",
       "clear-log-btn",
       "log-empty",
@@ -276,6 +338,11 @@
       "pref-max-concurrent",
       "pref-speed-limit",
       "pref-youtube-quality",
+      "pref-audio-format",
+      "pref-audio-quality",
+      "pref-embed-metadata",
+      "pref-embed-thumbnail",
+      "config-ffmpeg-status",
       "pref-organize",
       "pref-minimize-tray",
       "pref-notifications",
@@ -288,6 +355,7 @@
       "browse-btn",
       "browse-label",
       "open-downloads-folder-btn",
+      "clear-thumbnail-cache-btn",
       "save-config-btn",
       "save-config-label",
       "forget-token-btn",
@@ -298,6 +366,12 @@
       "omnibar-target-grabber",
       "omnibar-target-downloads",
       "omnibar-submit",
+      "search-panel",
+      "search-source-youtube",
+      "search-source-soundcloud",
+      "search-panel-close",
+      "search-status",
+      "search-results",
       "modal-close-btn",
       "modal-config-btn",
       "modal-destination",
@@ -310,13 +384,20 @@
       "platform-badge",
       "youtube-quality-row",
       "youtube-quality",
+      "audio-options-row",
+      "youtube-audio-format",
+      "youtube-audio-quality",
+      "youtube-embed-metadata",
+      "youtube-embed-thumbnail",
       "add-btn",
       "add-label",
       "toast-stack",
       "group-template",
       "task-template",
+      "thumb-fallback-template",
       "log-template",
       "theme-label",
+      "theme-toggle",
       "status-engine",
       "status-engine-label",
       "status-speed",
@@ -327,6 +408,18 @@
       "about-engine-label",
       "about-check-updates-btn",
       "about-whats-new-btn",
+      "about-channel-stable",
+      "about-channel-beta",
+      "about-channel-badge",
+      "about-channel-note",
+      "resolve-pill",
+      "resolve-pill-text",
+      "resolve-banner-grabber",
+      "resolve-banner-grabber-text",
+      "resolve-banner-grabber-cancel",
+      "resolve-banner-downloads",
+      "resolve-banner-downloads-text",
+      "resolve-banner-downloads-cancel",
       "about-quit-btn",
       "about-update-panel",
       "about-update-text",
@@ -369,9 +462,25 @@
      Arranque
      --------------------------------------------------------------------- */
 
+  function initPlayer() {
+    const player = window.MediaGlassPlayer;
+    if (!player || typeof player.init !== "function") {
+      return;
+    }
+    player.init({
+      onError: (message) => {
+        showToast(message || t("player.playbackError"), "error");
+      },
+      openExternal: (taskId) => {
+        void handleOpenTaskFile(taskId);
+      },
+    });
+  }
+
   async function init() {
     cacheElements();
     bindStaticEvents();
+    initPlayer();
     state.dismissedUpdateVersion = readDismissedUpdateVersion();
     state.filter = readStoredFilter() || "all";
     syncFilterPills();
@@ -388,6 +497,7 @@
     }
     document.documentElement.lang = activeLocale();
     updateThemeLabel();
+    updateUiSuspension();
     updateConfigUi();
     showView("dashboard");
     updateAllUi();
@@ -413,6 +523,7 @@
     flushPendingEvents();
     updateAllUi();
     refreshYtDlpVersion();
+    refreshFfmpegStatus();
     scheduleStartupUpdateCheck();
   }
 
@@ -422,6 +533,9 @@
     });
     await listen("task-progress", (event) => {
       routeBackendEvent({ type: "task-progress", payload: event ? event.payload : null });
+    });
+    await listen("task-delta", (event) => {
+      routeBackendEvent({ type: "task-delta", payload: event ? event.payload : null });
     });
     await listen("metrics-updated", (event) => {
       routeBackendEvent({ type: "metrics-updated", payload: event ? event.payload : null });
@@ -447,6 +561,9 @@
         payload: event ? event.payload : null,
       });
     });
+    await listen("resolve-progress", (event) => {
+      routeBackendEvent({ type: "resolve-progress", payload: event ? event.payload : null });
+    });
     await listen("config-updated", (event) => {
       routeBackendEvent({ type: "config-updated", payload: event ? event.payload : null });
     });
@@ -455,6 +572,12 @@
     });
     await listen("log", (event) => {
       routeBackendEvent({ type: "log", payload: event ? event.payload : null });
+    });
+    await listen("window-visibility-changed", (event) => {
+      routeBackendEvent({
+        type: "window-visibility-changed",
+        payload: event ? event.payload : null,
+      });
     });
   }
 
@@ -517,6 +640,10 @@
   }
 
   function renderSpeedHistory() {
+    if (state.uiSuspended) {
+      state.dashboardDirty = true;
+      return;
+    }
     if (!els.speedHistoryLine || !els.speedHistoryArea) {
       return;
     }
@@ -623,8 +750,155 @@
     updateDashboard();
   }
 
+  function normalizeResolveJobPayload(payload) {
+    if (!payload || typeof payload !== "object") {
+      return null;
+    }
+    const jobIdRaw = payload.job_id !== undefined ? payload.job_id : payload.jobId;
+    const jobId = typeof jobIdRaw === "string" ? jobIdRaw.trim() : "";
+    if (!jobId) {
+      return null;
+    }
+    const phaseRaw = typeof payload.phase === "string" ? payload.phase.trim().toLowerCase() : "";
+    if (!["started", "progress", "finished", "error"].includes(phaseRaw)) {
+      return null;
+    }
+    const targetRaw = payload.target_view !== undefined ? payload.target_view : payload.targetView;
+    const targetView =
+      String(targetRaw || "")
+        .trim()
+        .toLowerCase() === "grabber"
+        ? "grabber"
+        : "downloads";
+    const message = typeof payload.message === "string" ? payload.message.trim() : "";
+    const itemsRaw = payload.items_found !== undefined ? payload.items_found : payload.itemsFound;
+    const itemsFound =
+      typeof itemsRaw === "number" && Number.isFinite(itemsRaw) && itemsRaw >= 0
+        ? Math.round(itemsRaw)
+        : null;
+    return { jobId, phase: phaseRaw, targetView, message, itemsFound };
+  }
+
+  function formatResolveJobText(job, activeCount) {
+    if (activeCount > 1) {
+      return t("resolver.analyzingMany", { count: activeCount });
+    }
+    const label = job && job.message ? job.message : t("resolver.defaultLabel");
+    let text = t("resolver.analyzing", { label });
+    if (job && job.itemsFound !== null) {
+      const itemsText =
+        job.itemsFound === 1
+          ? t("resolver.itemOne")
+          : t("resolver.itemsMany", { count: job.itemsFound });
+      text += " · " + itemsText;
+    }
+    return text;
+  }
+
+  function renderResolveProgressUi() {
+    const jobs = Array.from(state.resolveJobs.values());
+    const activeCount = jobs.length;
+    if (els.resolvePill) {
+      setHidden(els.resolvePill, activeCount === 0);
+      if (activeCount > 0) {
+        const latest = jobs[jobs.length - 1];
+        const text = formatResolveJobText(latest, activeCount);
+        setText(els.resolvePillText, text);
+        setAttr(els.resolvePill, "aria-label", text);
+      } else {
+        setText(els.resolvePillText, "");
+      }
+    }
+    for (const [view, banner, textElement] of [
+      ["grabber", els.resolveBannerGrabber, els.resolveBannerGrabberText],
+      ["downloads", els.resolveBannerDownloads, els.resolveBannerDownloadsText],
+    ]) {
+      if (!banner) {
+        continue;
+      }
+      const viewJobs = jobs.filter((job) => job.targetView === view);
+      const show = viewJobs.length > 0;
+      setHidden(banner, !show);
+      if (show) {
+        const latest = viewJobs[viewJobs.length - 1];
+        setText(textElement, formatResolveJobText(latest, viewJobs.length));
+      } else {
+        setText(textElement, "");
+      }
+    }
+  }
+
+  function handleResolveProgressEvent(payload) {
+    const job = normalizeResolveJobPayload(payload);
+    if (!job) {
+      return;
+    }
+    if (job.phase === "finished" || job.phase === "error") {
+      state.resolveJobs.delete(job.jobId);
+    } else {
+      const previous = state.resolveJobs.get(job.jobId);
+      state.resolveJobs.set(job.jobId, {
+        jobId: job.jobId,
+        targetView: job.targetView,
+        message: job.message || (previous ? previous.message : ""),
+        itemsFound:
+          job.itemsFound !== null
+            ? job.itemsFound
+            : previous && previous.itemsFound !== undefined
+              ? previous.itemsFound
+              : null,
+      });
+    }
+    renderResolveProgressUi();
+  }
+
+  function handleResolvePillClick() {
+    const jobs = Array.from(state.resolveJobs.values());
+    if (jobs.length === 0) {
+      return;
+    }
+    const latest = jobs[jobs.length - 1];
+    showView(latest.targetView === "grabber" ? "linkgrabber" : "downloads");
+  }
+
+  async function handleResolveCancel(targetView) {
+    const jobs = Array.from(state.resolveJobs.values()).filter(
+      (job) => job.targetView === targetView
+    );
+    if (jobs.length === 0) {
+      return;
+    }
+    const button =
+      targetView === "grabber"
+        ? els.resolveBannerGrabberCancel
+        : els.resolveBannerDownloadsCancel;
+    if (button) {
+      button.disabled = true;
+    }
+    try {
+      for (const job of jobs) {
+        const found = await invoke("cancel_resolve_job", { jobId: job.jobId });
+        if (found !== false) {
+          state.resolveJobs.delete(job.jobId);
+          renderResolveProgressUi();
+        }
+      }
+    } catch (error) {
+      showToast(normalizeError(error), "error");
+    } finally {
+      if (button) {
+        button.disabled = false;
+      }
+      renderResolveProgressUi();
+    }
+  }
+
   function handleBackendEvent(event) {
     if (!event) {
+      return;
+    }
+    if (event.type === "resolve-progress") {
+      handleResolveProgressEvent(event.payload);
       return;
     }
     if (event.type === "metrics-updated") {
@@ -670,8 +944,16 @@
       scheduleVisualFlush();
       return;
     }
+    if (event.type === "task-delta") {
+      applyTaskDeltaEvent(event.payload);
+      return;
+    }
     if (event.type === "task-progress") {
       applyProgressEvent(event.payload);
+      return;
+    }
+    if (event.type === "window-visibility-changed") {
+      applyWindowVisibilityEvent(event.payload);
       return;
     }
     if (event.type === "log") {
@@ -686,6 +968,9 @@
     state.tasks = Array.isArray(snapshot.tasks) ? snapshot.tasks.filter(isTaskLike) : [];
     state.linkPackages = Array.isArray(snapshot.linkPackages) ? snapshot.linkPackages : [];
     state.grabberExpanded.clear();
+    state.grabberSelectedIds.clear();
+    state.grabberSelectionAnchor = null;
+    state.grabberBatchBusy = false;
     state.control = normalizeControl(snapshot.control);
     state.pixivLoggingIn = false;
     state.pixivLoginSaving = false;
@@ -703,6 +988,9 @@
     state.accountsXCookiesError = false;
     state.taskSpeeds.clear();
     state.selectedTaskIds.clear();
+    state.pendingLogEntries = [];
+    state.downloadsPage = 0;
+    state.linkGrabberPage = 0;
     state.deleteTarget = null;
     resetMetrics();
     state.groupCollapsed.clear();
@@ -739,6 +1027,12 @@
     const defaultYoutubeQuality = ["best", "1080", "720", "audio"].includes(qualityRaw)
       ? qualityRaw
       : "best";
+    const audioFormatRaw =
+      typeof source.audioFormat === "string" ? source.audioFormat.trim().toLowerCase() : "mp3";
+    const audioFormat = AUDIO_FORMATS.includes(audioFormatRaw) ? audioFormatRaw : "mp3";
+    const audioQualityRaw =
+      typeof source.audioQuality === "string" ? source.audioQuality.trim().toLowerCase() : "best";
+    const audioQuality = AUDIO_QUALITIES.includes(audioQualityRaw) ? audioQualityRaw : "best";
     return {
       downloadDir: typeof source.downloadDir === "string" ? source.downloadDir : "",
       hasPixivToken: Boolean(source.hasPixivToken),
@@ -751,9 +1045,14 @@
       clipboardAutoEnqueue: source.clipboardAutoEnqueue !== false,
       notificationsEnabled: source.notificationsEnabled !== false,
       defaultYoutubeQuality,
+      audioFormat,
+      audioQuality,
+      embedMetadata: source.embedMetadata !== false,
+      embedThumbnail: source.embedThumbnail !== false,
       youtubeCookiesBrowser: browser,
       startWithWindows: Boolean(source.startWithWindows),
       autoCheckUpdates: source.autoCheckUpdates !== false,
+      updateChannel: normalizeUpdateChannel(source.updateChannel),
       language: normalizeLanguageSetting(source.language),
     };
   }
@@ -780,6 +1079,10 @@
       els.prefMaxConcurrent,
       els.prefSpeedLimit,
       els.prefYoutubeQuality,
+      els.prefAudioFormat,
+      els.prefAudioQuality,
+      els.prefEmbedMetadata,
+      els.prefEmbedThumbnail,
       els.prefOrganize,
       els.prefMinimizeTray,
       els.prefNotifications,
@@ -810,7 +1113,33 @@
     els.sendToGrabberBtn.addEventListener("click", handleSendToGrabber);
     els.grabberStartAllBtn.addEventListener("click", handleStartAllGrabber);
     els.grabberClearBtn.addEventListener("click", handleClearGrabber);
+    if (els.grabberSelectAllCheckbox) {
+      els.grabberSelectAllCheckbox.addEventListener("change", handleGrabberSelectAllChange);
+    }
+    if (els.grabberStartSelectedBtn) {
+      els.grabberStartSelectedBtn.addEventListener("click", () => {
+        void handleStartSelectedGrabber();
+      });
+    }
+    if (els.grabberRemoveSelectedBtn) {
+      els.grabberRemoveSelectedBtn.addEventListener("click", () => {
+        void handleRemoveSelectedGrabber();
+      });
+    }
+    if (els.grabberClearSelectionBtn) {
+      els.grabberClearSelectionBtn.addEventListener("click", clearGrabberSelection);
+    }
     els.aboutCheckUpdatesBtn.addEventListener("click", handleCheckUpdates);
+    if (els.aboutChannelStable) {
+      els.aboutChannelStable.addEventListener("click", () =>
+        handleUpdateChannelChange("stable")
+      );
+    }
+    if (els.aboutChannelBeta) {
+      els.aboutChannelBeta.addEventListener("click", () =>
+        handleUpdateChannelChange("beta")
+      );
+    }
     els.aboutWhatsNewBtn.addEventListener("click", () => openExternalUrl(GITHUB_RELEASES_URL));
     els.aboutQuitBtn.addEventListener("click", handleQuitApp);
     els.aboutOpenReleaseBtn.addEventListener("click", handleOpenUpdateRelease);
@@ -838,6 +1167,9 @@
       });
     }
     els.openDownloadsFolderBtn.addEventListener("click", handleOpenDownloadsFolder);
+    if (els.clearThumbnailCacheBtn) {
+      els.clearThumbnailCacheBtn.addEventListener("click", handleClearThumbnailCache);
+    }
     els.saveTokenBtn.addEventListener("click", handleSavePixivToken);
     els.forgetTokenBtn.addEventListener("click", handleForgetToken);
     els.accountsPixivBrowserBtn.addEventListener("click", handlePixivBrowserLogin);
@@ -854,6 +1186,12 @@
     els.accountsXCookiesFile.addEventListener("change", handleAccountsXImportCookies);
     els.accountsYoutubeBrowser.addEventListener("change", handleYoutubeBrowserChange);
     els.updateYtdlpBtn.addEventListener("click", handleUpdateYtDlp);
+    if (els.youtubeQuality) {
+      els.youtubeQuality.addEventListener("change", () => {
+        state.qualityUserOverride = true;
+        updateAudioOptionsRow();
+      });
+    }
 
     els.pauseBtn.addEventListener("click", handlePauseResume);
     els.retryBtn.addEventListener("click", handleRetryFailed);
@@ -924,6 +1262,19 @@
     if (els.omnibarTargetDownloads) {
       els.omnibarTargetDownloads.addEventListener("click", () => setOmnibarTarget("downloads"));
     }
+    if (els.searchSourceYoutube) {
+      els.searchSourceYoutube.addEventListener("click", () =>
+        handleSearchSourceChange("youtube")
+      );
+    }
+    if (els.searchSourceSoundcloud) {
+      els.searchSourceSoundcloud.addEventListener("click", () =>
+        handleSearchSourceChange("soundcloud")
+      );
+    }
+    if (els.searchPanelClose) {
+      els.searchPanelClose.addEventListener("click", closeSearchPanel);
+    }
     els.modalCloseBtn.addEventListener("click", closeNewDownloadModal);
     els.modalConfigBtn.addEventListener("click", () => {
       closeNewDownloadModal();
@@ -938,18 +1289,163 @@
       showView("log");
     });
     document.addEventListener("keydown", handleGlobalKeydown);
+    document.addEventListener("pointerdown", handleDocumentPointerDown);
+    if (els.resolvePill) {
+      els.resolvePill.addEventListener("click", handleResolvePillClick);
+    }
+    if (els.resolveBannerGrabberCancel) {
+      els.resolveBannerGrabberCancel.addEventListener("click", () => {
+        void handleResolveCancel("grabber");
+      });
+    }
+    if (els.resolveBannerDownloadsCancel) {
+      els.resolveBannerDownloadsCancel.addEventListener("click", () => {
+        void handleResolveCancel("downloads");
+      });
+    }
 
+    if (els.themeToggle) {
+      els.themeToggle.addEventListener("click", handleThemeToggle);
+    }
+    if (els.downloadsPrevPage) {
+      els.downloadsPrevPage.addEventListener("click", () => changeDownloadsPage(-1));
+    }
+    if (els.downloadsNextPage) {
+      els.downloadsNextPage.addEventListener("click", () => changeDownloadsPage(1));
+    }
+    if (els.grabberPrevPage) {
+      els.grabberPrevPage.addEventListener("click", () => changeLinkGrabberPage(-1));
+    }
+    if (els.grabberNextPage) {
+      els.grabberNextPage.addEventListener("click", () => changeLinkGrabberPage(1));
+    }
+    document.addEventListener("visibilitychange", updateUiSuspension);
+    initTheme();
+  }
+
+  function getSystemTheme() {
+    if (typeof window.matchMedia !== "function") {
+      return "light";
+    }
+    return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  }
+
+  function getStoredTheme() {
+    const raw = readStorageValue(THEME_STORAGE_KEY);
+    return raw === "light" || raw === "dark" ? raw : null;
+  }
+
+  function currentTheme() {
+    return document.documentElement.dataset.theme === "dark" ? "dark" : "light";
+  }
+
+  function applyTheme(theme) {
+    const normalized = theme === "dark" ? "dark" : "light";
+    document.documentElement.dataset.theme = normalized;
+    updateThemeLabel();
+    return normalized;
+  }
+
+  function handleThemeToggle() {
+    const next = currentTheme() === "dark" ? "light" : "dark";
+    writeStorageValue(THEME_STORAGE_KEY, next);
+    applyTheme(next);
+  }
+
+  function initTheme() {
+    applyTheme(getStoredTheme() || getSystemTheme());
+    if (typeof window.matchMedia !== "function") {
+      return;
+    }
     const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
+    const handleSystemChange = () => {
+      if (!getStoredTheme()) {
+        applyTheme(getSystemTheme());
+      }
+    };
     if (typeof darkQuery.addEventListener === "function") {
-      darkQuery.addEventListener("change", updateThemeLabel);
+      darkQuery.addEventListener("change", handleSystemChange);
     } else if (typeof darkQuery.addListener === "function") {
-      darkQuery.addListener(updateThemeLabel);
+      darkQuery.addListener(handleSystemChange);
     }
   }
 
   function updateThemeLabel() {
-    const dark = window.matchMedia("(prefers-color-scheme: dark)").matches;
-    els.themeLabel.textContent = dark ? t("common.dark") : t("common.light");
+    if (!els.themeLabel) {
+      return;
+    }
+    const dark = currentTheme() === "dark";
+    const label = dark ? t("common.dark") : t("common.light");
+    els.themeLabel.textContent = label;
+    if (els.themeToggle) {
+      els.themeToggle.setAttribute("aria-pressed", dark ? "true" : "false");
+      els.themeToggle.setAttribute("title", t("common.themeToggle"));
+      els.themeToggle.setAttribute("aria-label", t("common.themeToggleAria", { theme: label }));
+    }
+  }
+
+  function isDocumentHidden() {
+    return typeof document.hidden === "boolean" && document.hidden;
+  }
+
+  function applyWindowVisibilityEvent(payload) {
+    let visible = true;
+    if (typeof payload === "boolean") {
+      visible = payload;
+    } else if (
+      payload &&
+      typeof payload === "object" &&
+      typeof payload.visible === "boolean"
+    ) {
+      visible = payload.visible;
+    }
+    state.windowHiddenByTray = !visible;
+    updateUiSuspension();
+  }
+
+  function updateUiSuspension() {
+    const suspended = Boolean(isDocumentHidden() || state.windowHiddenByTray);
+    if (state.uiSuspended === suspended) {
+      return;
+    }
+    state.uiSuspended = suspended;
+    document.documentElement.classList.toggle("is-ui-suspended", suspended);
+    if (suspended) {
+      if (state.visualFrame !== null) {
+        window.cancelAnimationFrame(state.visualFrame);
+        state.visualFrame = null;
+      }
+      state.dashboardDirty = true;
+      return;
+    }
+    resumeVisualUpdatesFromSuspension();
+  }
+
+  function resumeVisualUpdatesFromSuspension() {
+    if (state.uiSuspended) {
+      return;
+    }
+    const hadPendingVisuals =
+      state.queueSyncPending ||
+      state.pendingProgressTasks.size > 0 ||
+      state.pendingProgressGroups.size > 0;
+    state.dashboardDirty = false;
+    if (hadPendingVisuals) {
+      flushVisualUpdates();
+    }
+    if (state.grabberDirty) {
+      updateLinkGrabberUi();
+    }
+    flushPendingLogs();
+    updateQueueSummary();
+    updateFilterCounts();
+    updateControls();
+    updateDashboard();
+    renderSpeedHistory();
+    updateDashboardRecent();
+    updateLogMeta();
+    updateLiveUpdateProgressUi();
+    updateSelectionUi();
   }
 
   function disableInterface() {
@@ -1017,6 +1513,9 @@
   function showView(view) {
     if (!hasOwn(VIEW_META, view)) {
       return false;
+    }
+    if (state.searchOpen && state.activeView !== view) {
+      closeSearchPanel();
     }
     state.activeView = view;
     for (const panel of els.viewPanels) {
@@ -1088,6 +1587,326 @@
     }
   }
 
+  function formatSearchDuration(value) {
+    const seconds = Number(value);
+    if (!Number.isFinite(seconds) || seconds <= 0) {
+      return "";
+    }
+    const total = Math.round(seconds);
+    const hours = Math.floor(total / 3600);
+    const minutes = Math.floor((total % 3600) / 60);
+    const remaining = total % 60;
+    if (hours > 0) {
+      return (
+        hours +
+        ":" +
+        String(minutes).padStart(2, "0") +
+        ":" +
+        String(remaining).padStart(2, "0")
+      );
+    }
+    return minutes + ":" + String(remaining).padStart(2, "0");
+  }
+
+  function updateSearchSourceButtons() {
+    for (const [button, source] of [
+      [els.searchSourceYoutube, "youtube"],
+      [els.searchSourceSoundcloud, "soundcloud"],
+    ]) {
+      if (!button) {
+        continue;
+      }
+      const active = state.searchSource === source;
+      button.classList.toggle("is-active", active);
+      button.setAttribute("aria-pressed", active ? "true" : "false");
+    }
+  }
+
+  function clearSearchResultsDom() {
+    if (!els.searchResults) {
+      return;
+    }
+    releaseThumbnailsIn(els.searchResults);
+    els.searchResults.replaceChildren();
+  }
+
+  function renderSearchPanel() {
+    if (!els.searchPanel) {
+      return;
+    }
+    els.searchPanel.hidden = !state.searchOpen;
+    if (!state.searchOpen) {
+      return;
+    }
+    updateSearchSourceButtons();
+    if (els.searchStatus) {
+      let statusText = "";
+      let statusState = "";
+      if (state.searchLoading) {
+        statusText = t("search.loading", { query: state.searchQuery });
+        statusState = "loading";
+      } else if (state.searchError) {
+        statusText = state.searchError;
+        statusState = "error";
+      } else if (state.searchResults.length === 0 && state.searchQuery.trim()) {
+        statusText = t("search.empty", { query: state.searchQuery });
+        statusState = "empty";
+      }
+      els.searchStatus.hidden = !statusText;
+      setText(els.searchStatus, statusText);
+      els.searchStatus.dataset.state = statusState;
+    }
+    if (state.searchLoading || state.searchError || state.searchResults.length === 0) {
+      clearSearchResultsDom();
+      return;
+    }
+    renderSearchResults();
+  }
+
+  function renderSearchResults() {
+    if (!els.searchResults) {
+      return;
+    }
+    clearSearchResultsDom();
+    for (const item of state.searchResults) {
+      if (!item || typeof item !== "object") {
+        continue;
+      }
+      const row = makeElement("article", "search-result-item");
+      const thumbWrap = makeElement("div", "search-result-thumb");
+      if (els.thumbFallbackTemplate && els.thumbFallbackTemplate.content) {
+        thumbWrap.appendChild(els.thumbFallbackTemplate.content.cloneNode(true));
+      }
+      const thumb = makeElement("img", "item-thumb");
+      thumb.alt = "";
+      thumb.loading = "lazy";
+      thumb.decoding = "async";
+      thumb.hidden = true;
+      thumbWrap.appendChild(thumb);
+      row.appendChild(thumbWrap);
+
+      const main = makeElement("div", "search-result-main");
+      const titleText =
+        typeof item.title === "string" && item.title.trim()
+          ? item.title.trim()
+          : typeof item.id === "string"
+            ? item.id
+            : "";
+      const title = makeElement("p", "search-result-title", titleText);
+      title.title = titleText;
+      main.appendChild(title);
+      const uploader =
+        typeof item.uploader === "string" && item.uploader.trim()
+          ? item.uploader.trim()
+          : t("search.noUploader");
+      const duration = formatSearchDuration(
+        item.duration_secs !== undefined ? item.duration_secs : item.durationSecs
+      );
+      const meta = makeElement(
+        "p",
+        "search-result-meta",
+        duration ? uploader + " · " + duration : uploader
+      );
+      main.appendChild(meta);
+      row.appendChild(main);
+
+      const actions = makeElement("div", "search-result-actions");
+      const audioBtn = makeElement(
+        "button",
+        "btn btn-primary btn-tiny",
+        t("search.audioAction")
+      );
+      audioBtn.type = "button";
+      audioBtn.addEventListener("click", () => {
+        void handleSearchResultAction("audio", item, audioBtn);
+      });
+      const videoBtn = makeElement(
+        "button",
+        "btn btn-glass btn-tiny",
+        t("search.videoAction")
+      );
+      videoBtn.type = "button";
+      videoBtn.addEventListener("click", () => {
+        void handleSearchResultAction("video", item, videoBtn);
+      });
+      const grabberBtn = makeElement(
+        "button",
+        "btn btn-ghost btn-tiny",
+        t("search.grabberAction")
+      );
+      grabberBtn.type = "button";
+      grabberBtn.addEventListener("click", () => {
+        void handleSearchResultAction("grabber", item, grabberBtn);
+      });
+      actions.append(audioBtn, videoBtn, grabberBtn);
+      row.appendChild(actions);
+      els.searchResults.appendChild(row);
+
+      const thumbnailUrl =
+        typeof item.thumbnail_url === "string"
+          ? item.thumbnail_url
+          : typeof item.thumbnailUrl === "string"
+            ? item.thumbnailUrl
+            : "";
+      applyThumbnail(thumb, thumbnailUrl);
+    }
+  }
+
+  async function handleSearchResultAction(kind, item, button) {
+    const url =
+      typeof item.webpage_url === "string"
+        ? item.webpage_url.trim()
+        : typeof item.webpageUrl === "string"
+          ? item.webpageUrl.trim()
+          : "";
+    if (!url) {
+      return;
+    }
+    if (button) {
+      button.disabled = true;
+    }
+    const title = typeof item.title === "string" && item.title.trim() ? item.title.trim() : url;
+    try {
+      if (kind === "audio") {
+        await invoke("enqueue_url", {
+          url,
+          quality: "audio",
+          audioFormat: state.config.audioFormat || "mp3",
+          audioQuality: state.config.audioQuality || "best",
+          embedMetadata: state.config.embedMetadata !== false,
+          embedThumbnail: state.config.embedThumbnail !== false,
+        });
+        showToast(t("search.addedAudio", { title }), "success");
+      } else if (kind === "video") {
+        await invoke("enqueue_url", {
+          url,
+          quality: "best",
+          audioFormat: null,
+          audioQuality: null,
+          embedMetadata: null,
+          embedThumbnail: null,
+        });
+        showToast(t("search.addedVideo", { title }), "success");
+      } else if (kind === "grabber") {
+        const result = await invoke("capture_urls", {
+          text: url,
+          quality: null,
+          audioFormat: null,
+          audioQuality: null,
+          embedMetadata: null,
+          embedThumbnail: null,
+        });
+        const packages = Number(result && result.packages) || 0;
+        if (packages <= 0) {
+          throw new Error(t("search.actionError"));
+        }
+        showToast(t("search.addedGrabber", { title }), "success");
+      }
+    } catch (error) {
+      showToast(normalizeError(error) || t("search.actionError"), "error");
+    } finally {
+      if (button) {
+        button.disabled = false;
+      }
+    }
+  }
+
+  async function performSearch(rawQuery) {
+    const query = String(rawQuery || "").trim();
+    if (!query) {
+      showToast(t("errors.searchQueryRequired"), "info");
+      return;
+    }
+    const sequence = ++state.searchSeq;
+    state.searchOpen = true;
+    state.searchQuery = query;
+    state.searchLoading = true;
+    state.searchError = "";
+    state.searchResults = [];
+    renderSearchPanel();
+    try {
+      const results = await invoke("search_media", {
+        source: state.searchSource,
+        query,
+        limit: 10,
+      });
+      if (sequence !== state.searchSeq) {
+        return;
+      }
+      state.searchLoading = false;
+      state.searchResults = Array.isArray(results) ? results : [];
+      renderSearchPanel();
+    } catch (error) {
+      if (sequence !== state.searchSeq) {
+        return;
+      }
+      const raw =
+        typeof error === "string"
+          ? error
+          : error && typeof error.message === "string"
+            ? error.message
+            : "";
+      if (raw.includes("ERR_SEARCH_CANCELLED")) {
+        return;
+      }
+      state.searchLoading = false;
+      state.searchError = normalizeError(error) || t("search.error");
+      state.searchResults = [];
+      renderSearchPanel();
+    }
+  }
+
+  function handleSearchSourceChange(source) {
+    if (source !== "youtube" && source !== "soundcloud") {
+      return;
+    }
+    if (state.searchSource === source) {
+      updateSearchSourceButtons();
+      return;
+    }
+    state.searchSource = source;
+    updateSearchSourceButtons();
+    if (state.searchOpen && state.searchQuery.trim()) {
+      void performSearch(state.searchQuery);
+    }
+  }
+
+  function closeSearchPanel() {
+    state.searchOpen = false;
+    state.searchSeq += 1;
+    state.searchLoading = false;
+    state.searchError = "";
+    state.searchResults = [];
+    state.searchQuery = "";
+    clearSearchResultsDom();
+    if (els.searchStatus) {
+      els.searchStatus.hidden = true;
+      setText(els.searchStatus, "");
+      els.searchStatus.dataset.state = "";
+    }
+    if (els.searchPanel) {
+      els.searchPanel.hidden = true;
+    }
+    updateSearchSourceButtons();
+  }
+
+  function handleDocumentPointerDown(event) {
+    if (!state.searchOpen) {
+      return;
+    }
+    const target = event.target;
+    if (!(target instanceof Element)) {
+      return;
+    }
+    if (els.searchPanel && els.searchPanel.contains(target)) {
+      return;
+    }
+    if (els.omnibarForm && els.omnibarForm.contains(target)) {
+      return;
+    }
+    closeSearchPanel();
+  }
+
   function handleOmnibarSubmit(event) {
     if (event) {
       event.preventDefault();
@@ -1106,6 +1925,14 @@
       return;
     }
 
+    if (!/^https?:\/\//i.test(rawValue)) {
+      void performSearch(rawValue);
+      return;
+    }
+    if (state.searchOpen) {
+      closeSearchPanel();
+    }
+
     const target = state.omnibarTarget === "downloads" ? "downloads" : "grabber";
     els.omnibarInput.value = "";
     showToast(t("omnibar.resolvingToast"), "info");
@@ -1122,6 +1949,10 @@
           const result = await invoke("capture_urls", {
             text: urls.join("\n"),
             quality: null,
+            audioFormat: null,
+            audioQuality: null,
+            embedMetadata: null,
+            embedThumbnail: null,
           });
           const packages = Number(result && result.packages) || 0;
           const failed = Number(result && result.failed) || 0;
@@ -1146,6 +1977,10 @@
           const result = await invoke("enqueue_urls", {
             text: urls.join("\n"),
             quality: null,
+            audioFormat: null,
+            audioQuality: null,
+            embedMetadata: null,
+            embedThumbnail: null,
           });
           const added = Number(result && result.added) || 0;
           const failed = Number(result && result.failed) || 0;
@@ -1171,6 +2006,10 @@
           const added = await invoke("enqueue_url", {
             url: urls[0],
             quality: null,
+            audioFormat: null,
+            audioQuality: null,
+            embedMetadata: null,
+            embedThumbnail: null,
           });
           const count = typeof added === "number" ? added : Number(added) || 0;
           showToast(
@@ -1193,15 +2032,44 @@
   }
 
   function handleGlobalKeydown(event) {
+    const player = window.MediaGlassPlayer || null;
     if (event.key === "Escape") {
+      if (
+        player &&
+        typeof player.closePreviewIfOpen === "function" &&
+        player.closePreviewIfOpen()
+      ) {
+        event.preventDefault();
+        return;
+      }
       if (els.deleteModal && !els.deleteModal.hidden) {
         event.preventDefault();
         closeDeleteModal();
         return;
       }
+      if (state.searchOpen) {
+        event.preventDefault();
+        closeSearchPanel();
+        return;
+      }
       if (isModalOpen()) {
         event.preventDefault();
         closeNewDownloadModal();
+        return;
+      }
+      if (
+        player &&
+        typeof player.closeAudioIfOpen === "function" &&
+        player.closeAudioIfOpen()
+      ) {
+        event.preventDefault();
+        return;
+      }
+    }
+    if (player && typeof player.handleSpace === "function") {
+      const blockingLayer =
+        (els.deleteModal && !els.deleteModal.hidden) || state.searchOpen || isModalOpen();
+      if (!blockingLayer && player.handleSpace(event)) {
         return;
       }
     }
@@ -1323,6 +2191,43 @@
     }
   }
 
+  function platformClassKey(value) {
+    const normalized = String(value || "").trim().toLowerCase();
+    if (normalized === "youtube music") {
+      return "youtube";
+    }
+    return normalized.replace(/[^a-z0-9]+/g, "-");
+  }
+
+  function updateAudioOptionsRow() {
+    const isYtdlp = Boolean(
+      state.detectedPlatform && YTDLP_PLATFORMS.includes(state.detectedPlatform)
+    );
+    const isAudio = Boolean(
+      isYtdlp && els.youtubeQuality && els.youtubeQuality.value === "audio"
+    );
+    if (els.audioOptionsRow) {
+      els.audioOptionsRow.hidden = !isAudio;
+    }
+  }
+
+  function selectedAudioOptions() {
+    return {
+      audioFormat: els.youtubeAudioFormat
+        ? els.youtubeAudioFormat.value
+        : state.config.audioFormat || "mp3",
+      audioQuality: els.youtubeAudioQuality
+        ? els.youtubeAudioQuality.value
+        : state.config.audioQuality || "best",
+      embedMetadata: els.youtubeEmbedMetadata
+        ? Boolean(els.youtubeEmbedMetadata.checked)
+        : state.config.embedMetadata !== false,
+      embedThumbnail: els.youtubeEmbedThumbnail
+        ? Boolean(els.youtubeEmbedThumbnail.checked)
+        : state.config.embedThumbnail !== false,
+    };
+  }
+
   function setPlatformBadge(platform, mode) {
     els.platformBadge.classList.remove(
       "is-empty",
@@ -1335,7 +2240,7 @@
       "is-direct"
     );
     for (const ytdlpPlatform of YTDLP_PLATFORMS) {
-      els.platformBadge.classList.remove("is-" + ytdlpPlatform.toLowerCase());
+      els.platformBadge.classList.remove("is-" + platformClassKey(ytdlpPlatform));
     }
     for (const hosterClass of ["is-mediafire", "is-pixeldrain", "is-gofile", "is-gdrive", "is-dropbox"]) {
       els.platformBadge.classList.remove(hosterClass);
@@ -1343,6 +2248,10 @@
     els.platformBadge.classList.add(`is-${mode}`);
 
     const detectedName = mode === "detected" && platform ? platform : null;
+    if (mode !== "pending" && state.lastDetectedPlatform !== detectedName) {
+      state.lastDetectedPlatform = detectedName;
+      state.qualityUserOverride = false;
+    }
     state.detectedPlatform = detectedName;
     const isYtDlpPlatform = Boolean(detectedName && YTDLP_PLATFORMS.includes(detectedName));
     if (els.youtubeQualityRow) {
@@ -1359,9 +2268,13 @@
       } else if (detectedName === "Directo") {
         els.platformBadge.classList.add("is-direct");
       } else if (isYtDlpPlatform) {
-        els.platformBadge.classList.add("is-" + detectedName.toLowerCase());
+        els.platformBadge.classList.add("is-" + platformClassKey(detectedName));
         if (els.youtubeQuality) {
-          els.youtubeQuality.value = state.config.defaultYoutubeQuality || "best";
+          if (AUTO_AUDIO_PLATFORMS.includes(detectedName) && !state.qualityUserOverride) {
+            els.youtubeQuality.value = "audio";
+          } else if (!state.qualityUserOverride) {
+            els.youtubeQuality.value = state.config.defaultYoutubeQuality || "best";
+          }
         }
       } else {
         const hosterClass = HOSTER_CLASS_MAP[detectedName.toLowerCase()];
@@ -1377,6 +2290,7 @@
       els.platformBadge.textContent = t("downloads.platformEmpty");
     }
 
+    updateAudioOptionsRow();
     const unsupported = mode === "unsupported";
     els.urlInput.classList.toggle("is-invalid", unsupported);
     els.urlInput.setAttribute("aria-invalid", unsupported ? "true" : "false");
@@ -1416,6 +2330,8 @@
     if (els.urlLinesHint) {
       setText(els.urlLinesHint, "");
     }
+    state.qualityUserOverride = false;
+    state.lastDetectedPlatform = null;
     setPlatformBadge(null, "empty");
   }
 
@@ -1437,6 +2353,7 @@
       YTDLP_PLATFORMS.includes(state.detectedPlatform) && els.youtubeQuality
         ? els.youtubeQuality.value
         : null;
+    const audioOptions = selectedAudioOptions();
 
     // El modal se cierra de inmediato: la resolución ocurre en segundo plano.
     resetDownloadModalComposer();
@@ -1455,7 +2372,11 @@
 
         let message = "";
         if (urls.length > 1) {
-          const result = await invoke("enqueue_urls", { text: rawText, quality });
+          const result = await invoke("enqueue_urls", {
+            text: rawText,
+            quality,
+            ...audioOptions,
+          });
           const added = Number(result && result.added) || 0;
           const failed = Number(result && result.failed) || 0;
           const urlsAdded = Number(result && result.urlsAdded) || 0;
@@ -1475,7 +2396,11 @@
               ? t("omnibar.bulkAddedSingle", { urls: urlsAdded, skipped }) + "."
               : t("omnibar.bulkAddedMany", { added, urls: urlsAdded, skipped }) + ".";
         } else {
-          const added = await invoke("enqueue_url", { url: urls[0], quality });
+          const added = await invoke("enqueue_url", {
+            url: urls[0],
+            quality,
+            ...audioOptions,
+          });
           const count = typeof added === "number" ? added : Number(added) || 0;
           message =
             count === 1
@@ -1518,6 +2443,10 @@
     const defaultYoutubeQuality = ["best", "1080", "720", "audio"].includes(qualityRaw)
       ? qualityRaw
       : "best";
+    const audioFormatRaw = els.prefAudioFormat ? els.prefAudioFormat.value : "mp3";
+    const audioFormat = AUDIO_FORMATS.includes(audioFormatRaw) ? audioFormatRaw : "mp3";
+    const audioQualityRaw = els.prefAudioQuality ? els.prefAudioQuality.value : "best";
+    const audioQuality = AUDIO_QUALITIES.includes(audioQualityRaw) ? audioQualityRaw : "best";
     return {
       maxConcurrentDownloads,
       speedLimitKbps,
@@ -1527,6 +2456,10 @@
       clipboardMonitor: Boolean(els.prefClipboard.checked),
       clipboardAutoEnqueue: els.prefClipboardMode.value === "auto",
       defaultYoutubeQuality,
+      audioFormat,
+      audioQuality,
+      embedMetadata: Boolean(els.prefEmbedMetadata && els.prefEmbedMetadata.checked),
+      embedThumbnail: Boolean(els.prefEmbedThumbnail && els.prefEmbedThumbnail.checked),
       startWithWindows: Boolean(els.prefStartWindows && els.prefStartWindows.checked),
       autoCheckUpdates: Boolean(els.prefAutoUpdates && els.prefAutoUpdates.checked),
       language: normalizeLanguageSetting(els.prefLanguage ? els.prefLanguage.value : "auto"),
@@ -1547,6 +2480,10 @@
       prefs.clipboardMonitor !== Boolean(state.config.clipboardMonitor) ||
       prefs.clipboardAutoEnqueue !== Boolean(state.config.clipboardAutoEnqueue) ||
       prefs.defaultYoutubeQuality !== state.config.defaultYoutubeQuality ||
+      prefs.audioFormat !== (state.config.audioFormat || "mp3") ||
+      prefs.audioQuality !== (state.config.audioQuality || "best") ||
+      prefs.embedMetadata !== (state.config.embedMetadata !== false) ||
+      prefs.embedThumbnail !== (state.config.embedThumbnail !== false) ||
       prefs.startWithWindows !== Boolean(state.config.startWithWindows) ||
       prefs.autoCheckUpdates !== (state.config.autoCheckUpdates !== false) ||
       prefs.language !== normalizeLanguageSetting(state.config.language)
@@ -1720,6 +2657,10 @@
         clipboardAutoEnqueue: prefs.clipboardAutoEnqueue,
         notificationsEnabled: prefs.notificationsEnabled,
         defaultYoutubeQuality: prefs.defaultYoutubeQuality,
+        audioFormat: prefs.audioFormat,
+        audioQuality: prefs.audioQuality,
+        embedMetadata: prefs.embedMetadata,
+        embedThumbnail: prefs.embedThumbnail,
         startWithWindows: prefs.startWithWindows,
         autoCheckUpdates: prefs.autoCheckUpdates,
         language: prefs.language,
@@ -1756,6 +2697,138 @@
     return element;
   }
 
+  const thumbnailLoadState = new WeakMap();
+
+  function isValidThumbnailDataUri(value) {
+    return (
+      typeof value === "string" &&
+      /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/.test(value.trim())
+    );
+  }
+
+  function releaseThumbnail(thumbEl) {
+    if (!thumbEl) {
+      return;
+    }
+    const state = thumbnailLoadState.get(thumbEl);
+    if (state) {
+      state.controller.abort();
+      thumbnailLoadState.delete(thumbEl);
+    }
+    thumbEl.hidden = true;
+    thumbEl.removeAttribute("src");
+    thumbEl.classList.remove("is-loaded");
+    const container = thumbEl.parentElement;
+    if (container) {
+      container.classList.remove("has-thumb");
+    }
+    delete thumbEl.dataset.thumbUrl;
+    delete thumbEl.dataset.thumbState;
+  }
+
+  function releaseThumbnailsIn(container) {
+    if (!container) {
+      return;
+    }
+    for (const thumb of container.querySelectorAll(".item-thumb")) {
+      releaseThumbnail(thumb);
+    }
+  }
+
+  async function loadThumbnailData(thumbEl, url) {
+    const controller = new AbortController();
+    thumbnailLoadState.set(thumbEl, { controller, url });
+    try {
+      const dataUri = await invoke("get_thumbnail_data", { url });
+      if (thumbnailLoadState.get(thumbEl)?.controller !== controller) {
+        return;
+      }
+      if (!isValidThumbnailDataUri(dataUri)) {
+        thumbnailLoadState.delete(thumbEl);
+        thumbEl.dataset.thumbState = "failed";
+        return;
+      }
+      const container = thumbEl.parentElement;
+      thumbEl.addEventListener(
+        "load",
+        () => {
+          if (thumbnailLoadState.get(thumbEl)?.controller !== controller) {
+            return;
+          }
+          thumbEl.dataset.thumbState = "loaded";
+          thumbEl.hidden = false;
+          thumbEl.classList.add("is-loaded");
+          if (container) {
+            container.classList.add("has-thumb");
+          }
+        },
+        { once: true, signal: controller.signal }
+      );
+      thumbEl.addEventListener(
+        "error",
+        () => {
+          if (thumbnailLoadState.get(thumbEl)?.controller !== controller) {
+            return;
+          }
+          releaseThumbnail(thumbEl);
+          thumbEl.dataset.thumbUrl = url;
+          thumbEl.dataset.thumbState = "failed";
+        },
+        { once: true, signal: controller.signal }
+      );
+      thumbEl.hidden = false;
+      thumbEl.src = dataUri.trim();
+    } catch (_error) {
+      if (thumbnailLoadState.get(thumbEl)?.controller === controller) {
+        thumbnailLoadState.delete(thumbEl);
+        thumbEl.dataset.thumbState = "failed";
+      }
+    }
+  }
+
+  function applyThumbnail(thumbEl, rawUrl) {
+    if (!thumbEl) {
+      return;
+    }
+    const url =
+      typeof rawUrl === "string" && /^https:\/\//i.test(rawUrl.trim())
+        ? rawUrl.trim()
+        : "";
+    if (!url) {
+      if (thumbEl.dataset.thumbUrl || thumbEl.getAttribute("src")) {
+        releaseThumbnail(thumbEl);
+      }
+      return;
+    }
+    if (
+      thumbEl.dataset.thumbUrl === url &&
+      ["loading", "loaded", "failed"].includes(thumbEl.dataset.thumbState || "")
+    ) {
+      return;
+    }
+    releaseThumbnail(thumbEl);
+    thumbEl.dataset.thumbUrl = url;
+    thumbEl.dataset.thumbState = "loading";
+    void loadThumbnailData(thumbEl, url);
+  }
+
+  async function handleClearThumbnailCache() {
+    const button = els.clearThumbnailCacheBtn;
+    if (!button || button.disabled) {
+      return;
+    }
+    button.disabled = true;
+    try {
+      const removed = await invoke("clear_thumbnail_cache");
+      const count = Number(removed) || 0;
+      showToast(t("toast.thumbnailCacheCleared", { count }), "success");
+    } catch (error) {
+      showToast(normalizeError(error), "error");
+    } finally {
+      button.disabled = false;
+    }
+  }
+
   function applyLinkGrabberPackages(packages) {
     state.linkPackages = Array.isArray(packages)
       ? packages.filter((item) => item && typeof item.id === "string")
@@ -1766,10 +2839,23 @@
         state.grabberExpanded.delete(id);
       }
     }
+    for (const id of Array.from(state.grabberSelectedIds)) {
+      if (!validIds.has(id)) {
+        state.grabberSelectedIds.delete(id);
+      }
+    }
+    if (state.grabberSelectionAnchor && !validIds.has(state.grabberSelectionAnchor)) {
+      state.grabberSelectionAnchor = null;
+    }
     updateLinkGrabberUi();
   }
 
   function updateLinkGrabberUi() {
+    if (state.uiSuspended) {
+      state.grabberDirty = true;
+      return;
+    }
+    state.grabberDirty = false;
     const totalLinks = state.linkPackages.reduce(
       (sum, item) => sum + (Array.isArray(item.tasks) ? item.tasks.length : 0),
       0
@@ -1788,12 +2874,190 @@
       els.grabberClearBtn.disabled = state.linkPackages.length === 0;
     }
     renderLinkGrabberList();
+    updateGrabberSelectionUi();
+  }
+
+  function updateGrabberSelectionUi() {
+    const validIds = new Set(state.linkPackages.map((item) => item.id));
+    for (const id of Array.from(state.grabberSelectedIds)) {
+      if (!validIds.has(id)) {
+        state.grabberSelectedIds.delete(id);
+      }
+    }
+    if (state.grabberSelectionAnchor && !validIds.has(state.grabberSelectionAnchor)) {
+      state.grabberSelectionAnchor = null;
+    }
+    if (els.grabberList) {
+      for (const card of els.grabberList.querySelectorAll(".grabber-package")) {
+        const packageId = card.dataset.packageId || "";
+        const selected = state.grabberSelectedIds.has(packageId);
+        card.classList.toggle("is-selected", selected);
+        const checkbox = card.querySelector(".grabber-package-checkbox");
+        if (checkbox && checkbox.checked !== selected) {
+          checkbox.checked = selected;
+        }
+      }
+    }
+    const total = state.linkPackages.length;
+    const count = state.grabberSelectedIds.size;
+    if (els.grabberSelectAllCheckbox) {
+      els.grabberSelectAllCheckbox.disabled = total === 0 || state.grabberBatchBusy;
+      els.grabberSelectAllCheckbox.checked = total > 0 && count === total;
+      els.grabberSelectAllCheckbox.indeterminate = count > 0 && count < total;
+    }
+    if (els.grabberBatchBar) {
+      setHidden(els.grabberBatchBar, count === 0);
+      if (count > 0) {
+        setText(
+          els.grabberBatchCount,
+          count === 1
+            ? t("linkgrabber.selectedOne")
+            : t("linkgrabber.selectedMany", { count })
+        );
+        setText(els.grabberStartSelectedBtn, t("linkgrabber.startSelected", { count }));
+        setText(els.grabberRemoveSelectedBtn, t("linkgrabber.removeSelected", { count }));
+        if (els.grabberStartSelectedBtn) {
+          els.grabberStartSelectedBtn.disabled = state.grabberBatchBusy;
+        }
+        if (els.grabberRemoveSelectedBtn) {
+          els.grabberRemoveSelectedBtn.disabled = state.grabberBatchBusy;
+        }
+        if (els.grabberClearSelectionBtn) {
+          els.grabberClearSelectionBtn.disabled = state.grabberBatchBusy;
+        }
+      }
+    }
+  }
+
+  function handleGrabberPackageSelectionClick(packageId, checked, shiftKey) {
+    const ids = state.linkPackages.map((item) => item.id);
+    const anchor = state.grabberSelectionAnchor;
+    if (shiftKey && anchor && anchor !== packageId) {
+      const from = ids.indexOf(anchor);
+      const to = ids.indexOf(packageId);
+      if (from !== -1 && to !== -1) {
+        const start = Math.min(from, to);
+        const end = Math.max(from, to);
+        for (let index = start; index <= end; index += 1) {
+          if (checked) {
+            state.grabberSelectedIds.add(ids[index]);
+          } else {
+            state.grabberSelectedIds.delete(ids[index]);
+          }
+        }
+      }
+    } else if (checked) {
+      state.grabberSelectedIds.add(packageId);
+    } else {
+      state.grabberSelectedIds.delete(packageId);
+    }
+    state.grabberSelectionAnchor = packageId;
+    updateGrabberSelectionUi();
+  }
+
+  function handleGrabberSelectAllChange() {
+    const checked = Boolean(els.grabberSelectAllCheckbox && els.grabberSelectAllCheckbox.checked);
+    state.grabberSelectedIds.clear();
+    if (checked) {
+      for (const pkg of state.linkPackages) {
+        state.grabberSelectedIds.add(pkg.id);
+      }
+    }
+    state.grabberSelectionAnchor = null;
+    updateGrabberSelectionUi();
+  }
+
+  function clearGrabberSelection() {
+    state.grabberSelectedIds.clear();
+    state.grabberSelectionAnchor = null;
+    updateGrabberSelectionUi();
+  }
+
+  async function handleStartSelectedGrabber() {
+    if (state.grabberBatchBusy) {
+      return;
+    }
+    const ids = Array.from(state.grabberSelectedIds).filter((id) =>
+      state.linkPackages.some((pkg) => pkg.id === id)
+    );
+    if (ids.length === 0) {
+      return;
+    }
+    state.grabberBatchBusy = true;
+    updateGrabberSelectionUi();
+    try {
+      const moved = await invoke("start_linkgrabber_packages", { packageIds: ids });
+      const count = Number(moved) || 0;
+      state.grabberSelectedIds.clear();
+      state.grabberSelectionAnchor = null;
+      if (count > 0) {
+        const selectedSet = new Set(ids);
+        applyLinkGrabberPackages(
+          state.linkPackages.filter((pkg) => !selectedSet.has(pkg.id))
+        );
+        showView("downloads");
+      }
+      showToast(
+        count > 0
+          ? count === 1
+            ? t("toast.grabberMovedOne")
+            : t("toast.grabberMovedMany", { count })
+          : t("toast.grabberEmpty"),
+        count > 0 ? "success" : "info"
+      );
+    } catch (error) {
+      showToast(normalizeError(error), "error");
+    } finally {
+      state.grabberBatchBusy = false;
+      updateGrabberSelectionUi();
+    }
+  }
+
+  async function handleRemoveSelectedGrabber() {
+    if (state.grabberBatchBusy) {
+      return;
+    }
+    const ids = Array.from(state.grabberSelectedIds).filter((id) =>
+      state.linkPackages.some((pkg) => pkg.id === id)
+    );
+    if (ids.length === 0) {
+      return;
+    }
+    state.grabberBatchBusy = true;
+    updateGrabberSelectionUi();
+    try {
+      const removed = Number(await invoke("remove_linkgrabber_packages", { packageIds: ids })) || 0;
+      state.grabberSelectedIds.clear();
+      state.grabberSelectionAnchor = null;
+      if (removed > 0) {
+        const selectedSet = new Set(ids);
+        applyLinkGrabberPackages(
+          state.linkPackages.filter((pkg) => !selectedSet.has(pkg.id))
+        );
+      }
+      showToast(
+        removed === 1
+          ? t("toast.grabberSelectedRemovedOne")
+          : removed > 1
+            ? t("toast.grabberSelectedRemovedMany", { count: removed })
+            : t("toast.grabberEmpty"),
+        removed > 0 ? "success" : "info"
+      );
+    } catch (error) {
+      showToast(normalizeError(error), "error");
+    } finally {
+      state.grabberBatchBusy = false;
+      updateGrabberSelectionUi();
+    }
   }
 
   async function handleStartGrabberPackage(packageId) {
     try {
       const moved = await invoke("start_linkgrabber_package", { packageId });
       const count = Number(moved) || 0;
+      if (count > 0) {
+        showView("downloads");
+      }
       showToast(
         count === 1
           ? t("toast.grabberMovedOne")
@@ -1851,6 +3115,9 @@
     try {
       const moved = await invoke("start_all_linkgrabber");
       const count = Number(moved) || 0;
+      if (count > 0) {
+        showView("downloads");
+      }
       showToast(
         count > 0
           ? count === 1
@@ -1891,6 +3158,7 @@
       YTDLP_PLATFORMS.includes(state.detectedPlatform) && els.youtubeQuality
         ? els.youtubeQuality.value
         : null;
+    const audioOptions = selectedAudioOptions();
 
     // Cerrar el modal de inmediato y resolver el lote en segundo plano.
     resetDownloadModalComposer();
@@ -1906,7 +3174,11 @@
             return;
           }
         }
-        const result = await invoke("capture_urls", { text: rawText, quality });
+        const result = await invoke("capture_urls", {
+          text: rawText,
+          quality,
+          ...audioOptions,
+        });
         const packages = Number(result && result.packages) || 0;
         const failed = Number(result && result.failed) || 0;
         if (packages <= 0) {
@@ -1942,19 +3214,51 @@
     if (!payload || typeof payload !== "object") {
       return;
     }
-    const message = typeof payload.message === "string" ? payload.message.trim() : "";
+    const raw = typeof payload.message === "string" ? payload.message.trim() : "";
+    const message = localizeErrorMessage(raw, "");
     if (message) {
       showToast(message, payload.success ? "success" : "info");
     }
   }
 
-  function buildGrabberPackageElement(pkg) {
+  function buildGrabberPackageElement(pkg, taskRowBudget) {
     const tasks = Array.isArray(pkg.tasks) ? pkg.tasks : [];
     const expanded = state.grabberExpanded.has(pkg.id);
     const card = makeElement("article", "grabber-package glass");
     card.dataset.packageId = pkg.id;
+    if (state.grabberSelectedIds.has(pkg.id)) {
+      card.classList.add("is-selected");
+    }
 
     const head = makeElement("div", "grabber-package-head");
+    const selectLabel = makeElement("label", "select-check grabber-select");
+    selectLabel.title = t("linkgrabber.selectPackageTitle");
+    const selectCheckbox = makeElement("input", "grabber-package-checkbox");
+    selectCheckbox.type = "checkbox";
+    selectCheckbox.checked = state.grabberSelectedIds.has(pkg.id);
+    selectCheckbox.setAttribute(
+      "aria-label",
+      t("linkgrabber.selectPackageAria", {
+        title: typeof pkg.title === "string" && pkg.title.trim() ? pkg.title.trim() : pkg.id,
+      })
+    );
+    selectCheckbox.addEventListener("click", (event) => {
+      event.stopPropagation();
+      handleGrabberPackageSelectionClick(pkg.id, selectCheckbox.checked, event.shiftKey);
+    });
+    selectLabel.appendChild(selectCheckbox);
+    head.appendChild(selectLabel);
+    const thumbWrap = makeElement("div", "grabber-package-thumb task-icon");
+    if (els.thumbFallbackTemplate && els.thumbFallbackTemplate.content) {
+      thumbWrap.appendChild(els.thumbFallbackTemplate.content.cloneNode(true));
+    }
+    const thumbImg = makeElement("img", "item-thumb grabber-thumb");
+    thumbImg.alt = "";
+    thumbImg.loading = "lazy";
+    thumbImg.decoding = "async";
+    thumbImg.hidden = true;
+    thumbWrap.appendChild(thumbImg);
+    head.appendChild(thumbWrap);
     head.appendChild(
       makeElement("span", "provider-badge " + providerClass(pkg.platform), pkg.platform || "yt-dlp")
     );
@@ -2018,10 +3322,14 @@
       qualitySelect.value = pkg.quality;
       qualitySelect.addEventListener("change", async () => {
         try {
-          const result = await invoke("update_linkgrabber_package", {
-            packageId: pkg.id,
-            quality: qualitySelect.value,
-          });
+          const payload = { packageId: pkg.id, quality: qualitySelect.value };
+          if (qualitySelect.value === "audio") {
+            payload.audioFormat =
+              pkg.audioFormat || pkg.audio_format || state.config.audioFormat || "mp3";
+            payload.audioQuality =
+              pkg.audioQuality || pkg.audio_quality || state.config.audioQuality || "best";
+          }
+          const result = await invoke("update_linkgrabber_package", payload);
           if (Array.isArray(result)) {
             applyLinkGrabberPackages(result);
           }
@@ -2031,6 +3339,79 @@
         }
       });
       controls.appendChild(qualitySelect);
+
+      const isAudioPackage =
+        pkg.quality === "audio" || Boolean(pkg.audioOnly) || Boolean(pkg.audio_only);
+      if (isAudioPackage) {
+        const formatValue = pkg.audioFormat || pkg.audio_format || state.config.audioFormat || "mp3";
+        const formatSelect = makeElement(
+          "select",
+          "youtube-quality-select grabber-package-audio-format"
+        );
+        formatSelect.setAttribute("aria-label", t("linkgrabber.audioFormatAria"));
+        for (const [value, label] of [
+          ["mp3", t("downloads.audioFormatMp3")],
+          ["m4a", t("downloads.audioFormatM4a")],
+          ["opus", t("downloads.audioFormatOpus")],
+          ["flac", t("downloads.audioFormatFlac")],
+        ]) {
+          const option = makeElement("option", null, label);
+          option.value = value;
+          formatSelect.appendChild(option);
+        }
+        formatSelect.value = AUDIO_FORMATS.includes(formatValue) ? formatValue : "mp3";
+        formatSelect.addEventListener("change", async () => {
+          try {
+            const result = await invoke("update_linkgrabber_package", {
+              packageId: pkg.id,
+              audioFormat: formatSelect.value,
+            });
+            if (Array.isArray(result)) {
+              applyLinkGrabberPackages(result);
+            }
+            showToast(t("toast.packageQualityUpdated"), "success");
+          } catch (error) {
+            showToast(normalizeError(error), "error");
+          }
+        });
+        controls.appendChild(formatSelect);
+
+        const bitrateValue =
+          pkg.audioQuality || pkg.audio_quality || state.config.audioQuality || "best";
+        const qualityAudioSelect = makeElement(
+          "select",
+          "youtube-quality-select grabber-package-audio-quality"
+        );
+        qualityAudioSelect.setAttribute("aria-label", t("linkgrabber.audioQualityAria"));
+        for (const [value, label] of [
+          ["best", t("downloads.audioQualityBest")],
+          ["320", t("downloads.audioQuality320")],
+          ["192", t("downloads.audioQuality192")],
+          ["128", t("downloads.audioQuality128")],
+        ]) {
+          const option = makeElement("option", null, label);
+          option.value = value;
+          qualityAudioSelect.appendChild(option);
+        }
+        qualityAudioSelect.value = AUDIO_QUALITIES.includes(bitrateValue)
+          ? bitrateValue
+          : "best";
+        qualityAudioSelect.addEventListener("change", async () => {
+          try {
+            const result = await invoke("update_linkgrabber_package", {
+              packageId: pkg.id,
+              audioQuality: qualityAudioSelect.value,
+            });
+            if (Array.isArray(result)) {
+              applyLinkGrabberPackages(result);
+            }
+            showToast(t("toast.packageQualityUpdated"), "success");
+          } catch (error) {
+            showToast(normalizeError(error), "error");
+          }
+        });
+        controls.appendChild(qualityAudioSelect);
+      }
     }
 
     const startBtn = makeElement("button", "btn btn-primary btn-tiny", t("linkgrabber.startPackage"));
@@ -2069,8 +3450,11 @@
 
     const taskList = makeElement("div", "grabber-package-tasks");
     taskList.hidden = !expanded;
+    let renderedRows = 0;
     if (expanded) {
-      for (const task of tasks) {
+      const allowedRows = Math.max(0, Math.floor(Number(taskRowBudget) || 0));
+      const visibleTasks = tasks.slice(0, allowedRows);
+      for (const task of visibleTasks) {
         const row = makeElement("div", "grabber-task-row");
         row.appendChild(
           makeElement(
@@ -2088,25 +3472,100 @@
         );
         row.appendChild(removeTaskBtn);
         taskList.appendChild(row);
+        renderedRows += 1;
+      }
+      if (tasks.length > visibleTasks.length) {
+        taskList.appendChild(
+          makeElement(
+            "p",
+            "grabber-task-truncated",
+            t("linkgrabber.tasksTruncated", {
+              shown: visibleTasks.length,
+              total: tasks.length,
+            })
+          )
+        );
       }
     }
     card.appendChild(taskList);
-    return card;
+    const firstTaskThumbnail = tasks.find(
+      (task) => task && typeof task.thumbnail_url === "string" && task.thumbnail_url.trim()
+    );
+    const packageThumbnail =
+      pkg.thumbnailUrl ||
+      pkg.thumbnail_url ||
+      (firstTaskThumbnail ? firstTaskThumbnail.thumbnail_url : "");
+    applyThumbnail(thumbImg, packageThumbnail);
+    return { element: card, renderedRows };
+  }
+
+  function changeLinkGrabberPage(delta) {
+    const pageCount = Math.max(1, state.linkGrabberPageCount || 1);
+    const next = Math.max(0, Math.min(pageCount - 1, state.linkGrabberPage + delta));
+    if (next === state.linkGrabberPage) {
+      return;
+    }
+    state.linkGrabberPage = next;
+    renderLinkGrabberList();
+    if (els.mainBody) {
+      els.mainBody.scrollTop = 0;
+    }
   }
 
   function renderLinkGrabberList() {
     if (!els.grabberList) {
       return;
     }
-    els.grabberList.replaceChildren();
-    const hasPackages = state.linkPackages.length > 0;
-    setHidden(els.grabberEmpty, hasPackages);
-    setHidden(els.grabberList, !hasPackages);
-    if (!hasPackages) {
+    if (state.uiSuspended) {
+      state.grabberDirty = true;
       return;
     }
-    for (const pkg of state.linkPackages) {
-      els.grabberList.appendChild(buildGrabberPackageElement(pkg));
+    const total = state.linkPackages.length;
+    const hasPackages = total > 0;
+    setHidden(els.grabberEmpty, hasPackages);
+    setHidden(els.grabberList, !hasPackages);
+    const pageCount = Math.max(1, Math.ceil(total / GRABBER_PAGE_SIZE));
+    state.linkGrabberPageCount = pageCount;
+    state.linkGrabberPage = Math.max(0, Math.min(state.linkGrabberPage, pageCount - 1));
+    releaseThumbnailsIn(els.grabberList);
+    els.grabberList.replaceChildren();
+    if (!hasPackages) {
+      setHidden(els.grabberPagination, true);
+      return;
+    }
+
+    const start = state.linkGrabberPage * GRABBER_PAGE_SIZE;
+    const pagePackages = state.linkPackages.slice(start, start + GRABBER_PAGE_SIZE);
+    let remainingTaskRows = Math.max(0, GRABBER_MAX_ROWS_PER_PAGE - pagePackages.length);
+    for (const pkg of pagePackages) {
+      const rendered = buildGrabberPackageElement(pkg, remainingTaskRows);
+      remainingTaskRows = Math.max(0, remainingTaskRows - rendered.renderedRows);
+      els.grabberList.appendChild(rendered.element);
+    }
+
+    if (els.grabberPagination) {
+      const show = total > GRABBER_PAGE_SIZE;
+      setHidden(els.grabberPagination, !show);
+      if (show) {
+        const from = start + 1;
+        const to = start + pagePackages.length;
+        setText(
+          els.grabberPageInfo,
+          t("common.paginationInfo", {
+            from,
+            to,
+            total,
+            page: state.linkGrabberPage + 1,
+            pages: pageCount,
+          })
+        );
+        if (els.grabberPrevPage) {
+          els.grabberPrevPage.disabled = state.linkGrabberPage <= 0;
+        }
+        if (els.grabberNextPage) {
+          els.grabberNextPage.disabled = state.linkGrabberPage >= pageCount - 1;
+        }
+      }
     }
   }
 
@@ -2129,6 +3588,7 @@
     updatePixivLoginUi();
     updateXLoginUi();
     updateAccountsUi();
+    updateFfmpegUi();
     updateModalContext();
     updateNavConfigIndicator();
   }
@@ -2462,6 +3922,30 @@
     }
   }
 
+  function updateFfmpegUi() {
+    if (!els.configFfmpegStatus) {
+      return;
+    }
+    const text = !state.ffmpegVersionLoaded
+      ? t("accounts.checkingYtDlp")
+      : state.ffmpegVersion
+        ? t("settings.ffmpegVersion", { version: state.ffmpegVersion })
+        : t("settings.ffmpegNotInstalled");
+    setText(els.configFfmpegStatus, text);
+  }
+
+  async function refreshFfmpegStatus() {
+    try {
+      const version = await invoke("get_ffmpeg_status");
+      state.ffmpegVersion =
+        typeof version === "string" && version.trim() ? version.trim() : null;
+    } catch (_error) {
+      state.ffmpegVersion = null;
+    }
+    state.ffmpegVersionLoaded = true;
+    updateFfmpegUi();
+  }
+
   async function refreshYtDlpVersion() {
     try {
       const version = await invoke("get_yt_dlp_version");
@@ -2509,6 +3993,18 @@
     els.prefMaxConcurrent.value = String(state.config.maxConcurrentDownloads);
     els.prefSpeedLimit.value = String(state.config.speedLimitKbps || 0);
     els.prefYoutubeQuality.value = state.config.defaultYoutubeQuality || "best";
+    if (els.prefAudioFormat) {
+      els.prefAudioFormat.value = state.config.audioFormat || "mp3";
+    }
+    if (els.prefAudioQuality) {
+      els.prefAudioQuality.value = state.config.audioQuality || "best";
+    }
+    if (els.prefEmbedMetadata) {
+      els.prefEmbedMetadata.checked = state.config.embedMetadata !== false;
+    }
+    if (els.prefEmbedThumbnail) {
+      els.prefEmbedThumbnail.checked = state.config.embedThumbnail !== false;
+    }
     els.prefOrganize.checked = Boolean(state.config.organizeByPlatform);
     els.prefMinimizeTray.checked = Boolean(state.config.minimizeToTray);
     els.prefNotifications.checked = Boolean(state.config.notificationsEnabled);
@@ -2526,6 +4022,19 @@
     if (els.youtubeQuality) {
       els.youtubeQuality.value = state.config.defaultYoutubeQuality || "best";
     }
+    if (els.youtubeAudioFormat) {
+      els.youtubeAudioFormat.value = state.config.audioFormat || "mp3";
+    }
+    if (els.youtubeAudioQuality) {
+      els.youtubeAudioQuality.value = state.config.audioQuality || "best";
+    }
+    if (els.youtubeEmbedMetadata) {
+      els.youtubeEmbedMetadata.checked = state.config.embedMetadata !== false;
+    }
+    if (els.youtubeEmbedThumbnail) {
+      els.youtubeEmbedThumbnail.checked = state.config.embedThumbnail !== false;
+    }
+    updateAudioOptionsRow();
   }
 
   async function applyLanguageSetting(setting, persistRemote) {
@@ -2576,9 +4085,13 @@
     showView(state.activeView);
     updateConfigUi();
     updateConfigControls();
+    updateAboutUi();
     updateAddButton();
     updateLinkGrabberUi();
     updateModalContext();
+    if (state.searchOpen) {
+      renderSearchPanel();
+    }
     updateLogMeta();
     if (state.detectedPlatform) {
       setPlatformBadge(state.detectedPlatform, "detected");
@@ -2596,6 +4109,13 @@
     updateDashboard();
     updateDashboardRecent();
     updateLiveUpdateProgressUi();
+    renderResolveProgressUi();
+    if (
+      window.MediaGlassPlayer &&
+      typeof window.MediaGlassPlayer.refreshTranslations === "function"
+    ) {
+      window.MediaGlassPlayer.refreshTranslations();
+    }
   }
 
   async function handleYoutubeBrowserChange() {
@@ -2709,6 +4229,24 @@
         state.updatingCheck ? t("about.checkingUpdates") : t("about.checkUpdates")
       );
     }
+    const updateChannel = normalizeUpdateChannel(state.config.updateChannel);
+    for (const [button, channel] of [
+      [els.aboutChannelStable, "stable"],
+      [els.aboutChannelBeta, "beta"],
+    ]) {
+      if (!button) {
+        continue;
+      }
+      const active = updateChannel === channel;
+      button.classList.toggle("is-active", active);
+      button.setAttribute("aria-pressed", active ? "true" : "false");
+      button.disabled = state.updateChannelBusy || state.liveUpdateInstalling;
+    }
+    setHidden(els.aboutChannelBadge, updateChannel !== "beta");
+    setText(
+      els.aboutChannelNote,
+      t(updateChannel === "beta" ? "about.channelBetaNote" : "about.channelStableNote")
+    );
     let showPanel = false;
     let text = "";
     let showRelease = false;
@@ -2824,6 +4362,9 @@
   }
 
   function updateLiveUpdateProgressUi() {
+    if (state.uiSuspended) {
+      return;
+    }
     const labels = {
       downloading: t("updater.stageDownloading"),
       verifying: t("updater.stageVerifying"),
@@ -3000,6 +4541,39 @@
     }, AUTO_UPDATE_CHECK_DELAY_MS);
   }
 
+  async function handleUpdateChannelChange(channel) {
+    const normalized = normalizeUpdateChannel(channel);
+    if (state.updateChannelBusy || state.liveUpdateInstalling) {
+      return;
+    }
+    if (normalizeUpdateChannel(state.config.updateChannel) === normalized) {
+      return;
+    }
+    state.updateChannelBusy = true;
+    updateAboutUi();
+    try {
+      const result = await invoke("set_update_channel", { channel: normalized });
+      state.config = normalizeConfig(result);
+      state.updateInfo = null;
+      state.liveUpdate = null;
+      state.updateError = null;
+      applyUpdateNotification(null);
+      showToast(
+        t("toast.updateChannelChanged", {
+          channel: t(
+            normalized === "beta" ? "about.channelBeta" : "about.channelStable"
+          ),
+        }),
+        "success"
+      );
+    } catch (error) {
+      showToast(normalizeError(error) || t("toast.updateChannelError"), "error");
+    } finally {
+      state.updateChannelBusy = false;
+      updateAboutUi();
+    }
+  }
+
   async function handleCheckUpdates() {
     if (state.updatingCheck) {
       return;
@@ -3080,7 +4654,8 @@
     if (!payload || typeof payload !== "object") {
       return;
     }
-    const message = typeof payload.message === "string" ? payload.message.trim() : "";
+    const raw = typeof payload.message === "string" ? payload.message.trim() : "";
+    const message = localizeErrorMessage(raw, "");
     if (!message) {
       return;
     }
@@ -3110,6 +4685,10 @@
       els.prefMaxConcurrent,
       els.prefSpeedLimit,
       els.prefYoutubeQuality,
+      els.prefAudioFormat,
+      els.prefAudioQuality,
+      els.prefEmbedMetadata,
+      els.prefEmbedThumbnail,
       els.prefOrganize,
       els.prefMinimizeTray,
       els.prefNotifications,
@@ -3294,6 +4873,7 @@
       Number(task.page_count) || 1,
       typeof task.provider === "string" ? task.provider : "",
       typeof task.dest_path === "string" ? task.dest_path : "",
+      typeof task.thumbnail_url === "string" ? task.thumbnail_url : "",
     ].join("|");
   }
 
@@ -3305,7 +4885,7 @@
     if (normalized === "x" || normalized === "twitter") {
       return "provider-x";
     }
-    if (normalized === "youtube") {
+    if (normalized === "youtube" || normalized === "youtube music") {
       return "provider-youtube";
     }
     if (normalized === "directo" || normalized === "direct") {
@@ -3331,6 +4911,7 @@
 
     for (const task of state.tasks) {
       taskIndex.set(task.id, task);
+      state.taskStatusKeys.set(task.id, statusInfo(task.status).key);
       const gid = taskGroupId(task);
       let group = groupIndex.get(gid);
       if (!group) {
@@ -3519,6 +5100,7 @@
       badge: hit(".provider-badge"),
       title: hit(".group-title"),
       sub: hit(".group-sub"),
+      fileCount: hit(".group-file-count"),
       counter: hit(".group-counter"),
       progress: hit(".group-progress"),
       fill: hit(".group-progress-fill"),
@@ -3562,6 +5144,66 @@
     return task && typeof task.dest_path === "string" ? task.dest_path : "";
   }
 
+  const PLAYABLE_MEDIA_RULES = {
+    mp3: { kind: "audio" },
+    m4a: { kind: "audio" },
+    aac: { kind: "audio" },
+    opus: { kind: "audio" },
+    ogg: { kind: "audio" },
+    flac: { kind: "audio" },
+    wav: { kind: "audio" },
+    mp4: { kind: "video" },
+    webm: { kind: "video" },
+    png: { kind: "image" },
+    jpg: { kind: "image" },
+    jpeg: { kind: "image" },
+    webp: { kind: "image" },
+    gif: { kind: "image" },
+  };
+
+  function playableMediaForTask(task) {
+    const pathValue = taskOpenablePath(task);
+    const match = /\.([a-z0-9]+)$/i.exec(pathValue);
+    if (!match) {
+      return null;
+    }
+    return PLAYABLE_MEDIA_RULES[match[1].toLowerCase()] || null;
+  }
+
+  function visiblePlayableTaskIds(kind) {
+    const terms = currentSearchTerms();
+    const ids = [];
+    for (const group of state.groups) {
+      for (const task of group.tasks) {
+        const media = playableMediaForTask(task);
+        if (!media || media.kind !== kind) {
+          continue;
+        }
+        if (statusInfo(task.status).key !== "completed") {
+          continue;
+        }
+        if (matchesCurrentView(task, group, terms)) {
+          ids.push(task.id);
+        }
+      }
+    }
+    return ids;
+  }
+
+  async function handlePlayTask(taskId) {
+    const task = state.taskIndex.get(taskId);
+    if (!task || statusInfo(task.status).key !== "completed") {
+      return;
+    }
+    const media = playableMediaForTask(task);
+    const player = window.MediaGlassPlayer;
+    if (!media || !player || typeof player.openTask !== "function") {
+      return;
+    }
+    const queueIds = media.kind === "audio" ? visiblePlayableTaskIds("audio") : undefined;
+    await player.openTask(taskId, queueIds);
+  }
+
   async function handleOpenTaskFile(taskId) {
     const task = state.taskIndex.get(taskId);
     if (!task || statusInfo(task.status).key !== "completed") {
@@ -3594,6 +5236,8 @@
     const hit = (selector) => root.querySelector(selector);
     refs = {
       root,
+      icon: hit(".task-icon"),
+      thumb: hit(".item-thumb"),
       checkbox: hit(".task-checkbox"),
       title: hit(".task-title"),
       meta: hit(".task-meta"),
@@ -3604,12 +5248,27 @@
       error: hit(".task-error"),
       statusLabel: hit(".task-status-label"),
       percent: hit(".task-percent"),
+      playBtn: hit(".task-play-btn"),
+      playLabel: hit(".task-play-label"),
+      folderBtn: hit(".task-folder-btn"),
       openBtn: hit(".task-open-btn"),
       removeBtn: hit(".task-remove-btn"),
     };
     if (refs.checkbox) {
       refs.checkbox.addEventListener("change", () => {
         setTaskSelection(task.id, refs.checkbox.checked);
+      });
+    }
+    if (refs.playBtn) {
+      refs.playBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        void handlePlayTask(task.id);
+      });
+    }
+    if (refs.folderBtn) {
+      refs.folderBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        handleOpenGroup(taskGroupId(task));
       });
     }
     if (refs.openBtn) {
@@ -3686,6 +5345,7 @@
     if (refs.root.className !== statusClass) {
       refs.root.className = statusClass;
     }
+    applyThumbnail(refs.thumb, task.thumbnail_url);
     setText(refs.statusLabel, info.label);
 
     const downloaded = finiteNumber(task.downloaded_bytes);
@@ -3770,6 +5430,42 @@
     }
 
     const completed = info.key === "completed";
+    const playableMedia = completed ? playableMediaForTask(task) : null;
+    setHidden(refs.playBtn, !playableMedia);
+    if (playableMedia) {
+      const isAudio = playableMedia.kind === "audio";
+      const label = t(isAudio ? "player.play" : "player.preview");
+      const displayName =
+        (typeof task.file_name === "string" && task.file_name) ||
+        (typeof task.title === "string" && task.title) ||
+        "";
+      const titleText = t(isAudio ? "player.playTitle" : "player.previewTitle", {
+        name: displayName,
+      });
+      setText(refs.playLabel, label);
+      setAttr(refs.playBtn, "title", titleText);
+      setAttr(refs.playBtn, "aria-label", titleText);
+      refs.playBtn.dataset.mediaKind = playableMedia.kind;
+    } else {
+      removeAttr(refs.playBtn, "title");
+      removeAttr(refs.playBtn, "aria-label");
+      delete refs.playBtn.dataset.mediaKind;
+    }
+    const taskGroup = state.groupIndex.get(taskGroupId(task));
+    const isSingleGroup = Boolean(taskGroup && taskGroup.tasks.length === 1);
+    const showFolder = completed && isSingleGroup && Boolean(taskGroup && taskGroup.dir);
+    setHidden(refs.folderBtn, !showFolder);
+    if (showFolder) {
+      setAttr(
+        refs.folderBtn,
+        "title",
+        t("downloads.groupOpenTitleWithDir", { dir: taskGroup.dir })
+      );
+      setAttr(refs.folderBtn, "aria-label", t("downloads.groupOpenLabel"));
+    } else {
+      removeAttr(refs.folderBtn, "title");
+      removeAttr(refs.folderBtn, "aria-label");
+    }
     setHidden(refs.openBtn, !completed);
     if (completed) {
       setAttr(
@@ -3827,6 +5523,12 @@
       refs.badge.className = badgeClass;
     }
     setText(refs.badge, group.provider);
+    setText(
+      refs.fileCount,
+      t(stats.total === 1 ? "common.fileSingular" : "common.filePlural", {
+        count: stats.total,
+      })
+    );
     setText(refs.title, group.title);
     setAttr(refs.title, "title", group.dir ? group.title + " — " + group.dir : group.title);
     setText(refs.sub, groupSubText(stats));
@@ -3875,97 +5577,14 @@
   }
 
   function syncQueueView() {
+    rebuildGroups();
+    if (state.uiSuspended) {
+      state.queueSyncPending = true;
+      return;
+    }
     state.queueSyncPending = false;
     state.pendingProgressTasks.clear();
     state.pendingProgressGroups.clear();
-
-    rebuildGroups();
-
-    const desiredGroupIds = state.groups.map((group) => group.id);
-    const activeTaskIds = new Set(state.taskIndex.keys());
-
-    // 1) Solo elimina nodos de tareas que ya no existen.
-    for (const [taskId, refs] of Array.from(state.taskElements.entries())) {
-      if (!activeTaskIds.has(taskId)) {
-        refs.root.remove();
-        state.taskElements.delete(taskId);
-        state.taskSignatures.delete(taskId);
-        state.taskStatusKeys.delete(taskId);
-      }
-    }
-
-    // 2) Crea únicamente grupos/tareas nuevos; los existentes se actualizan en sitio.
-    for (const group of state.groups) {
-      if (!state.groupCollapsed.has(group.id)) {
-        state.groupCollapsed.set(group.id, group.tasks.length > 3);
-      }
-      const groupRefs = ensureGroupElement(group);
-      if (!groupRefs) {
-        continue;
-      }
-
-      const nextTaskIds = group.tasks.map((task) => task.id);
-      const previousTaskIds = state.groupTaskOrder.get(group.id);
-      const taskMembershipChanged =
-        !previousTaskIds ||
-        previousTaskIds.length !== nextTaskIds.length ||
-        previousTaskIds.some((id, index) => id !== nextTaskIds[index]);
-
-      // Crear solo nodos de tareas nuevas (o reubicar si cambiara de grupo).
-      for (const task of group.tasks) {
-        let refs = state.taskElements.get(task.id);
-        if (!refs) {
-          refs = ensureTaskElement(task, groupRefs);
-          if (refs) {
-            syncTaskStatic(refs, task);
-          }
-        } else if (refs.root.parentElement !== groupRefs.taskList) {
-          groupRefs.taskList.appendChild(refs.root);
-        }
-      }
-
-      // Solo tocar el orden del DOM si cambió la membresía/orden de IDs del grupo.
-      if (taskMembershipChanged) {
-        const desiredTaskNodes = group.tasks
-          .map((task) => state.taskElements.get(task.id))
-          .filter(Boolean)
-          .map((refs) => refs.root);
-        syncChildOrder(groupRefs.taskList, desiredTaskNodes);
-        state.groupTaskOrder.set(group.id, nextTaskIds);
-      }
-
-      // Solo aplicar cambios visuales a tareas cuya firma cambió.
-      for (const task of group.tasks) {
-        if (state.taskSignatures.get(task.id) !== taskVisualSignature(task)) {
-          applyTaskToElement(task);
-        }
-      }
-      updateGroupCard(group.id);
-    }
-
-    // 3) Elimina tarjetas de grupo obsoletas.
-    for (const [gid, refs] of Array.from(state.groupElements.entries())) {
-      if (!state.groupIndex.has(gid)) {
-        refs.root.remove();
-        state.groupElements.delete(gid);
-        state.groupTaskOrder.delete(gid);
-        state.groupSignatures.delete(gid);
-      }
-    }
-
-    // 4) Solo reordena grupos si cambió la secuencia de IDs de grupo.
-    const previousGroupIds = state.renderedGroupOrder || [];
-    const groupOrderChanged =
-      previousGroupIds.length !== desiredGroupIds.length ||
-      previousGroupIds.some((id, index) => id !== desiredGroupIds[index]);
-    if (groupOrderChanged) {
-      const desiredGroupRoots = state.groups
-        .map((group) => state.groupElements.get(group.id))
-        .filter(Boolean)
-        .map((refs) => refs.root);
-      syncChildOrder(els.groupList, desiredGroupRoots);
-      state.renderedGroupOrder = desiredGroupIds;
-    }
 
     applyVisibility();
     updateQueueSummary();
@@ -4008,7 +5627,7 @@
   }
 
   function currentSearchTerms() {
-    return normalizeSearchText(state.searchQuery).split(/\s+/).filter(Boolean);
+    return normalizeSearchText(state.downloadsSearchQuery).split(/\s+/).filter(Boolean);
   }
 
   function taskMatchesSearch(task, group, terms) {
@@ -4045,6 +5664,9 @@
   }
 
   function updateSelectionUi(visibleTaskIds) {
+    if (state.uiSuspended) {
+      return;
+    }
     const visibleIds =
       visibleTaskIds instanceof Set
         ? visibleTaskIds
@@ -4139,53 +5761,238 @@
     }
   }
 
-  function applyVisibility() {
-    let visibleGroups = 0;
+  function filteredTaskEntries() {
     const terms = currentSearchTerms();
-    const visibleTaskIds = new Set();
-
+    const entries = [];
     for (const group of state.groups) {
-      const refs = state.groupElements.get(group.id);
+      for (const task of group.tasks) {
+        if (matchesCurrentView(task, group, terms)) {
+          entries.push({ task, group });
+        }
+      }
+    }
+    return entries;
+  }
+
+  function updateDownloadsPagination(total, from, shown) {
+    if (!els.downloadsPagination) {
+      return;
+    }
+    const pageCount = Math.max(1, Math.ceil(total / DOWNLOADS_PAGE_SIZE));
+    const show = total > DOWNLOADS_PAGE_SIZE;
+    setHidden(els.downloadsPagination, !show);
+    if (!show) {
+      return;
+    }
+    const page = state.downloadsPage + 1;
+    const to = shown > 0 ? from + shown : from;
+    setText(
+      els.downloadsPageInfo,
+      t("common.paginationInfo", { from: from + 1, to, total, page, pages: pageCount })
+    );
+    if (els.downloadsPrevPage) {
+      els.downloadsPrevPage.disabled = state.downloadsPage <= 0;
+    }
+    if (els.downloadsNextPage) {
+      els.downloadsNextPage.disabled = state.downloadsPage >= pageCount - 1;
+    }
+  }
+
+  function changeDownloadsPage(delta) {
+    const pageCount = Math.max(1, state.downloadsPageCount || 1);
+    const next = Math.max(0, Math.min(pageCount - 1, state.downloadsPage + delta));
+    if (next === state.downloadsPage) {
+      return;
+    }
+    state.downloadsPage = next;
+    applyVisibility();
+    if (els.mainBody) {
+      els.mainBody.scrollTop = 0;
+    }
+  }
+
+  function applyVisibility() {
+    if (state.uiSuspended) {
+      state.queueSyncPending = true;
+      return;
+    }
+
+    const entries = filteredTaskEntries();
+    const totalTasks = entries.length;
+    const visibleTaskIds = new Set(entries.map((entry) => entry.task.id));
+    const searching = state.downloadsSearchQuery.trim().length > 0;
+
+    const groupMatchCounts = new Map();
+    const matchedGroups = new Map();
+    for (const entry of entries) {
+      groupMatchCounts.set(
+        entry.group.id,
+        (groupMatchCounts.get(entry.group.id) || 0) + 1
+      );
+      let bucket = matchedGroups.get(entry.group.id);
+      if (!bucket) {
+        bucket = { group: entry.group, tasks: [] };
+        matchedGroups.set(entry.group.id, bucket);
+      }
+      bucket.tasks.push(entry.task);
+    }
+
+    // Inicializa el estado colapsado antes de calcular las filas visibles.
+    const collapsedState = new Map();
+    for (const group of state.groups) {
+      if (!matchedGroups.has(group.id)) {
+        continue;
+      }
+      if (!state.groupCollapsed.has(group.id)) {
+        state.groupCollapsed.set(group.id, group.tasks.length > 3);
+      }
+      const collapsed =
+        searching || group.tasks.length === 1
+          ? false
+          : Boolean(state.groupCollapsed.get(group.id));
+      collapsedState.set(group.id, collapsed);
+    }
+
+    // Una descarga individual o un lote colapsado ocupan 1 fila; un lote
+    // expandido ocupa su cabecera + una fila por cada tarea hija filtrada.
+    const visibleRows = [];
+    for (const group of state.groups) {
+      const bucket = matchedGroups.get(group.id);
+      if (!bucket) {
+        continue;
+      }
+      if (group.tasks.length === 1) {
+        visibleRows.push({ kind: "single", group, task: bucket.tasks[0] });
+        continue;
+      }
+      visibleRows.push({ kind: "group-header", group });
+      if (!collapsedState.get(group.id)) {
+        for (const task of bucket.tasks) {
+          visibleRows.push({ kind: "task", group, task });
+        }
+      }
+    }
+
+    const totalRows = visibleRows.length;
+    const pageCount = Math.max(1, Math.ceil(totalRows / DOWNLOADS_PAGE_SIZE));
+    state.downloadsPageCount = pageCount;
+    state.downloadsPage = Math.max(0, Math.min(state.downloadsPage, pageCount - 1));
+    const pageStart = state.downloadsPage * DOWNLOADS_PAGE_SIZE;
+    const pageRows = visibleRows.slice(pageStart, pageStart + DOWNLOADS_PAGE_SIZE);
+
+    const pageGroups = new Map();
+    for (const row of pageRows) {
+      let bucket = pageGroups.get(row.group.id);
+      if (!bucket) {
+        bucket = { group: row.group, tasks: [] };
+        pageGroups.set(row.group.id, bucket);
+      }
+      if (row.task) {
+        bucket.tasks.push(row.task);
+      }
+    }
+    const pageTaskIds = new Set();
+    for (const bucket of pageGroups.values()) {
+      for (const task of bucket.tasks) {
+        pageTaskIds.add(task.id);
+      }
+    }
+
+    // Desmonta tareas que salieron de la página actual.
+    for (const [taskId, refs] of Array.from(state.taskElements.entries())) {
+      if (!pageTaskIds.has(taskId)) {
+        releaseThumbnail(refs.thumb);
+        refs.root.remove();
+        state.taskElements.delete(taskId);
+        state.taskSignatures.delete(taskId);
+        state.taskStatusKeys.delete(taskId);
+      }
+    }
+
+    // Desmonta tarjetas de grupos sin filas en la página actual.
+    for (const [gid, refs] of Array.from(state.groupElements.entries())) {
+      if (!pageGroups.has(gid)) {
+        releaseThumbnailsIn(refs.root);
+        refs.root.remove();
+        state.groupElements.delete(gid);
+        state.groupTaskOrder.delete(gid);
+        state.groupSignatures.delete(gid);
+      }
+    }
+
+    for (const { group, tasks } of pageGroups.values()) {
+      const refs = ensureGroupElement(group);
       if (!refs) {
         continue;
       }
-      const matching = group.tasks.filter((task) => matchesCurrentView(task, group, terms));
-      const visible = matching.length > 0;
-      setHidden(refs.root, !visible);
-      if (!visible) {
-        continue;
-      }
-      visibleGroups += 1;
+      const single = group.tasks.length === 1;
+      const collapsed = Boolean(collapsedState.get(group.id));
+      setClass(refs.root, "is-single", single);
 
-      const matchingIds = new Set(matching.map((task) => task.id));
-      for (const task of group.tasks) {
-        const taskRefs = state.taskElements.get(task.id);
-        if (taskRefs) {
-          setHidden(taskRefs.root, !matchingIds.has(task.id));
+      const nextTaskIds = tasks.map((task) => task.id);
+      for (const task of tasks) {
+        let taskRefs = state.taskElements.get(task.id);
+        if (!taskRefs) {
+          taskRefs = ensureTaskElement(task, refs);
+          if (taskRefs) {
+            syncTaskStatic(taskRefs, task);
+          }
+        } else if (taskRefs.root.parentElement !== refs.taskList) {
+          refs.taskList.appendChild(taskRefs.root);
         }
-        if (matchingIds.has(task.id)) {
-          visibleTaskIds.add(task.id);
+        if (
+          taskRefs &&
+          state.taskSignatures.get(task.id) !== taskVisualSignature(task)
+        ) {
+          applyTaskToElement(task);
         }
       }
 
-      // Durante una búsqueda los lotes con coincidencias se muestran expandidos.
-      const searching = state.searchQuery.trim().length > 0;
-      const collapsed = searching ? false : Boolean(state.groupCollapsed.get(group.id));
+      const previousTaskIds = state.groupTaskOrder.get(group.id);
+      const taskOrderChanged =
+        !previousTaskIds ||
+        previousTaskIds.length !== nextTaskIds.length ||
+        previousTaskIds.some((id, index) => id !== nextTaskIds[index]);
+      if (taskOrderChanged) {
+        const desiredTaskNodes = tasks
+          .map((task) => state.taskElements.get(task.id))
+          .filter(Boolean)
+          .map((taskRefs) => taskRefs.root);
+        syncChildOrder(refs.taskList, desiredTaskNodes);
+        state.groupTaskOrder.set(group.id, nextTaskIds);
+      }
+
       setHidden(refs.taskList, collapsed);
       setAttr(refs.toggleBtn, "aria-expanded", collapsed ? "false" : "true");
       setText(
         refs.toggleLabel,
         collapsed ? t("downloads.groupToggleExpand") : t("downloads.groupToggleCollapse")
       );
+      const matchingCount = groupMatchCounts.get(group.id) || tasks.length || group.tasks.length;
       setAttr(
         refs.toggleBtn,
         "title",
         collapsed
-          ? matching.length === 1
-            ? t("downloads.groupToggleTitleShowOne", { count: matching.length })
-            : t("downloads.groupToggleTitleShowMany", { count: matching.length })
+          ? matchingCount === 1
+            ? t("downloads.groupToggleTitleShowOne", { count: matchingCount })
+            : t("downloads.groupToggleTitleShowMany", { count: matchingCount })
           : t("downloads.groupToggleTitleHide")
       );
+      updateGroupCard(group.id);
+    }
+
+    const pageGroupIds = Array.from(pageGroups.keys());
+    const previousGroupIds = state.renderedGroupOrder || [];
+    const groupOrderChanged =
+      previousGroupIds.length !== pageGroupIds.length ||
+      previousGroupIds.some((id, index) => id !== pageGroupIds[index]);
+    if (groupOrderChanged) {
+      const desiredGroupRoots = pageGroupIds
+        .map((group) => state.groupElements.get(group))
+        .filter(Boolean)
+        .map((refs) => refs.root);
+      syncChildOrder(els.groupList, desiredGroupRoots);
+      state.renderedGroupOrder = pageGroupIds;
     }
 
     // La selección solo conserva tareas visibles con el filtro/búsqueda actual.
@@ -4195,12 +6002,12 @@
       }
     }
 
-    const showEmpty = visibleGroups === 0;
+    const showEmpty = totalTasks === 0;
     setHidden(els.emptyState, !showEmpty);
     setHidden(els.groupList, showEmpty);
     if (showEmpty) {
       const hasTasks = state.tasks.length > 0;
-      const query = state.searchQuery.trim();
+      const query = state.downloadsSearchQuery.trim();
       if (hasTasks && query) {
         setText(els.emptyTitle, t("downloads.searchEmptyTitle"));
         setText(els.emptyText, t("downloads.searchEmptyText", { query }));
@@ -4211,6 +6018,7 @@
       }
     }
 
+    updateDownloadsPagination(totalRows, pageStart, pageRows.length);
     updateSelectionUi(visibleTaskIds);
   }
 
@@ -4219,6 +6027,7 @@
       return;
     }
     state.filter = filter;
+    state.downloadsPage = 0;
     persistStoredFilter(filter);
     syncFilterPills();
     applyVisibility();
@@ -4273,9 +6082,10 @@
   }
 
   function handleSearchInput() {
-    state.searchQuery = els.queueSearchInput ? els.queueSearchInput.value : "";
+    state.downloadsSearchQuery = els.queueSearchInput ? els.queueSearchInput.value : "";
+    state.downloadsPage = 0;
     if (els.queueSearchClear) {
-      els.queueSearchClear.hidden = state.searchQuery.length === 0;
+      els.queueSearchClear.hidden = state.downloadsSearchQuery.length === 0;
     }
     applyVisibility();
   }
@@ -4597,6 +6407,9 @@
   }
 
   function updateFilterCounts() {
+    if (state.uiSuspended) {
+      return;
+    }
     const counts = { all: state.tasks.length, active: 0, completed: 0, failed: 0 };
     for (const task of state.tasks) {
       const key = statusInfo(task.status).key;
@@ -4617,6 +6430,10 @@
   }
 
   function updateDashboard() {
+    if (state.uiSuspended) {
+      state.dashboardDirty = true;
+      return;
+    }
     if (!els.kpiProgressValue) {
       return;
     }
@@ -4753,6 +6570,55 @@
     );
   }
 
+  function applyTaskDeltaEvent(payload) {
+    const incoming = Array.isArray(payload)
+      ? payload
+      : payload && typeof payload === "object" && Array.isArray(payload.tasks)
+        ? payload.tasks
+        : [];
+    if (incoming.length === 0) {
+      return;
+    }
+    let needsResync = false;
+    const changedIds = [];
+    const changedGroups = new Set();
+    for (const raw of incoming) {
+      if (!isTaskLike(raw)) {
+        continue;
+      }
+      const existing = state.taskIndex.get(raw.id);
+      if (!existing) {
+        needsResync = true;
+        continue;
+      }
+      const previousGroupId = taskGroupId(existing);
+      Object.assign(existing, raw);
+      const nextGroupId = taskGroupId(existing);
+      if (previousGroupId !== nextGroupId) {
+        needsResync = true;
+        continue;
+      }
+      if (statusInfo(existing.status).key !== "downloading") {
+        state.taskSpeeds.delete(existing.id);
+      }
+      changedIds.push(existing.id);
+      changedGroups.add(nextGroupId);
+    }
+    if (needsResync) {
+      void resyncRuntimeState();
+      return;
+    }
+    for (const id of changedIds) {
+      state.pendingProgressTasks.add(id);
+    }
+    for (const groupId of changedGroups) {
+      state.pendingProgressGroups.add(groupId);
+    }
+    if (changedIds.length > 0 || changedGroups.size > 0) {
+      scheduleVisualFlush();
+    }
+  }
+
   function applyProgressEvent(payload) {
     if (!payload || typeof payload.task_id !== "string") {
       return;
@@ -4809,6 +6675,9 @@
   }
 
   function scheduleVisualFlush() {
+    if (state.uiSuspended) {
+      return;
+    }
     if (state.visualFrame !== null) {
       return;
     }
@@ -4816,6 +6685,9 @@
   }
 
   function flushVisualUpdates() {
+    if (state.uiSuspended) {
+      return;
+    }
     state.visualFrame = null;
     const hadQueueSync = state.queueSyncPending;
     state.queueSyncPending = false;
@@ -4841,8 +6713,12 @@
       }
       const previousKey = state.taskStatusKeys.get(taskId);
       const newKey = statusInfo(task.status).key;
-      if (state.taskSignatures.get(taskId) !== taskVisualSignature(task)) {
-        applyTaskToElement(task);
+      if (state.taskElements.has(taskId)) {
+        if (state.taskSignatures.get(taskId) !== taskVisualSignature(task)) {
+          applyTaskToElement(task);
+        }
+      } else {
+        state.taskStatusKeys.set(taskId, newKey);
       }
       if (previousKey !== newKey) {
         statusChanged = true;
@@ -4861,6 +6737,9 @@
   }
 
   function updateQueueSummary() {
+    if (state.uiSuspended) {
+      return;
+    }
     const total = state.tasks.length;
     if (els.navDownloadsCount) {
       els.navDownloadsCount.textContent = String(total);
@@ -4903,6 +6782,9 @@
   }
 
   function updateControls() {
+    if (state.uiSuspended) {
+      return;
+    }
     const counts = countTasks();
     const paused = state.control === "paused" || state.control === "stopped";
 
@@ -5071,20 +6953,8 @@
     return hasOwn(LOG_LEVELS, raw) ? raw : "info";
   }
 
-  function appendLog(payload) {
-    if (!payload || typeof payload.message !== "string") {
-      return;
-    }
+  function appendLogEntryToDom(payload) {
     const level = normalizeLogLevel(payload.level);
-    state.recentLogs.push({
-      level,
-      message: payload.message,
-      timestamp: payload.timestamp,
-    });
-    if (state.recentLogs.length > 24) {
-      state.recentLogs.splice(0, state.recentLogs.length - 24);
-    }
-
     const fragment = els.logTemplate.content.cloneNode(true);
     const entry = fragment.querySelector(".log-entry");
     if (entry) {
@@ -5110,17 +6980,58 @@
     } else {
       updateLogMeta();
     }
+  }
+
+  function flushPendingLogs() {
+    if (state.pendingLogEntries.length === 0) {
+      return;
+    }
+    const pending = state.pendingLogEntries.splice(0);
+    for (const entry of pending) {
+      appendLogEntryToDom(entry);
+    }
+  }
+
+  function appendLog(payload) {
+    if (!payload || typeof payload.message !== "string") {
+      return;
+    }
+    const level = normalizeLogLevel(payload.level);
+    const entry = {
+      level,
+      message: payload.message,
+      timestamp: payload.timestamp,
+    };
+    state.recentLogs.push(entry);
+    if (state.recentLogs.length > 24) {
+      state.recentLogs.splice(0, state.recentLogs.length - 24);
+    }
+    if (state.uiSuspended) {
+      state.pendingLogEntries.push(entry);
+      if (state.pendingLogEntries.length > MAX_LOGS) {
+        state.pendingLogEntries.splice(
+          0,
+          state.pendingLogEntries.length - MAX_LOGS
+        );
+      }
+      return;
+    }
+    appendLogEntryToDom(entry);
     updateDashboardRecent();
   }
 
   function handleClearLog() {
     els.logList.replaceChildren();
     state.recentLogs = [];
+    state.pendingLogEntries = [];
     updateLogMeta();
     updateDashboardRecent();
   }
 
   function updateLogMeta() {
+    if (state.uiSuspended) {
+      return;
+    }
     const count = els.logList.childElementCount;
     els.logCount.textContent = String(count);
     els.logEmpty.hidden = count > 0;
@@ -5132,7 +7043,7 @@
   }
 
   function updateDashboardRecent() {
-    if (!els.dashboardRecent) {
+    if (state.uiSuspended || !els.dashboardRecent) {
       return;
     }
     const container = els.dashboardRecent;
@@ -5230,17 +7141,43 @@
     }, 160);
   }
 
+  function localizeErrorMessage(raw, fallback) {
+    const message = typeof raw === "string" ? raw.trim() : "";
+    if (!message) {
+      return fallback;
+    }
+    if (message.includes("ERR_SEARCH_QUERY")) {
+      return t("errors.searchQueryRequired");
+    }
+    if (message.includes("ERR_SEARCH_SOURCE")) {
+      return t("errors.searchSourceInvalid");
+    }
+    if (message.includes("ERR_SEARCH_FAILED")) {
+      return t("errors.searchFailed");
+    }
+    if (message.includes("ERR_DRM_UNSUPPORTED")) {
+      return t("errors.drmUnsupported");
+    }
+    if (message.includes("ERR_AUDIO_HTTPS_REQUIRED")) {
+      return t("errors.audioHttpsRequired");
+    }
+    if (message === "ERR_UNSUPPORTED_URL" || message.includes("ERR_UNSUPPORTED_URL")) {
+      return t("errors.unsupportedUrl");
+    }
+    return message;
+  }
+
   function normalizeError(error) {
     const fallback = t("common.unexpectedError");
     if (typeof error === "string") {
-      return error.trim() || fallback;
+      return localizeErrorMessage(error, fallback);
     }
     if (error && typeof error.message === "string") {
-      return error.message.trim() || fallback;
+      return localizeErrorMessage(error.message, fallback);
     }
     try {
       const text = JSON.stringify(error);
-      return text && text !== "{}" ? text : fallback;
+      return text && text !== "{}" ? localizeErrorMessage(text, fallback) : fallback;
     } catch (_error) {
       return fallback;
     }

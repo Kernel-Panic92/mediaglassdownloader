@@ -28,15 +28,17 @@ use url::Url;
 use zip::ZipArchive;
 
 use crate::core::queue::{DownloadingProgress, GroupCompletion, QueueControl, QueueManager};
+use crate::core::task_delta::queue_task_delta;
+use crate::ffmpeg::ensure_ffmpeg;
 use crate::models::{
-    part_path_for, DownloadTask, LogEvent, MetricsUpdatedEvent, PostProcess, QueueUpdatedEvent,
-    TaskProgressEvent, UgoiraFrame, EVENT_LOG, EVENT_METRICS_UPDATED, EVENT_QUEUE_UPDATED,
-    EVENT_TASK_PROGRESS,
+    part_path_for, validate_audio_format, validate_audio_quality, DownloadTask, LogEvent,
+    MetricsUpdatedEvent, PostProcess, QueueUpdatedEvent, TaskProgressEvent, UgoiraFrame, EVENT_LOG,
+    EVENT_METRICS_UPDATED, EVENT_QUEUE_UPDATED, EVENT_TASK_PROGRESS,
 };
 use crate::providers::ytdlp::{
     ensure_yt_dlp, friendly_ytdlp_error, is_browser_cookie_error, is_ytdlp_platform,
-    parse_yt_dlp_progress_line, yt_dlp_download_args, yt_dlp_process, YouTubeQuality,
-    COOKIE_FALLBACK_WARNING,
+    parse_yt_dlp_progress_line, yt_dlp_audio_download_args, yt_dlp_download_args,
+    yt_dlp_native_audio_fallback_args, yt_dlp_process, YouTubeQuality, COOKIE_FALLBACK_WARNING,
 };
 
 /// Número máximo de reintentos automáticos tras el intento inicial.
@@ -443,9 +445,10 @@ pub fn emit_queue(app: &AppHandle, tasks: &[DownloadTask]) {
     );
 }
 
-/// Emite task-progress a partir de una tarea.
+/// Emite task-progress a partir de una tarea y encola el delta coalescido.
 pub fn emit_progress(app: &AppHandle, task: &DownloadTask) {
     let _ = app.emit(EVENT_TASK_PROGRESS, TaskProgressEvent::from(task));
+    queue_task_delta(app, std::slice::from_ref(task));
 }
 
 /// Emite una entrada para el panel de registro.
@@ -558,6 +561,7 @@ fn emit_progress_with_speed(app: &AppHandle, task: &DownloadTask, speed_bps: u64
     let mut event = TaskProgressEvent::from(task);
     event.speed_bps = speed_bps;
     let _ = app.emit(EVENT_TASK_PROGRESS, event);
+    queue_task_delta(app, std::slice::from_ref(task));
 }
 
 /// Devuelve (tamaño, nombre) si el archivo final de la tarea ya existe con
@@ -701,7 +705,6 @@ async fn run_download_loop(
                     continue;
                 }
 
-                emit_queue_snapshot(&app, &queue).await;
                 emit_progress(&app, &task);
                 emit_log(
                     &app,
@@ -896,7 +899,6 @@ async fn run_task_with_retries(
                         Some(&task.id),
                     ),
                 }
-                emit_queue_snapshot(app, queue).await;
                 emit_log(
                     app,
                     "warn",
@@ -1432,6 +1434,88 @@ async fn download_once(
 /// Persiste y notifica el paso a Paused (o Stopped) conservando el .part.
 /// Descarga una tarea de YouTube con yt-dlp y aplica fallback automático si
 /// las cookies del navegador no se pueden leer (Chrome/Edge abiertos, DPAPI...).
+#[derive(Debug, Clone)]
+enum AudioAttemptMode {
+    Transcoded {
+        format: String,
+        quality: String,
+        embed_metadata: bool,
+        embed_thumbnail: bool,
+        ffmpeg_location: PathBuf,
+    },
+    NativeFallback {
+        format: String,
+    },
+}
+
+fn audio_settings_for_task(task: &DownloadTask) -> Option<(String, String, bool, bool)> {
+    let quality = YouTubeQuality::from_input(task.youtube_quality.as_deref());
+    if !task.audio_only && quality != YouTubeQuality::Audio {
+        return None;
+    }
+    let format = task
+        .audio_format
+        .as_deref()
+        .and_then(|value| validate_audio_format(value).ok())
+        .or_else(|| {
+            task.file_name
+                .rsplit_once('.')
+                .map(|(_, extension)| extension.to_ascii_lowercase())
+                .and_then(|extension| validate_audio_format(&extension).ok())
+        })
+        .unwrap_or_else(|| "m4a".to_string());
+    let audio_quality = task
+        .audio_quality
+        .as_deref()
+        .and_then(|value| validate_audio_quality(value).ok())
+        .unwrap_or_else(|| "best".to_string());
+    Some((
+        format,
+        audio_quality,
+        task.embed_metadata,
+        task.embed_thumbnail,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_youtube_attempt_with_cookie_retry(
+    executable: &Path,
+    first_browser: Option<&str>,
+    rate_limit: Option<u64>,
+    audio_mode: Option<&AudioAttemptMode>,
+    task: &DownloadTask,
+    queue: &QueueManager,
+    control: &mut watch::Receiver<QueueControl>,
+    cancel: &mut watch::Receiver<bool>,
+    app: &AppHandle,
+    metrics: &Arc<StdMutex<MetricsTracker>>,
+) -> Result<Outcome, DownloadError> {
+    match download_youtube_attempt(
+        executable,
+        first_browser,
+        rate_limit,
+        audio_mode,
+        task,
+        queue,
+        control,
+        cancel,
+        app,
+        metrics,
+    )
+    .await
+    {
+        Err(error) if first_browser.is_some() && error.cookie_failure => {
+            emit_log(app, "warn", COOKIE_FALLBACK_WARNING, Some(&task.id));
+            download_youtube_attempt(
+                executable, None, rate_limit, audio_mode, task, queue, control, cancel, app,
+                metrics,
+            )
+            .await
+        }
+        other => other,
+    }
+}
+
 async fn download_youtube_once(
     task: &DownloadTask,
     queue: &QueueManager,
@@ -1447,10 +1531,82 @@ async fn download_youtube_once(
         (limit > 0).then_some(limit)
     };
     let first_browser = task.youtube_cookies_browser.as_deref();
-    match download_youtube_attempt(
+
+    if let Some((format, quality, embed_metadata, embed_thumbnail)) = audio_settings_for_task(task)
+    {
+        match ensure_ffmpeg(app).await {
+            Ok(ffmpeg_path) => {
+                let ffmpeg_location = ffmpeg_path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| ffmpeg_path.clone());
+                let mode = AudioAttemptMode::Transcoded {
+                    format: format.clone(),
+                    quality: quality.clone(),
+                    embed_metadata,
+                    embed_thumbnail,
+                    ffmpeg_location,
+                };
+                match download_youtube_attempt_with_cookie_retry(
+                    &executable,
+                    first_browser,
+                    rate_limit,
+                    Some(&mode),
+                    task,
+                    queue,
+                    control,
+                    cancel,
+                    app,
+                    metrics,
+                )
+                .await
+                {
+                    Ok(outcome) => return Ok(outcome),
+                    Err(error) => {
+                        emit_log(
+                            app,
+                            "warn",
+                            format!(
+                                "No se pudo completar Modo Audio con ffmpeg ({}); usando fallback de audio nativo sin recodificar.",
+                                error.message
+                            ),
+                            Some(&task.id),
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                emit_log(
+                    app,
+                    "warn",
+                    format!(
+                        "ffmpeg no disponible para Modo Audio ({error}); usando fallback de audio nativo sin recodificar."
+                    ),
+                    Some(&task.id),
+                );
+            }
+        }
+        let fallback = AudioAttemptMode::NativeFallback { format };
+        return download_youtube_attempt_with_cookie_retry(
+            &executable,
+            first_browser,
+            rate_limit,
+            Some(&fallback),
+            task,
+            queue,
+            control,
+            cancel,
+            app,
+            metrics,
+        )
+        .await;
+    }
+
+    download_youtube_attempt_with_cookie_retry(
         &executable,
         first_browser,
         rate_limit,
+        None,
         task,
         queue,
         control,
@@ -1459,24 +1615,6 @@ async fn download_youtube_once(
         metrics,
     )
     .await
-    {
-        Err(error) if first_browser.is_some() && error.cookie_failure => {
-            emit_log(app, "warn", COOKIE_FALLBACK_WARNING, Some(&task.id));
-            download_youtube_attempt(
-                &executable,
-                None,
-                rate_limit,
-                task,
-                queue,
-                control,
-                cancel,
-                app,
-                metrics,
-            )
-            .await
-        }
-        other => other,
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1484,6 +1622,7 @@ async fn download_youtube_attempt(
     executable: &Path,
     cookies_browser: Option<&str>,
     rate_limit: Option<u64>,
+    audio_mode: Option<&AudioAttemptMode>,
     task: &DownloadTask,
     queue: &QueueManager,
     control: &mut watch::Receiver<QueueControl>,
@@ -1491,15 +1630,44 @@ async fn download_youtube_attempt(
     app: &AppHandle,
     metrics: &Arc<StdMutex<MetricsTracker>>,
 ) -> Result<Outcome, DownloadError> {
-    let quality = YouTubeQuality::from_input(task.youtube_quality.as_deref());
     let output_path = PathBuf::from(&task.dest_path);
-    let args = yt_dlp_download_args(
-        &task.url,
-        &output_path,
-        quality,
-        cookies_browser,
-        rate_limit,
-    );
+    let args = match audio_mode {
+        Some(AudioAttemptMode::Transcoded {
+            format,
+            quality,
+            embed_metadata,
+            embed_thumbnail,
+            ffmpeg_location,
+        }) => yt_dlp_audio_download_args(
+            &task.url,
+            &output_path,
+            format,
+            quality,
+            *embed_metadata,
+            *embed_thumbnail,
+            ffmpeg_location,
+            cookies_browser,
+            rate_limit,
+        )
+        .map_err(DownloadError::fatal)?,
+        Some(AudioAttemptMode::NativeFallback { format }) => yt_dlp_native_audio_fallback_args(
+            &task.url,
+            &output_path,
+            format,
+            cookies_browser,
+            rate_limit,
+        ),
+        None => {
+            let quality = YouTubeQuality::from_input(task.youtube_quality.as_deref());
+            yt_dlp_download_args(
+                &task.url,
+                &output_path,
+                quality,
+                cookies_browser,
+                rate_limit,
+            )
+        }
+    };
 
     let mut command = yt_dlp_process(executable);
     command
@@ -1684,7 +1852,6 @@ async fn pause_and_persist(
 ) -> Result<Outcome, DownloadError> {
     match queue.mark_paused(task_id).await {
         Ok(Some(updated)) => {
-            emit_queue_snapshot(app, queue).await;
             emit_progress(app, &updated);
             emit_log(
                 app,
@@ -1719,7 +1886,6 @@ async fn finish_completed(
     match queue.mark_completed(&task.id, downloaded).await {
         Ok(Some(updated)) => {
             marked_completed = true;
-            emit_queue_snapshot(app, queue).await;
             emit_progress(app, &updated);
             emit_log(
                 app,
@@ -1753,7 +1919,6 @@ async fn finish_completed(
 async fn finish_failed(queue: &QueueManager, task: &DownloadTask, reason: &str, app: &AppHandle) {
     match queue.mark_failed(&task.id, reason).await {
         Ok(Some(updated)) => {
-            emit_queue_snapshot(app, queue).await;
             emit_progress(app, &updated);
             emit_log(
                 app,
@@ -1972,6 +2137,13 @@ mod tests {
             group_title: "Grupo de prueba".to_string(),
             group_dir: "C:/Descargas".to_string(),
             post_process,
+            thumbnail_url: None,
+            thumbnail_cache_key: None,
+            audio_only: false,
+            audio_format: None,
+            audio_quality: None,
+            embed_metadata: true,
+            embed_thumbnail: true,
             youtube_quality: None,
 
             youtube_cookies_browser: None,

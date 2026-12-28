@@ -1,5 +1,6 @@
 //! Capturador de enlaces (LinkGrabber): paquetes en espera persistidos.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -32,6 +33,27 @@ pub struct LinkPackage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality: Option<String>,
     pub tasks: Vec<DownloadTask>,
+    /// URL HTTPS de la miniatura representativa del paquete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_url: Option<String>,
+    /// Hash SHA-256 de la URL de la miniatura usada por la caché local.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_cache_key: Option<String>,
+    /// Modo Audio activo para las tareas del paquete.
+    #[serde(default)]
+    pub audio_only: bool,
+    /// Formato de audio del paquete: mp3, m4a, opus o flac.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_format: Option<String>,
+    /// Calidad/bitrate de audio del paquete: best, 320, 192 o 128.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_quality: Option<String>,
+    /// Incrustar metadatos en Modo Audio.
+    #[serde(default = "crate::models::default_true")]
+    pub embed_metadata: bool,
+    /// Incrustar carátula en Modo Audio.
+    #[serde(default = "crate::models::default_true")]
+    pub embed_thumbnail: bool,
     pub created_at: u64,
 }
 
@@ -41,11 +63,15 @@ fn rebase_path(path: &str, old_base: &Path, new_base: &Path) -> Option<String> {
     Some(new_base.join(relative).to_string_lossy().into_owned())
 }
 
-fn extension_for_quality(quality: &str) -> &'static str {
-    if quality == "audio" {
-        "m4a"
-    } else {
-        "mp4"
+fn replace_task_extension(task: &mut DownloadTask, new_ext: &str) {
+    if let Some((stem, old_ext)) = task.file_name.rsplit_once('.') {
+        if !old_ext.eq_ignore_ascii_case(new_ext) {
+            let new_name = format!("{stem}.{new_ext}");
+            if let Some(parent) = Path::new(&task.dest_path).parent() {
+                task.dest_path = parent.join(&new_name).to_string_lossy().into_owned();
+            }
+            task.file_name = new_name;
+        }
     }
 }
 
@@ -64,6 +90,33 @@ impl LinkPackage {
         } else {
             title
         };
+        let thumbnail_url = tasks.iter().find_map(|task| {
+            task.thumbnail_url
+                .clone()
+                .filter(|url| !url.trim().is_empty())
+        });
+        let thumbnail_cache_key = tasks
+            .iter()
+            .find(|task| task.thumbnail_url.as_deref() == thumbnail_url.as_deref())
+            .and_then(|task| task.thumbnail_cache_key.clone())
+            .or_else(|| {
+                thumbnail_url
+                    .as_deref()
+                    .map(crate::core::thumbnails::cache_key_for_url)
+            });
+        let audio_only = tasks
+            .iter()
+            .any(|task| task.audio_only || task.youtube_quality.as_deref() == Some("audio"));
+        let audio_format = tasks.iter().find_map(|task| task.audio_format.clone());
+        let audio_quality = tasks.iter().find_map(|task| task.audio_quality.clone());
+        let embed_metadata = tasks
+            .first()
+            .map(|task| task.embed_metadata)
+            .unwrap_or(true);
+        let embed_thumbnail = tasks
+            .first()
+            .map(|task| task.embed_thumbnail)
+            .unwrap_or(true);
         let mut package = Self {
             id: Uuid::new_v4().to_string(),
             source_url,
@@ -72,6 +125,13 @@ impl LinkPackage {
             dest_dir,
             quality,
             tasks,
+            thumbnail_url,
+            thumbnail_cache_key,
+            audio_only,
+            audio_format,
+            audio_quality,
+            embed_metadata,
+            embed_thumbnail,
             created_at: now_unix_secs(),
         };
         let package_title = package.title.clone();
@@ -134,7 +194,8 @@ impl LinkPackage {
             "best" => "best",
             "1080" | "1080p" => "1080",
             "720" | "720p" => "720",
-            "audio" | "m4a" | "mp3" => "audio",
+            "audio" | "solo audio" => "audio",
+            "m4a" | "mp3" | "opus" | "flac" => "audio",
             _ => {
                 return Err(format!(
                     "Calidad no válida: '{quality}'. Usa best, 1080, 720 o audio."
@@ -144,23 +205,134 @@ impl LinkPackage {
         if self.quality.is_none() {
             return Ok(());
         }
-        self.quality = Some(normalized.to_string());
-        let new_ext = extension_for_quality(normalized);
-        for task in self.tasks.iter_mut() {
-            task.youtube_quality = Some(normalized.to_string());
-            if let Some((stem, old_ext)) = task.file_name.rsplit_once('.') {
-                if !old_ext.eq_ignore_ascii_case(new_ext) {
-                    let new_name = format!("{stem}.{new_ext}");
-                    if let Some(parent) = Path::new(&task.dest_path).parent() {
-                        task.dest_path = parent.join(&new_name).to_string_lossy().into_owned();
-                    }
-                    task.file_name = new_name;
-                }
+        if normalized == "audio" {
+            let input_format = matches!(
+                quality.trim().to_ascii_lowercase().as_str(),
+                "mp3" | "m4a" | "opus" | "flac"
+            )
+            .then(|| quality.trim().to_ascii_lowercase());
+            if let Some(format) = input_format {
+                self.audio_format = Some(format);
+            }
+            let format = self
+                .audio_format
+                .clone()
+                .or_else(|| self.tasks.iter().find_map(|task| task.audio_format.clone()))
+                .unwrap_or_else(|| "m4a".to_string());
+            let format = crate::models::validate_audio_format(&format)?;
+            let audio_quality = self
+                .audio_quality
+                .clone()
+                .or_else(|| {
+                    self.tasks
+                        .iter()
+                        .find_map(|task| task.audio_quality.clone())
+                })
+                .unwrap_or_else(|| "best".to_string());
+            let audio_quality = crate::models::validate_audio_quality(&audio_quality)?;
+            self.quality = Some("audio".to_string());
+            self.audio_only = true;
+            self.audio_format = Some(format.clone());
+            self.audio_quality = Some(audio_quality.clone());
+            for task in self.tasks.iter_mut() {
+                task.youtube_quality = Some("audio".to_string());
+                task.audio_only = true;
+                task.audio_format = Some(format.clone());
+                task.audio_quality = Some(audio_quality.clone());
+                task.embed_metadata = self.embed_metadata;
+                task.embed_thumbnail = self.embed_thumbnail;
+                replace_task_extension(task, &format);
+            }
+        } else {
+            self.quality = Some(normalized.to_string());
+            self.audio_only = false;
+            for task in self.tasks.iter_mut() {
+                task.youtube_quality = Some(normalized.to_string());
+                task.audio_only = false;
+                task.audio_format = None;
+                task.audio_quality = None;
+                replace_task_extension(task, "mp4");
             }
         }
         Ok(())
     }
 
+    /// Actualiza opciones específicas de Modo Audio del paquete y sus tareas.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_audio_options(
+        &mut self,
+        audio_only: Option<bool>,
+        audio_format: Option<&str>,
+        audio_quality: Option<&str>,
+        embed_metadata: Option<bool>,
+        embed_thumbnail: Option<bool>,
+    ) -> Result<(), String> {
+        let normalized_format = audio_format
+            .map(crate::models::validate_audio_format)
+            .transpose()?;
+        let normalized_quality = audio_quality
+            .map(crate::models::validate_audio_quality)
+            .transpose()?;
+        if let Some(value) = embed_metadata {
+            self.embed_metadata = value;
+        }
+        if let Some(value) = embed_thumbnail {
+            self.embed_thumbnail = value;
+        }
+        if let Some(value) = audio_only {
+            self.audio_only = value;
+            if value {
+                self.quality = Some("audio".to_string());
+            } else if self.quality.as_deref() == Some("audio") {
+                self.quality = Some("best".to_string());
+            }
+        }
+        if let Some(format) = normalized_format {
+            self.audio_format = Some(format);
+        }
+        if let Some(quality) = normalized_quality {
+            self.audio_quality = Some(quality);
+        }
+        if self.audio_only {
+            let mut format = self
+                .audio_format
+                .clone()
+                .or_else(|| self.tasks.iter().find_map(|task| task.audio_format.clone()))
+                .unwrap_or_else(|| "m4a".to_string());
+            format = crate::models::validate_audio_format(&format)?;
+            let mut audio_quality = self
+                .audio_quality
+                .clone()
+                .or_else(|| {
+                    self.tasks
+                        .iter()
+                        .find_map(|task| task.audio_quality.clone())
+                })
+                .unwrap_or_else(|| "best".to_string());
+            audio_quality = crate::models::validate_audio_quality(&audio_quality)?;
+            self.audio_format = Some(format.clone());
+            self.audio_quality = Some(audio_quality.clone());
+            for task in self.tasks.iter_mut() {
+                task.youtube_quality = Some("audio".to_string());
+                task.audio_only = true;
+                task.audio_format = Some(format.clone());
+                task.audio_quality = Some(audio_quality.clone());
+                task.embed_metadata = self.embed_metadata;
+                task.embed_thumbnail = self.embed_thumbnail;
+                replace_task_extension(task, &format);
+            }
+        } else {
+            for task in self.tasks.iter_mut() {
+                task.audio_only = false;
+                task.audio_format = None;
+                task.audio_quality = None;
+                if self.quality.is_some() {
+                    task.youtube_quality = self.quality.clone();
+                }
+            }
+        }
+        Ok(())
+    }
     pub fn remove_task(&mut self, task_id: &str) -> bool {
         self.tasks.retain(|task| task.id != task_id);
         self.tasks.is_empty()
@@ -240,12 +412,18 @@ impl LinkGrabberManager {
         Ok(packages.clone())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn update_package(
         &self,
         package_id: &str,
         title: Option<&str>,
         dest_dir: Option<&str>,
         quality: Option<&str>,
+        audio_only: Option<bool>,
+        audio_format: Option<&str>,
+        audio_quality: Option<&str>,
+        embed_metadata: Option<bool>,
+        embed_thumbnail: Option<bool>,
     ) -> Result<Vec<LinkPackage>, String> {
         let mut packages = self.packages.lock().await;
         let package = packages
@@ -260,6 +438,20 @@ impl LinkGrabberManager {
         }
         if let Some(quality) = quality {
             package.set_quality(quality)?;
+        }
+        if audio_only.is_some()
+            || audio_format.is_some()
+            || audio_quality.is_some()
+            || embed_metadata.is_some()
+            || embed_thumbnail.is_some()
+        {
+            package.set_audio_options(
+                audio_only,
+                audio_format,
+                audio_quality,
+                embed_metadata,
+                embed_thumbnail,
+            )?;
         }
         self.store.save(&packages)?;
         Ok(packages.clone())
@@ -314,6 +506,64 @@ impl LinkGrabberManager {
         }
         Ok(taken)
     }
+
+    /// Extrae los paquetes seleccionados preservando el orden original; el
+    /// resto de paquetes no seleccionados permanece en su orden relativo.
+    pub async fn take_packages(&self, ids: &[String]) -> Result<Vec<LinkPackage>, String> {
+        let targets: HashSet<&str> = ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| !id.is_empty())
+            .collect();
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut packages = self.packages.lock().await;
+        let original = packages.clone();
+        let mut taken = Vec::new();
+        let mut remaining = Vec::with_capacity(packages.len());
+        for package in packages.drain(..) {
+            if targets.contains(package.id.as_str()) {
+                taken.push(package);
+            } else {
+                remaining.push(package);
+            }
+        }
+        *packages = remaining;
+        if taken.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Err(error) = self.store.save(&packages) {
+            // Restaura el estado en memoria si no se pudo persistir.
+            *packages = original;
+            return Err(error);
+        }
+        Ok(taken)
+    }
+
+    /// Elimina solo los paquetes seleccionados y devuelve cuántos quitó.
+    pub async fn remove_packages(&self, ids: &[String]) -> Result<usize, String> {
+        let targets: HashSet<&str> = ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| !id.is_empty())
+            .collect();
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        let mut packages = self.packages.lock().await;
+        let original = packages.clone();
+        let before = packages.len();
+        packages.retain(|package| !targets.contains(package.id.as_str()));
+        let removed = before - packages.len();
+        if removed > 0 {
+            if let Err(error) = self.store.save(&packages) {
+                *packages = original;
+                return Err(error);
+            }
+        }
+        Ok(removed)
+    }
 }
 
 #[cfg(test)]
@@ -351,6 +601,13 @@ mod tests {
             group_title: title.to_string(),
             group_dir: format!("{dest}/YouTube"),
             post_process: None,
+            thumbnail_url: None,
+            thumbnail_cache_key: None,
+            audio_only: false,
+            audio_format: None,
+            audio_quality: None,
+            embed_metadata: true,
+            embed_thumbnail: true,
             youtube_quality: Some("best".to_string()),
             youtube_cookies_browser: None,
         }
@@ -399,7 +656,17 @@ mod tests {
         let id = package.id.clone();
         manager.add_package(package).await.unwrap();
         let packages = manager
-            .update_package(&id, Some("Nuevo nombre"), Some("D:/Media"), Some("audio"))
+            .update_package(
+                &id,
+                Some("Nuevo nombre"),
+                Some("D:/Media"),
+                Some("audio"),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
             .await
             .unwrap();
         let updated = &packages[0];
@@ -443,6 +710,117 @@ mod tests {
             .await
             .iter()
             .all(|task| task.group_title == "Paquete a iniciar"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn batch_package(index: usize) -> LinkPackage {
+        LinkPackage::new(
+            format!("https://example.test/pack/{index}"),
+            "Directo".to_string(),
+            format!("Paquete {index}"),
+            "C:/Descargas".to_string(),
+            None,
+            vec![sample_task(
+                &format!("task-{index}"),
+                "C:/Descargas",
+                &format!("Archivo {index}"),
+            )],
+        )
+    }
+
+    #[tokio::test]
+    async fn take_packages_moves_only_selected_and_preserves_order() {
+        let dir = temp_dir("grabber-take-many");
+        let store_path = dir.join("linkgrabber.json");
+        let manager = LinkGrabberManager::load(LinkGrabberStore::new(&store_path)).unwrap();
+        let mut ids = Vec::new();
+        for index in 1..=4 {
+            let package = batch_package(index);
+            ids.push(package.id.clone());
+            manager.add_package(package).await.unwrap();
+        }
+
+        let taken = manager
+            .take_packages(&[ids[1].clone(), ids[3].clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            taken
+                .iter()
+                .map(|package| package.id.clone())
+                .collect::<Vec<_>>(),
+            vec![ids[1].clone(), ids[3].clone()]
+        );
+        assert_eq!(taken[0].tasks[0].id, "task-2");
+        assert_eq!(taken[1].tasks[0].id, "task-4");
+        assert_eq!(
+            manager
+                .snapshot()
+                .await
+                .iter()
+                .map(|package| package.id.clone())
+                .collect::<Vec<_>>(),
+            vec![ids[0].clone(), ids[2].clone()]
+        );
+
+        let reloaded = LinkGrabberManager::load(LinkGrabberStore::new(&store_path)).unwrap();
+        assert_eq!(
+            reloaded
+                .snapshot()
+                .await
+                .iter()
+                .map(|package| package.id.clone())
+                .collect::<Vec<_>>(),
+            vec![ids[0].clone(), ids[2].clone()]
+        );
+        assert!(manager
+            .take_packages(&["inexistente".to_string()])
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(manager.snapshot().await.len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn remove_packages_deletes_only_selected() {
+        let dir = temp_dir("grabber-remove-many");
+        let store_path = dir.join("linkgrabber.json");
+        let manager = LinkGrabberManager::load(LinkGrabberStore::new(&store_path)).unwrap();
+        let mut ids = Vec::new();
+        for index in 1..=4 {
+            let package = batch_package(index);
+            ids.push(package.id.clone());
+            manager.add_package(package).await.unwrap();
+        }
+
+        let removed = manager
+            .remove_packages(&[ids[1].clone(), ids[3].clone(), "inexistente".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(removed, 2);
+        let remaining = manager.snapshot().await;
+        assert_eq!(
+            remaining
+                .iter()
+                .map(|package| package.id.clone())
+                .collect::<Vec<_>>(),
+            vec![ids[0].clone(), ids[2].clone()]
+        );
+        for package in &remaining {
+            assert_ne!(package.id, ids[1]);
+            assert_ne!(package.id, ids[3]);
+        }
+
+        let reloaded = LinkGrabberManager::load(LinkGrabberStore::new(&store_path)).unwrap();
+        assert_eq!(reloaded.snapshot().await, remaining);
+        assert_eq!(
+            manager
+                .remove_packages(&["inexistente".to_string()])
+                .await
+                .unwrap(),
+            0
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

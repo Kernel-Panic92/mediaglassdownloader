@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 pub const EVENT_QUEUE_UPDATED: &str = "queue-updated";
 /// Evento emitido con el progreso de una descarga individual.
 pub const EVENT_TASK_PROGRESS: &str = "task-progress";
+/// Evento incremental con solo las tareas que cambiaron (delta de cola).
+pub const EVENT_TASK_DELTA: &str = "task-delta";
 /// Evento emitido para el panel de registro de la interfaz.
 pub const EVENT_LOG: &str = "log";
 /// Evento emitido cada 500 ms con la velocidad y ETA globales de la cola.
@@ -21,6 +23,8 @@ pub const EVENT_CLIPBOARD_URL_DETECTED: &str = "clipboard-url-detected";
 pub const EVENT_CONFIG_UPDATED: &str = "config-updated";
 /// Evento emitido cuando el estado reactivo del motor cambia (pausa/reanudación).
 pub const EVENT_QUEUE_CONTROL_UPDATED: &str = "queue-control-updated";
+/// Evento emitido al ocultar o mostrar la ventana principal (por ejemplo, bandeja).
+pub const EVENT_WINDOW_VISIBILITY_CHANGED: &str = "window-visibility-changed";
 
 /// Devuelve la marca de tiempo actual en segundos desde la época UNIX.
 pub fn now_unix_secs() -> u64 {
@@ -122,6 +126,27 @@ pub struct DownloadTask {
     /// El valor por defecto mantiene compatibilidad con queue.json antiguos.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_process: Option<PostProcess>,
+    /// URL HTTPS de la miniatura del contenido, si el proveedor la aporta.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_url: Option<String>,
+    /// Hash SHA-256 de la URL usado como nombre en la caché local de miniaturas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_cache_key: Option<String>,
+    /// Activa el Modo Audio (Solo audio) para esta tarea.
+    #[serde(default)]
+    pub audio_only: bool,
+    /// Formato de audio solicitado: mp3, m4a, opus o flac.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_format: Option<String>,
+    /// Calidad/bitrate de audio solicitado: best, 320, 192 o 128.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_quality: Option<String>,
+    /// Incrustar metadatos (título, artista, álbum, pista) al convertir audio.
+    #[serde(default = "default_true")]
+    pub embed_metadata: bool,
+    /// Incrustar carátula en el archivo de audio cuando haya miniatura.
+    #[serde(default = "default_true")]
+    pub embed_thumbnail: bool,
     /// Calidad seleccionada para YouTube: best, 1080, 720 o audio.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub youtube_quality: Option<String>,
@@ -130,9 +155,42 @@ pub struct DownloadTask {
     pub youtube_cookies_browser: Option<String>,
 }
 
+/// Resultado individual de búsqueda integrada (YouTube / SoundCloud).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SearchResultItem {
+    pub id: String,
+    pub title: String,
+    pub uploader: String,
+    pub duration_secs: Option<u64>,
+    pub thumbnail_url: Option<String>,
+    pub webpage_url: String,
+    pub source: String,
+}
+
+/// Información validada de un archivo multimedia listo para el mini-reproductor.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayableMediaInfo {
+    pub task_id: String,
+    pub title: String,
+    pub file_name: String,
+    /// Tipo lógico del recurso: audio, video o image.
+    pub media_kind: String,
+    pub mime: String,
+    pub size_bytes: u64,
+    /// URL del protocolo asset de Tauri, habilitada solo para este archivo validado.
+    pub url: String,
+}
+
 /// Evento "queue-updated": la cola completa tal como queda persistida.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct QueueUpdatedEvent {
+    pub tasks: Vec<DownloadTask>,
+}
+
+/// Evento "task-delta": solo las tareas que cambiaron desde el último lote.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskDeltaEvent {
     pub tasks: Vec<DownloadTask>,
 }
 
@@ -211,6 +269,12 @@ pub struct ClipboardAutoEnqueueEvent {
     pub success: bool,
     pub message: String,
     pub platform: String,
+}
+
+/// Evento "window-visibility-changed": estado visible de la ventana principal.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WindowVisibilityEvent {
+    pub visible: bool,
 }
 
 /// Evento "log" para el panel de registro de la interfaz.
@@ -297,6 +361,21 @@ pub struct AppConfig {
     /// Calidad predeterminada de YouTube: best, 1080, 720 o audio.
     #[serde(default = "default_youtube_quality")]
     pub default_youtube_quality: String,
+    /// Canal de actualizaciones: "stable" (predeterminado) o "beta".
+    #[serde(default = "default_update_channel")]
+    pub update_channel: String,
+    /// Formato de audio predeterminado para Modo Audio: mp3, m4a, opus o flac.
+    #[serde(default = "default_audio_format")]
+    pub audio_format: String,
+    /// Calidad/bitrate de audio predeterminado: best, 320, 192 o 128.
+    #[serde(default = "default_audio_quality")]
+    pub audio_quality: String,
+    /// Incrustar metadatos en Modo Audio por defecto.
+    #[serde(default = "default_true")]
+    pub embed_metadata: bool,
+    /// Incrustar carátula en Modo Audio por defecto.
+    #[serde(default = "default_true")]
+    pub embed_thumbnail: bool,
     /// Iniciar MediaGlass con Windows (minimizado en la bandeja).
     #[serde(default)]
     pub start_with_windows: bool,
@@ -348,11 +427,78 @@ fn default_youtube_quality() -> String {
     "best".to_string()
 }
 
+pub fn default_update_channel() -> String {
+    "stable".to_string()
+}
+
+/// Normaliza el canal de actualizaciones: solo "beta" es beta; cualquier otro
+/// valor (incluidas URLs o texto arbitrario) cae en "stable".
+pub fn normalize_update_channel(value: &str) -> String {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "beta" => "beta".to_string(),
+        _ => "stable".to_string(),
+    }
+}
+
+/// Validación estricta para comandos que cambian el canal.
+pub fn validate_update_channel(value: &str) -> Result<String, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "stable" => Ok("stable".to_string()),
+        "beta" => Ok("beta".to_string()),
+        _ => Err("Canal de actualizaciones no válido. Usa stable o beta.".to_string()),
+    }
+}
+
+pub fn default_audio_format() -> String {
+    "mp3".to_string()
+}
+
+pub fn default_audio_quality() -> String {
+    "best".to_string()
+}
+
+pub const AUDIO_FORMATS: &[&str] = &["mp3", "m4a", "opus", "flac"];
+pub const AUDIO_QUALITIES: &[&str] = &["best", "320", "192", "128"];
+
+/// Valida el formato de audio contra la lista blanca estricta.
+pub fn validate_audio_format(value: &str) -> Result<String, String> {
+    let normalized = value.trim().to_ascii_lowercase();
+    if AUDIO_FORMATS.contains(&normalized.as_str()) {
+        Ok(normalized)
+    } else {
+        Err(format!(
+            "Formato de audio no válido: '{value}'. Usa mp3, m4a, opus o flac."
+        ))
+    }
+}
+
+/// Valida la calidad/bitrate de audio contra la lista blanca estricta.
+pub fn validate_audio_quality(value: &str) -> Result<String, String> {
+    let normalized = match value.trim().to_ascii_lowercase().as_str() {
+        "best" => "best",
+        "320" | "320k" => "320",
+        "192" | "192k" => "192",
+        "128" | "128k" => "128",
+        _ => {
+            return Err(format!(
+                "Calidad de audio no válida: '{value}'. Usa best, 320, 192 o 128."
+            ))
+        }
+    };
+    if AUDIO_QUALITIES.contains(&normalized) {
+        Ok(normalized.to_string())
+    } else {
+        Err(format!(
+            "Calidad de audio no válida: '{value}'. Usa best, 320, 192 o 128."
+        ))
+    }
+}
+
 fn default_max_concurrent_downloads() -> u8 {
     2
 }
 
-fn default_true() -> bool {
+pub fn default_true() -> bool {
     true
 }
 
@@ -424,6 +570,11 @@ impl Default for AppConfig {
             clipboard_auto_enqueue: true,
             notifications_enabled: true,
             default_youtube_quality: default_youtube_quality(),
+            update_channel: default_update_channel(),
+            audio_format: default_audio_format(),
+            audio_quality: default_audio_quality(),
+            embed_metadata: true,
+            embed_thumbnail: true,
             start_with_windows: false,
             auto_check_updates: true,
             language: default_language(),
@@ -479,6 +630,62 @@ mod tests {
         assert_eq!(value["totalCount"], 5);
         assert!(value.get("speed_bps").is_none());
         assert!(value.get("eta_seconds").is_none());
+    }
+
+    #[test]
+    fn test_update_channel_normalization_defaults_to_stable() {
+        assert_eq!(normalize_update_channel("beta"), "beta");
+        assert_eq!(normalize_update_channel(" BETA "), "beta");
+        assert_eq!(normalize_update_channel("stable"), "stable");
+        assert_eq!(normalize_update_channel("nightly"), "stable");
+        assert_eq!(
+            normalize_update_channel("https://evil.example/latest.json"),
+            "stable"
+        );
+        assert_eq!(normalize_update_channel(""), "stable");
+        assert!(validate_update_channel("stable").is_ok());
+        assert!(validate_update_channel("beta").is_ok());
+        assert!(validate_update_channel("nightly").is_err());
+        assert!(validate_update_channel("https://evil.example").is_err());
+        let config = AppConfig::default();
+        assert_eq!(config.update_channel, "stable");
+        let legacy: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.update_channel, "stable");
+    }
+
+    #[test]
+    fn test_audio_format_and_quality_whitelist_validation() {
+        for format in ["mp3", "m4a", "opus", "flac"] {
+            assert_eq!(validate_audio_format(format).unwrap(), format);
+        }
+        for quality in ["best", "320", "192", "128"] {
+            assert_eq!(validate_audio_quality(quality).unwrap(), quality);
+        }
+        assert_eq!(validate_audio_quality("320K").unwrap(), "320");
+        for invalid in ["exe", "wav", "mp3 --exec", "mp3;calc", "", "../mp3"] {
+            assert!(
+                validate_audio_format(invalid).is_err(),
+                "formato inválido {invalid}"
+            );
+        }
+        for invalid in ["999", "64", "bestk", "320 --exec", "", "../../0"] {
+            assert!(
+                validate_audio_quality(invalid).is_err(),
+                "calidad inválida {invalid}"
+            );
+        }
+        let config = AppConfig::default();
+        assert_eq!(config.audio_format, "mp3");
+        assert_eq!(config.audio_quality, "best");
+        assert!(config.embed_metadata);
+        assert!(config.embed_thumbnail);
+    }
+
+    #[test]
+    fn window_visibility_event_serializes_visible_flag() {
+        let value = serde_json::to_value(WindowVisibilityEvent { visible: false }).unwrap();
+        assert_eq!(value["visible"], false);
+        assert_eq!(EVENT_WINDOW_VISIBILITY_CHANGED, "window-visibility-changed");
     }
 
     #[test]

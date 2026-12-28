@@ -8,6 +8,7 @@
     <title>MediaGlass</title>
     <link rel="stylesheet" href="styles.css" />
     <script src="i18n.js" defer></script>
+    <script src="player.js" defer></script>
     <script src="app.js" defer></script>
   </head>
   <body>
@@ -120,7 +121,7 @@
         </nav>
 
         <div class="sidebar-foot">
-          <span class="sidebar-version">MediaGlass 1.1.1</span>
+          <span class="sidebar-version">MediaGlass 1.2.0</span>
         </div>
       </aside>
 
@@ -136,7 +137,7 @@
               <path d="M10 13a5 5 0 0 0 7.07 0l2.12-2.12a5 5 0 0 0-7.07-7.07L11 4.93" />
               <path d="M14 11a5 5 0 0 0-7.07 0L4.81 13.12a5 5 0 0 0 7.07 7.07L13 19.07" />
             </svg>
-            <input id="omnibar-input" class="omnibar-input" type="text" data-i18n-placeholder="omnibar.placeholder" placeholder="Pega un enlace o presiona Ctrl+N..." data-i18n-aria="omnibar.aria" aria-label="Pega un enlace para enviarlo al Capturador o a Descargas" autocomplete="off" spellcheck="false" />
+            <input id="omnibar-input" class="omnibar-input" type="text" data-i18n-placeholder="omnibar.placeholder" placeholder="Pega un enlace o escribe para buscar..." data-i18n-aria="omnibar.aria" aria-label="Pega un enlace o escribe para buscar música y videos" autocomplete="off" spellcheck="false" />
             <div class="omnibar-targets" role="group" data-i18n-aria="omnibar.targetsAria" aria-label="Destino del enlace">
               <button id="omnibar-target-grabber" class="omnibar-target is-active" type="button" data-omnibar-target="grabber" aria-pressed="true" data-i18n-title="omnibar.grabberTitle" title="Enviar al Capturador de enlaces" data-i18n="nav.linkgrabber">Capturador</button>
               <button id="omnibar-target-downloads" class="omnibar-target" type="button" data-omnibar-target="downloads" aria-pressed="false" data-i18n-title="omnibar.downloadsTitle" title="Agregar directamente a Descargas" data-i18n="nav.downloads">Descargas</button>
@@ -154,6 +155,18 @@
               </svg>
             </button>
           </form>
+
+          <section id="search-panel" class="search-panel glass" hidden role="region" data-i18n-aria="search.panelAria" aria-label="Resultados de búsqueda">
+            <div class="search-panel-head">
+              <div class="search-source-tabs" role="group" data-i18n-aria="search.sourceAria" aria-label="Fuente de búsqueda">
+                <button id="search-source-youtube" class="search-source-btn is-active" type="button" data-search-source="youtube" aria-pressed="true" data-i18n="search.sourceYoutube">YouTube</button>
+                <button id="search-source-soundcloud" class="search-source-btn" type="button" data-search-source="soundcloud" aria-pressed="false" data-i18n="search.sourceSoundcloud">SoundCloud</button>
+              </div>
+              <button id="search-panel-close" class="search-panel-close" type="button" data-i18n-aria="search.closeAria" aria-label="Cerrar búsqueda">×</button>
+            </div>
+            <p id="search-status" class="search-status" role="status" aria-live="polite" hidden></p>
+            <div id="search-results" class="search-results"></div>
+          </section>
         </header>
 
         <div id="main-body" class="main-body">
@@ -311,17 +324,42 @@
 
           <!-- Vista: Capturador de enlaces -->
           <section id="view-linkgrabber" class="view view-linkgrabber" data-view-panel="linkgrabber" data-i18n-aria="nav.titleLinkgrabber" aria-label="Capturador de enlaces" hidden>
+            <div id="resolve-banner-grabber" class="resolve-banner glass" role="status" aria-live="polite" data-i18n-aria="resolver.bannerAria" aria-label="Análisis de enlaces en curso" hidden>
+              <span class="resolve-spinner" aria-hidden="true"></span>
+              <span id="resolve-banner-grabber-text" class="resolve-banner-text"></span>
+              <button id="resolve-banner-grabber-cancel" class="resolve-banner-cancel" type="button" data-i18n-aria="resolver.cancelAria" aria-label="Cancelar análisis de enlaces" data-i18n="resolver.cancel">Cancelar</button>
+              <span class="resolve-banner-bar" aria-hidden="true"><span class="resolve-banner-bar-fill"></span></span>
+            </div>
             <div class="grabber-toolbar glass">
               <div class="grabber-toolbar-copy">
                 <h3 data-i18n="linkgrabber.heading">Paquetes en espera</h3>
                 <p class="config-card-sub" data-i18n="linkgrabber.subtitle">Revisa y ajusta cada paquete antes de enviarlo a Descargas.</p>
               </div>
               <div class="grabber-toolbar-actions">
+                <label class="grabber-select-all select-all-control" for="grabber-select-all-checkbox">
+                  <input id="grabber-select-all-checkbox" type="checkbox" />
+                  <span data-i18n="linkgrabber.selectAll">Seleccionar todos</span>
+                </label>
                 <button id="grabber-start-all-btn" class="btn btn-primary" type="button" data-i18n="linkgrabber.startAll">▶ Iniciar todas las descargas</button>
                 <button id="grabber-clear-btn" class="btn btn-ghost" type="button" data-i18n="linkgrabber.clearAll">Limpiar capturador</button>
               </div>
             </div>
-            <div id="grabber-list" class="grabber-list"></div>
+            <div id="grabber-batch-bar" class="grabber-batch-bar glass" role="region" data-i18n-aria="linkgrabber.batchRegionAria" aria-label="Acciones para los paquetes seleccionados" hidden>
+              <span id="grabber-batch-count" class="grabber-batch-count"></span>
+              <div class="grabber-batch-actions">
+                <button id="grabber-start-selected-btn" class="btn btn-primary btn-tiny" type="button">Iniciar seleccionados (0)</button>
+                <button id="grabber-remove-selected-btn" class="btn btn-glass btn-tiny grabber-batch-danger" type="button">Eliminar seleccionados (0)</button>
+                <button id="grabber-clear-selection-btn" class="btn btn-ghost btn-tiny" type="button" data-i18n="linkgrabber.clearSelection">Limpiar selección</button>
+              </div>
+            </div>
+            <div id="linkgrabber-list" class="list-window">
+              <div id="grabber-list" class="grabber-list"></div>
+              <div id="grabber-pagination" class="pagination-bar" hidden>
+                <button id="grabber-prev-page" class="btn btn-glass btn-tiny" type="button" data-i18n="common.paginationPrev">Anterior</button>
+                <span id="grabber-page-info" class="pagination-info" aria-live="polite"></span>
+                <button id="grabber-next-page" class="btn btn-glass btn-tiny" type="button" data-i18n="common.paginationNext">Siguiente</button>
+              </div>
+            </div>
             <div id="grabber-empty" class="grabber-empty glass">
               <p class="grabber-empty-title" data-i18n="linkgrabber.emptyTitle">El Capturador está vacío</p>
               <p class="field-help" data-i18n="linkgrabber.emptyText">Copia un enlace compatible con el monitor activo o usa Nueva descarga → Enviar al Capturador.</p>
@@ -330,6 +368,12 @@
 
           <!-- Vista: Descargas -->
           <section id="view-downloads" class="view view-downloads" data-view-panel="downloads" data-i18n-aria="nav.downloads" aria-label="Descargas" hidden>
+            <div id="resolve-banner-downloads" class="resolve-banner glass" role="status" aria-live="polite" data-i18n-aria="resolver.bannerAria" aria-label="Análisis de enlaces en curso" hidden>
+              <span class="resolve-spinner" aria-hidden="true"></span>
+              <span id="resolve-banner-downloads-text" class="resolve-banner-text"></span>
+              <button id="resolve-banner-downloads-cancel" class="resolve-banner-cancel" type="button" data-i18n-aria="resolver.cancelAria" aria-label="Cancelar análisis de enlaces" data-i18n="resolver.cancel">Cancelar</button>
+              <span class="resolve-banner-bar" aria-hidden="true"><span class="resolve-banner-bar-fill"></span></span>
+            </div>
             <div class="queue-surface glass">
               <div class="downloads-toolbar">
                 <div class="downloads-toolbar-row">
@@ -363,7 +407,7 @@
                 <div class="downloads-toolbar-row downloads-toolbar-meta">
                   <label class="select-all-control" for="select-all-checkbox">
                     <input id="select-all-checkbox" type="checkbox" />
-                    <span data-i18n="downloads.selectAll">Seleccionar todo</span>
+                    <span data-i18n="downloads.selectAll">Seleccionar todos los filtrados</span>
                   </label>
                   <p id="queue-summary" class="queue-summary" aria-live="polite" data-i18n="dashboard.noTasks">Sin tareas</p>
                 </div>
@@ -381,7 +425,14 @@
                   <p id="empty-title" class="empty-title" data-i18n="downloads.emptyTitle">Tu cola está vacía</p>
                   <p id="empty-text" class="empty-text" data-i18n="downloads.emptyText">Pega un enlace de Pixiv o X arriba para empezar. Las descargas se pueden pausar y reanudar sin perder lo avanzado.</p>
                 </div>
-                <div id="group-list" class="group-list" data-i18n-aria="downloads.groupListAria" aria-label="Lotes de descargas" hidden></div>
+                <div id="downloads-list" class="list-window">
+                  <div id="group-list" class="group-list" data-i18n-aria="downloads.groupListAria" aria-label="Lotes de descargas" hidden></div>
+                  <div id="downloads-pagination" class="pagination-bar" hidden>
+                    <button id="downloads-prev-page" class="btn btn-glass btn-tiny" type="button" data-i18n="common.paginationPrev">Anterior</button>
+                    <span id="downloads-page-info" class="pagination-info" aria-live="polite"></span>
+                    <button id="downloads-next-page" class="btn btn-glass btn-tiny" type="button" data-i18n="common.paginationNext">Siguiente</button>
+                  </div>
+                </div>
               </div>
             </div>
           </section>
@@ -535,6 +586,7 @@
                     </label>
                     <div class="config-secondary-action">
                       <button id="open-downloads-folder-btn" class="btn btn-glass btn-tiny" type="button" data-i18n="settings.openDownloadsFolder">Abrir carpeta de descargas</button>
+                      <button id="clear-thumbnail-cache-btn" class="btn btn-glass btn-tiny" type="button" data-i18n="settings.clearThumbnailCache">Limpiar caché de miniaturas</button>
                     </div>
                   </div>
                 </section>
@@ -577,6 +629,53 @@
                       </div>
                       <button id="update-ytdlp-btn" class="btn btn-ghost btn-tiny" type="button" data-i18n="accounts.updateYtdlp">Actualizar yt-dlp</button>
                     </div>
+                  </div>
+                </section>
+
+                <section class="config-card glass config-card-audio" aria-labelledby="config-audio-title">
+                  <div class="config-card-head">
+                    <p class="eyebrow" data-i18n="settings.audioEyebrow">Música</p>
+                    <h3 id="config-audio-title" data-i18n="settings.audioTitle">Modo Audio</h3>
+                    <p class="config-card-sub" data-i18n="settings.audioSub">Formato, calidad, metadatos y carátula para plataformas abiertas sin DRM.</p>
+                  </div>
+                  <div class="config-fields">
+                    <div class="pref-grid">
+                      <label class="pref-field" for="pref-audio-format">
+                        <span data-i18n="settings.audioFormat">Formato de audio predeterminado</span>
+                        <select id="pref-audio-format" class="youtube-quality-select">
+                          <option value="mp3" data-i18n="downloads.audioFormatMp3">MP3</option>
+                          <option value="m4a" data-i18n="downloads.audioFormatM4a">M4A / AAC</option>
+                          <option value="opus" data-i18n="downloads.audioFormatOpus">OPUS</option>
+                          <option value="flac" data-i18n="downloads.audioFormatFlac">FLAC (sin pérdida)</option>
+                        </select>
+                      </label>
+                      <label class="pref-field" for="pref-audio-quality">
+                        <span data-i18n="settings.audioQuality">Bitrate / calidad de audio</span>
+                        <select id="pref-audio-quality" class="youtube-quality-select">
+                          <option value="best" data-i18n="downloads.audioQualityBest">Mejor</option>
+                          <option value="320" data-i18n="downloads.audioQuality320">320 kbps</option>
+                          <option value="192" data-i18n="downloads.audioQuality192">192 kbps</option>
+                          <option value="128" data-i18n="downloads.audioQuality128">128 kbps</option>
+                        </select>
+                      </label>
+                    </div>
+                    <div class="config-checks">
+                      <label class="pref-check" for="pref-embed-metadata">
+                        <input id="pref-embed-metadata" type="checkbox" checked />
+                        <span data-i18n="settings.embedMetadata">Incrustar metadatos (título, artista, álbum, pista)</span>
+                      </label>
+                      <label class="pref-check" for="pref-embed-thumbnail">
+                        <input id="pref-embed-thumbnail" type="checkbox" checked />
+                        <span data-i18n="settings.embedThumbnail">Incrustar carátula cuando esté disponible</span>
+                      </label>
+                    </div>
+                    <div class="ytdlp-update-row audio-ffmpeg-row">
+                      <div class="ytdlp-update-info">
+                        <strong>ffmpeg</strong>
+                        <span id="config-ffmpeg-status" class="field-help" data-i18n="settings.ffmpegNotInstalled">Se descargará y verificará SHA-256 al usar Modo Audio</span>
+                      </div>
+                    </div>
+                    <p class="field-help" data-i18n="settings.audioDrmNote">Solo fuentes abiertas sin DRM: YouTube Music, SoundCloud y Bandcamp.</p>
                   </div>
                 </section>
 
@@ -665,7 +764,7 @@
                 <div class="about-brand-copy">
                   <div class="about-title-row">
                     <h2 id="about-title">MediaGlass</h2>
-                    <span class="about-version-badge" data-i18n="about.versionBadge">v1.1.1 · Estable</span>
+                    <span class="about-version-badge" data-i18n="about.versionBadge">v1.2.0 · Estable</span>
                   </div>
                   <p class="about-description" data-i18n="about.description">Descargador de escritorio ultraliviano con interfaz Liquid Glass, proveedores múltiples y control total de tu cola.</p>
                   <div class="about-engine">
@@ -699,6 +798,19 @@
             </div>
 
             <div class="about-grid">
+              <section class="about-card glass about-channel-card" aria-labelledby="about-channel-title">
+                <p class="eyebrow" data-i18n="about.channelEyebrow">Actualizaciones</p>
+                <div class="about-channel-heading">
+                  <h3 id="about-channel-title" data-i18n="about.channelTitle">Canal de actualizaciones</h3>
+                  <span id="about-channel-badge" class="about-channel-badge" hidden data-i18n="about.channelBetaBadge">Beta</span>
+                </div>
+                <div id="about-channel-selector" class="about-channel-selector" role="group" data-i18n-aria="about.channelSelectorAria" aria-label="Seleccionar canal de actualizaciones">
+                  <button id="about-channel-stable" class="about-channel-btn is-active" type="button" data-update-channel="stable" aria-pressed="true" data-i18n="about.channelStable">Estable</button>
+                  <button id="about-channel-beta" class="about-channel-btn" type="button" data-update-channel="beta" aria-pressed="false" data-i18n="about.channelBeta">Beta</button>
+                </div>
+                <p id="about-channel-note" class="about-card-text" data-i18n="about.channelStableNote">Recibes versiones estables publicadas en main.</p>
+              </section>
+
               <section class="about-card glass" aria-labelledby="about-github-title">
                 <p class="eyebrow" data-i18n="about.githubEyebrow">Código abierto</p>
                 <h3 id="about-github-title" data-i18n="about.githubTitle">Repositorio GitHub</h3>
@@ -768,13 +880,13 @@ https://www.gnu.org/licenses/gpl-3.0.html</pre>
           <span id="status-engine-label" data-i18n="common.engineActive">Motor activo</span>
         </div>
         <span class="status-sep" aria-hidden="true"></span>
-        <div class="status-group">
+        <button id="theme-toggle" class="status-group status-theme-toggle" type="button">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
             <circle cx="12" cy="12" r="8" />
             <path d="M12 4a8 8 0 0 0 0 16Z" fill="currentColor" stroke="none" />
           </svg>
           <span><span data-i18n="common.theme">Tema</span> <strong id="theme-label" data-i18n="common.light">Claro</strong></span>
-        </div>
+        </button>
         <span class="status-sep" aria-hidden="true"></span>
         <div class="status-group">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
@@ -792,6 +904,10 @@ https://www.gnu.org/licenses/gpl-3.0.html</pre>
           <strong id="status-progress">0% · 0 / 0</strong>
           <div class="status-mini-bar" aria-hidden="true"><div id="status-progress-fill"></div></div>
         </div>
+        <button id="resolve-pill" class="status-group resolve-pill" type="button" hidden data-i18n-aria="resolver.pillAria" aria-label="Ver análisis de enlaces en curso" data-i18n-title="resolver.pillTitle" title="Ir a la vista de destino">
+          <span class="resolve-spinner" aria-hidden="true"></span>
+          <span id="resolve-pill-text" class="resolve-pill-text" aria-live="polite"></span>
+        </button>
         <div class="status-global-controls" role="group" data-i18n-aria="common.engineControlsAria" aria-label="Controles globales del motor">
           <button id="pause-btn" class="status-btn" type="button" data-i18n-title="common.pauseQueueTitle" title="Pausar la cola">
             <svg id="pause-icon" class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true" focusable="false">
@@ -951,8 +1067,47 @@ https://www.gnu.org/licenses/gpl-3.0.html</pre>
             <option value="best" data-i18n="downloads.qualityBest">Mejor calidad (MP4)</option>
             <option value="1080">1080p</option>
             <option value="720">720p</option>
-            <option value="audio" data-i18n="downloads.qualityAudio">Solo audio (M4A/MP3)</option>
+            <option value="audio" data-i18n="downloads.qualityAudio">Solo audio / Música</option>
           </select>
+        </div>
+
+        <div id="audio-options-row" class="audio-options-row" hidden>
+          <label class="youtube-quality-label" for="youtube-audio-format">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M9 18V5l10-2v13" />
+              <circle cx="6.5" cy="18" r="2.5" />
+              <circle cx="16.5" cy="16" r="2.5" />
+            </svg>
+            <span data-i18n="downloads.audioOptionsLabel">Modo Audio</span>
+          </label>
+          <div class="audio-option-controls">
+            <label class="audio-mini-field" for="youtube-audio-format">
+              <span data-i18n="downloads.audioFormatLabel">Formato</span>
+              <select id="youtube-audio-format" class="youtube-quality-select" data-i18n-aria="downloads.audioFormatLabel" aria-label="Formato de audio">
+                <option value="mp3" data-i18n="downloads.audioFormatMp3">MP3</option>
+                <option value="m4a" data-i18n="downloads.audioFormatM4a">M4A / AAC</option>
+                <option value="opus" data-i18n="downloads.audioFormatOpus">OPUS</option>
+                <option value="flac" data-i18n="downloads.audioFormatFlac">FLAC (sin pérdida)</option>
+              </select>
+            </label>
+            <label class="audio-mini-field" for="youtube-audio-quality">
+              <span data-i18n="downloads.audioQualityLabel">Calidad</span>
+              <select id="youtube-audio-quality" class="youtube-quality-select" data-i18n-aria="downloads.audioQualityLabel" aria-label="Calidad de audio">
+                <option value="best" data-i18n="downloads.audioQualityBest">Mejor</option>
+                <option value="320" data-i18n="downloads.audioQuality320">320 kbps</option>
+                <option value="192" data-i18n="downloads.audioQuality192">192 kbps</option>
+                <option value="128" data-i18n="downloads.audioQuality128">128 kbps</option>
+              </select>
+            </label>
+            <label class="pref-check audio-check" for="youtube-embed-metadata">
+              <input id="youtube-embed-metadata" type="checkbox" checked />
+              <span data-i18n="downloads.embedMetadata">Incrustar metadatos</span>
+            </label>
+            <label class="pref-check audio-check" for="youtube-embed-thumbnail">
+              <input id="youtube-embed-thumbnail" type="checkbox" checked />
+              <span data-i18n="downloads.embedThumbnail">Incrustar carátula</span>
+            </label>
+          </div>
         </div>
 
         <p id="url-help" class="composer-footnote">
@@ -962,6 +1117,77 @@ https://www.gnu.org/licenses/gpl-3.0.html</pre>
         <div class="modal-foot">
           <span id="modal-destination" class="modal-destination">Destino: —</span>
           <button id="modal-config-btn" class="btn btn-ghost btn-tiny" type="button" data-i18n="downloads.modalConfig">Configurar cuenta y carpeta</button>
+        </div>
+      </div>
+    </div>
+
+    <aside id="mini-player" class="mini-player glass" hidden role="region" data-i18n-aria="player.barAria" aria-label="Mini-reproductor de audio">
+      <div class="mini-player-art" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" focusable="false">
+          <path d="M9 18V5l11-2v13" />
+          <circle cx="6" cy="18" r="3" />
+          <circle cx="17" cy="16" r="3" />
+        </svg>
+      </div>
+      <div class="mini-player-main">
+        <div class="mini-player-head">
+          <p id="mini-player-title" class="mini-player-title"></p>
+          <p id="mini-player-meta" class="mini-player-meta"></p>
+        </div>
+        <div class="mini-player-progress-row">
+          <button id="mini-player-prev" class="mini-player-btn" type="button" data-i18n-aria="player.prev" aria-label="Audio anterior" data-i18n-title="player.prevTitle" title="Audio anterior">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M6 5v14" />
+              <path d="m18 6-9 6 9 6V6Z" />
+            </svg>
+          </button>
+          <button id="mini-player-play" class="mini-player-btn mini-player-play" type="button" data-i18n-aria="player.playPause" aria-label="Reproducir o pausar">
+            <svg id="mini-player-play-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false">
+              <path d="M8 5v14l11-7z" />
+            </svg>
+            <svg id="mini-player-pause-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false" hidden>
+              <path d="M7 5h4v14H7zM13 5h4v14h-4z" />
+            </svg>
+          </button>
+          <button id="mini-player-next" class="mini-player-btn" type="button" data-i18n-aria="player.next" aria-label="Audio siguiente" data-i18n-title="player.nextTitle" title="Audio siguiente">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M18 5v14" />
+              <path d="m6 6 9 6-9 6V6Z" />
+            </svg>
+          </button>
+          <span id="mini-player-current" class="mini-player-time">0:00</span>
+          <input id="mini-player-seek" class="mini-player-range" type="range" min="0" max="1000" step="1" value="0" data-i18n-aria="player.seekAria" aria-label="Progreso de reproducción" />
+          <span id="mini-player-duration" class="mini-player-time">0:00</span>
+        </div>
+      </div>
+      <div class="mini-player-volume">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+          <path d="M11 5 6 9H3v6h3l5 4V5Z" />
+          <path d="M15.5 8.5a5 5 0 0 1 0 7" />
+          <path d="M18.5 5.5a9 9 0 0 1 0 13" />
+        </svg>
+        <input id="mini-player-volume" class="mini-player-range mini-player-volume-range" type="range" min="0" max="100" step="1" value="100" data-i18n-aria="player.volumeAria" aria-label="Volumen" />
+      </div>
+      <button id="mini-player-close" class="mini-player-close" type="button" data-i18n-aria="player.close" aria-label="Cerrar reproductor" data-i18n-title="player.close" title="Cerrar reproductor">×</button>
+      <audio id="mini-player-audio" preload="metadata"></audio>
+    </aside>
+
+    <div id="media-preview-modal" class="modal-backdrop media-preview-backdrop" hidden>
+      <div class="modal-dialog media-preview-dialog glass" role="dialog" aria-modal="true" aria-labelledby="media-preview-title">
+        <div class="modal-head media-preview-head">
+          <div class="media-preview-heading">
+            <p id="media-preview-kind" class="eyebrow"></p>
+            <h3 id="media-preview-title"></h3>
+            <p id="media-preview-file" class="media-preview-file"></p>
+          </div>
+          <button id="media-preview-close" class="icon-btn" type="button" data-i18n-aria="player.modalClose" aria-label="Cerrar vista previa" data-i18n-title="common.closeEsc" title="Cerrar (Esc)">×</button>
+        </div>
+        <div class="media-preview-stage">
+          <video id="media-preview-video" class="media-preview-video" controls playsinline preload="metadata" hidden></video>
+          <img id="media-preview-image" class="media-preview-image" alt="" hidden />
+        </div>
+        <div class="media-preview-actions">
+          <button id="media-preview-open" class="btn btn-glass btn-tiny" type="button" data-i18n="player.openExternal">Abrir en reproductor predeterminado</button>
         </div>
       </div>
     </div>
@@ -979,6 +1205,7 @@ https://www.gnu.org/licenses/gpl-3.0.html</pre>
             <h3 class="group-title"></h3>
             <p class="group-sub"></p>
           </div>
+          <span class="group-file-count"></span>
           <div class="group-actions">
             <button class="btn btn-glass btn-group" type="button" data-group-action="open" data-i18n-title="downloads.groupOpenTitle" title="Abrir la carpeta del lote">
               <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
@@ -1020,6 +1247,7 @@ https://www.gnu.org/licenses/gpl-3.0.html</pre>
           <input class="task-checkbox" type="checkbox" data-i18n-aria="downloads.taskSelectAria" aria-label="Seleccionar tarea" />
         </label>
         <div class="task-icon" aria-hidden="true">
+          <img class="item-thumb task-thumb" alt="" loading="lazy" decoding="async" hidden />
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" focusable="false">
             <path d="M12 4v11" />
             <path d="m7.5 10.5 4.5 4.5 4.5-4.5" />
@@ -1044,7 +1272,20 @@ https://www.gnu.org/licenses/gpl-3.0.html</pre>
             <span class="task-status-label"></span>
           </span>
           <span class="task-percent">0%</span>
-          <button class="btn btn-ghost btn-tiny task-open-btn" type="button" hidden data-i18n="downloads.taskOpenFile">Abrir archivo</button>
+          <div class="task-action-row">
+            <button class="btn btn-ghost btn-tiny task-play-btn" type="button" hidden data-i18n-aria="player.play" aria-label="Reproducir" data-i18n-title="player.play" title="Reproducir">
+              <svg class="btn-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false">
+                <path d="M8 5v14l11-7z" />
+              </svg>
+              <span class="task-play-label" data-i18n="player.play">Reproducir</span>
+            </button>
+            <button class="btn btn-ghost btn-tiny task-folder-btn" type="button" hidden data-i18n-aria="downloads.groupOpenLabel" aria-label="Abrir carpeta" data-i18n-title="downloads.groupOpenTitle" title="Abrir la carpeta del lote">
+              <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
+              </svg>
+              <span class="task-folder-label" data-i18n="downloads.groupOpenLabel">Abrir carpeta</span>
+            </button>
+            <button class="btn btn-ghost btn-tiny task-open-btn" type="button" hidden data-i18n="downloads.taskOpenFile">Abrir archivo</button>
           <button class="btn btn-ghost btn-tiny task-remove-btn" type="button" data-i18n-aria="downloads.taskRemoveAria" aria-label="Eliminar tarea" data-i18n-title="downloads.taskRemoveTitle" title="Eliminar esta tarea de la cola">
             <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
               <path d="M4 7h16" />
@@ -1054,11 +1295,19 @@ https://www.gnu.org/licenses/gpl-3.0.html</pre>
               <path d="M9 7V4h6v3" />
             </svg>
             <span class="task-remove-label" data-i18n="common.delete">Eliminar</span>
-          </button>
+            </button>
+          </div>
         </div>
       </li>
     </template>
 
+    <template id="thumb-fallback-template">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+        <rect x="3" y="5" width="18" height="14" rx="3" />
+        <circle cx="8.5" cy="9.5" r="1.5" />
+        <path d="m3 16 5-5 4 4 3-3 6 6" />
+      </svg>
+    </template>
     <template id="log-template">
       <div class="log-entry log-info">
         <span class="log-time"></span>

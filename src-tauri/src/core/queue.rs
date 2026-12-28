@@ -254,6 +254,14 @@ pub struct GroupCompletion {
     pub completed_count: usize,
 }
 
+/// Resultado de una mutación de cola: snapshot completo para la respuesta del
+/// comando y solo las tareas modificadas para emitir el delta de UI.
+#[derive(Debug, Clone)]
+pub struct QueueMutation {
+    pub tasks: Vec<DownloadTask>,
+    pub changed: Vec<DownloadTask>,
+}
+
 /// Cola en memoria respaldada por queue.json.
 pub struct QueueManager {
     store: QueueStore,
@@ -519,61 +527,71 @@ impl QueueManager {
     }
 
     /// Marca como pausadas todas las tareas actualmente en descarga.
-    pub async fn pause_active(&self) -> Result<Vec<DownloadTask>, String> {
+    pub async fn pause_active(&self) -> Result<QueueMutation, String> {
         let mut tasks = self.tasks.lock().await;
         let original = tasks.clone();
-        let mut changed = false;
+        let mut changed = Vec::new();
         for task in tasks.iter_mut() {
             if matches!(task.status, TaskStatus::Downloading) {
                 task.status = TaskStatus::Paused;
                 task.error = None;
-                changed = true;
+                changed.push(task.clone());
             }
         }
-        if changed {
+        if !changed.is_empty() {
             persist_change(&self.store, &mut tasks, original)?;
         }
-        Ok(tasks.clone())
+        Ok(QueueMutation {
+            tasks: tasks.clone(),
+            changed,
+        })
     }
 
     /// Devuelve las tareas pausadas a la cola y despierta al motor.
-    pub async fn resume_paused(&self) -> Result<Vec<DownloadTask>, String> {
+    pub async fn resume_paused(&self) -> Result<QueueMutation, String> {
         let mut tasks = self.tasks.lock().await;
         let original = tasks.clone();
-        let mut changed = false;
+        let mut changed = Vec::new();
         for task in tasks.iter_mut() {
             if matches!(task.status, TaskStatus::Paused) {
                 task.status = TaskStatus::Queued;
-                changed = true;
+                changed.push(task.clone());
             }
         }
-        let result = if changed {
+        let result = if !changed.is_empty() {
             persist_change(&self.store, &mut tasks, original)
         } else {
             Ok(())
         };
         let snapshot = tasks.clone();
         drop(tasks);
-        if changed && result.is_ok() {
+        if !changed.is_empty() && result.is_ok() {
             self.notify.notify_one();
         }
         result?;
-        Ok(snapshot)
+        Ok(QueueMutation {
+            tasks: snapshot,
+            changed,
+        })
     }
 
     /// Pausa solo las tareas seleccionadas que estén en cola o descargándose.
-    pub async fn pause_tasks(&self, ids: &[String]) -> Result<Vec<DownloadTask>, String> {
+    pub async fn pause_tasks(&self, ids: &[String]) -> Result<QueueMutation, String> {
         let targets: HashSet<&str> = ids
             .iter()
             .map(String::as_str)
             .filter(|id| !id.is_empty())
             .collect();
         if targets.is_empty() {
-            return Ok(self.snapshot().await);
+            return Ok(QueueMutation {
+                tasks: self.snapshot().await,
+                changed: Vec::new(),
+            });
         }
         let mut tasks = self.tasks.lock().await;
         let original = tasks.clone();
         let mut active_ids = Vec::new();
+        let mut changed = Vec::new();
         for task in tasks.iter_mut() {
             if !targets.contains(task.id.as_str()) {
                 continue;
@@ -585,11 +603,12 @@ impl QueueManager {
                     }
                     task.status = TaskStatus::Paused;
                     task.error = None;
+                    changed.push(task.clone());
                 }
                 _ => {}
             }
         }
-        if *tasks != original {
+        if !changed.is_empty() {
             persist_change(&self.store, &mut tasks, original)?;
         }
         let snapshot = tasks.clone();
@@ -597,22 +616,28 @@ impl QueueManager {
         for id in active_ids {
             self.signal_cancellation(&id).await;
         }
-        Ok(snapshot)
+        Ok(QueueMutation {
+            tasks: snapshot,
+            changed,
+        })
     }
 
     /// Reanuda las tareas pausadas seleccionadas y reintenta las fallidas.
-    pub async fn resume_tasks(&self, ids: &[String]) -> Result<Vec<DownloadTask>, String> {
+    pub async fn resume_tasks(&self, ids: &[String]) -> Result<QueueMutation, String> {
         let targets: HashSet<&str> = ids
             .iter()
             .map(String::as_str)
             .filter(|id| !id.is_empty())
             .collect();
         if targets.is_empty() {
-            return Ok(self.snapshot().await);
+            return Ok(QueueMutation {
+                tasks: self.snapshot().await,
+                changed: Vec::new(),
+            });
         }
         let mut tasks = self.tasks.lock().await;
         let original = tasks.clone();
-        let mut changed = false;
+        let mut changed = Vec::new();
         let mut resumed_ids = Vec::new();
         for task in tasks.iter_mut() {
             if !targets.contains(task.id.as_str()) {
@@ -623,26 +648,26 @@ impl QueueManager {
                     task.status = TaskStatus::Queued;
                     task.error = None;
                     resumed_ids.push(task.id.clone());
-                    changed = true;
+                    changed.push(task.clone());
                 }
                 TaskStatus::Failed(_) => {
                     task.status = TaskStatus::Queued;
                     task.error = None;
                     task.attempts = 0;
                     resumed_ids.push(task.id.clone());
-                    changed = true;
+                    changed.push(task.clone());
                 }
                 _ => {}
             }
         }
-        let result = if changed {
+        let result = if !changed.is_empty() {
             persist_change(&self.store, &mut tasks, original)
         } else {
             Ok(())
         };
         let snapshot = tasks.clone();
         drop(tasks);
-        if changed && result.is_ok() {
+        if !changed.is_empty() && result.is_ok() {
             // Una tarea reanudada no debe heredar una cancelación pendiente.
             let mut pending = self.cancelled_pending.lock().await;
             for id in &resumed_ids {
@@ -652,25 +677,32 @@ impl QueueManager {
             self.notify.notify_one();
         }
         result?;
-        Ok(snapshot)
+        Ok(QueueMutation {
+            tasks: snapshot,
+            changed,
+        })
     }
 
     /// Cancela la descarga de las tareas seleccionadas y las deja pausadas.
     ///
     /// Las tareas activas reciben la señal de cancelación para que el motor
     /// aborte solo esas descargas sin detener las demás.
-    pub async fn cancel_tasks(&self, ids: &[String]) -> Result<Vec<DownloadTask>, String> {
+    pub async fn cancel_tasks(&self, ids: &[String]) -> Result<QueueMutation, String> {
         let targets: HashSet<&str> = ids
             .iter()
             .map(String::as_str)
             .filter(|id| !id.is_empty())
             .collect();
         if targets.is_empty() {
-            return Ok(self.snapshot().await);
+            return Ok(QueueMutation {
+                tasks: self.snapshot().await,
+                changed: Vec::new(),
+            });
         }
         let mut tasks = self.tasks.lock().await;
         let original = tasks.clone();
         let mut active_ids = Vec::new();
+        let mut changed = Vec::new();
         for task in tasks.iter_mut() {
             if !targets.contains(task.id.as_str()) {
                 continue;
@@ -682,11 +714,12 @@ impl QueueManager {
                     }
                     task.status = TaskStatus::Paused;
                     task.error = None;
+                    changed.push(task.clone());
                 }
                 _ => {}
             }
         }
-        if *tasks != original {
+        if !changed.is_empty() {
             persist_change(&self.store, &mut tasks, original)?;
         }
         let snapshot = tasks.clone();
@@ -694,14 +727,18 @@ impl QueueManager {
         for id in active_ids {
             self.signal_cancellation(&id).await;
         }
-        Ok(snapshot)
+        Ok(QueueMutation {
+            tasks: snapshot,
+            changed,
+        })
     }
 
     /// Detiene todas las descargas activas y en cola, dejándolas pausadas.
-    pub async fn stop_all(&self) -> Result<Vec<DownloadTask>, String> {
+    pub async fn stop_all(&self) -> Result<QueueMutation, String> {
         let mut tasks = self.tasks.lock().await;
         let original = tasks.clone();
         let mut active_ids = Vec::new();
+        let mut changed = Vec::new();
         for task in tasks.iter_mut() {
             if matches!(task.status, TaskStatus::Queued | TaskStatus::Downloading) {
                 if matches!(task.status, TaskStatus::Downloading) {
@@ -709,9 +746,10 @@ impl QueueManager {
                 }
                 task.status = TaskStatus::Paused;
                 task.error = None;
+                changed.push(task.clone());
             }
         }
-        if *tasks != original {
+        if !changed.is_empty() {
             persist_change(&self.store, &mut tasks, original)?;
         }
         let snapshot = tasks.clone();
@@ -719,34 +757,40 @@ impl QueueManager {
         for id in active_ids {
             self.signal_cancellation(&id).await;
         }
-        Ok(snapshot)
+        Ok(QueueMutation {
+            tasks: snapshot,
+            changed,
+        })
     }
 
     /// Devuelve las tareas fallidas a la cola, limpiando error y reintentos.
-    pub async fn retry_failed(&self) -> Result<Vec<DownloadTask>, String> {
+    pub async fn retry_failed(&self) -> Result<QueueMutation, String> {
         let mut tasks = self.tasks.lock().await;
         let original = tasks.clone();
-        let mut changed = false;
+        let mut changed = Vec::new();
         for task in tasks.iter_mut() {
             if matches!(task.status, TaskStatus::Failed(_)) {
                 task.status = TaskStatus::Queued;
                 task.error = None;
                 task.attempts = 0;
-                changed = true;
+                changed.push(task.clone());
             }
         }
-        let result = if changed {
+        let result = if !changed.is_empty() {
             persist_change(&self.store, &mut tasks, original)
         } else {
             Ok(())
         };
         let snapshot = tasks.clone();
         drop(tasks);
-        if changed && result.is_ok() {
+        if !changed.is_empty() && result.is_ok() {
             self.notify.notify_one();
         }
         result?;
-        Ok(snapshot)
+        Ok(QueueMutation {
+            tasks: snapshot,
+            changed,
+        })
     }
 
     /// Elimina de la cola las tareas completadas.
@@ -1096,6 +1140,13 @@ mod tests {
             group_title: "Lote de prueba".to_string(),
             group_dir: "C:/Descargas/Pruebas".to_string(),
             post_process: None,
+            thumbnail_url: None,
+            thumbnail_cache_key: None,
+            audio_only: false,
+            audio_format: None,
+            audio_quality: None,
+            embed_metadata: true,
+            embed_thumbnail: true,
             youtube_quality: None,
 
             youtube_cookies_browser: None,
@@ -1510,9 +1561,11 @@ mod tests {
 
         // Reintentar fallidas y limpiar completadas.
         let retried = reloaded.retry_failed().await.unwrap();
-        assert_eq!(retried[1].status, TaskStatus::Queued);
-        assert_eq!(retried[1].attempts, 0);
-        assert!(retried[1].error.is_none());
+        assert_eq!(retried.tasks[1].status, TaskStatus::Queued);
+        assert_eq!(retried.tasks[1].attempts, 0);
+        assert!(retried.tasks[1].error.is_none());
+        assert_eq!(retried.changed.len(), 1);
+        assert_eq!(retried.changed[0].id, "t2");
 
         let cleared = reloaded.clear_completed().await.unwrap();
         assert_eq!(cleared.len(), 1);
@@ -1522,10 +1575,12 @@ mod tests {
         let claimed = reloaded.claim_next().await.unwrap();
         assert_eq!(claimed.id, "t2");
         let paused_all = reloaded.pause_active().await.unwrap();
-        assert_eq!(paused_all.len(), 1);
-        assert_eq!(paused_all[0].status, TaskStatus::Paused);
+        assert_eq!(paused_all.tasks.len(), 1);
+        assert_eq!(paused_all.tasks[0].status, TaskStatus::Paused);
+        assert_eq!(paused_all.changed.len(), 1);
         let resumed_all = reloaded.resume_paused().await.unwrap();
-        assert_eq!(resumed_all[0].status, TaskStatus::Queued);
+        assert_eq!(resumed_all.tasks[0].status, TaskStatus::Queued);
+        assert_eq!(resumed_all.changed.len(), 1);
 
         let raw: Vec<DownloadTask> =
             serde_json::from_str(&fs::read_to_string(&queue_path).unwrap()).unwrap();
@@ -1884,9 +1939,10 @@ mod tests {
 
         let selected = vec!["a".to_string(), "b".to_string()];
         let after_pause = manager.pause_tasks(&selected).await.unwrap();
-        assert_eq!(status_of(&after_pause, "a"), TaskStatus::Paused);
-        assert_eq!(status_of(&after_pause, "b"), TaskStatus::Paused);
-        assert_eq!(status_of(&after_pause, "c"), TaskStatus::Queued);
+        assert_eq!(status_of(&after_pause.tasks, "a"), TaskStatus::Paused);
+        assert_eq!(status_of(&after_pause.tasks, "b"), TaskStatus::Paused);
+        assert_eq!(status_of(&after_pause.tasks, "c"), TaskStatus::Queued);
+        assert_eq!(after_pause.changed.len(), 2);
         assert!(
             *cancel_rx.borrow(),
             "pausar una tarea activa debe enviarle la señal de cancelación"
@@ -1896,9 +1952,10 @@ mod tests {
 
         // Reanudar solo 'a' deja 'b' pausada.
         let after_resume = manager.resume_tasks(&["a".to_string()]).await.unwrap();
-        assert_eq!(status_of(&after_resume, "a"), TaskStatus::Queued);
-        assert_eq!(status_of(&after_resume, "b"), TaskStatus::Paused);
-        assert_eq!(status_of(&after_resume, "c"), TaskStatus::Queued);
+        assert_eq!(status_of(&after_resume.tasks, "a"), TaskStatus::Queued);
+        assert_eq!(status_of(&after_resume.tasks, "b"), TaskStatus::Paused);
+        assert_eq!(status_of(&after_resume.tasks, "c"), TaskStatus::Queued);
+        assert_eq!(after_resume.changed.len(), 1);
 
         let claimed = manager.claim_next().await.unwrap();
         assert_eq!(claimed.id, "a");
@@ -1906,9 +1963,13 @@ mod tests {
 
         // Cancelar solo 'c' no detiene la descarga activa 'a' ni toca 'b'.
         let after_cancel_c = manager.cancel_tasks(&["c".to_string()]).await.unwrap();
-        assert_eq!(status_of(&after_cancel_c, "a"), TaskStatus::Downloading);
-        assert_eq!(status_of(&after_cancel_c, "b"), TaskStatus::Paused);
-        assert_eq!(status_of(&after_cancel_c, "c"), TaskStatus::Paused);
+        assert_eq!(
+            status_of(&after_cancel_c.tasks, "a"),
+            TaskStatus::Downloading
+        );
+        assert_eq!(status_of(&after_cancel_c.tasks, "b"), TaskStatus::Paused);
+        assert_eq!(status_of(&after_cancel_c.tasks, "c"), TaskStatus::Paused);
+        assert_eq!(after_cancel_c.changed.len(), 1);
         assert!(
             !*cancel_rx2.borrow(),
             "cancelar otra tarea no debe detener la descarga activa"
@@ -1916,13 +1977,15 @@ mod tests {
 
         // Cancelar la tarea activa seleccionada sí le envía cancelación.
         let after_cancel_a = manager.cancel_tasks(&["a".to_string()]).await.unwrap();
-        assert_eq!(status_of(&after_cancel_a, "a"), TaskStatus::Paused);
+        assert_eq!(status_of(&after_cancel_a.tasks, "a"), TaskStatus::Paused);
+        assert_eq!(after_cancel_a.changed.len(), 1);
         assert!(*cancel_rx2.borrow());
 
         // Reintentar una fallida seleccionada la devuelve a la cola y limpia error.
         manager.mark_failed("c", "Error simulado").await.unwrap();
         let after_retry = manager.resume_tasks(&["c".to_string()]).await.unwrap();
         let retried = after_retry
+            .tasks
             .iter()
             .find(|task| task.id == "c")
             .unwrap()
@@ -1934,7 +1997,10 @@ mod tests {
         // stop_all deja pausadas todas las activas y en cola.
         let stopped = manager.stop_all().await.unwrap();
         assert!(stopped
+            .tasks
             .iter()
             .all(|task| matches!(task.status, TaskStatus::Paused)));
+        assert_eq!(stopped.changed.len(), 1);
+        assert_eq!(stopped.changed[0].id, "c");
     }
 }

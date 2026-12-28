@@ -2,10 +2,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod core;
+mod ffmpeg;
 mod models;
 mod providers;
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -24,24 +26,28 @@ use tauri_plugin_updater::UpdaterExt;
 use tokio::sync::{oneshot, watch, Mutex};
 use url::Url;
 
-use crate::core::clipboard::ClipboardUrlDeduper;
-use crate::core::downloader::{
-    emit_log, emit_queue, run_download_worker, set_notifications_enabled,
-};
+use crate::core::clipboard::{is_supported_clipboard_link, ClipboardUrlDeduper};
+use crate::core::downloader::{emit_log, run_download_worker, set_notifications_enabled};
 use crate::core::linkgrabber::{LinkGrabberManager, LinkGrabberStore, LinkPackage};
 use crate::core::queue::{ConfigStore, QueueControl, QueueManager, QueueStore};
+use crate::core::resolve_progress::{emit_resolve_progress, ResolvePhase, ResolveTargetView};
 use crate::core::secrets::default_secret_store;
+use crate::core::task_delta::{queue_queue_snapshot, queue_task_delta};
+use crate::core::thumbnails::ThumbnailCache;
 use crate::models::{
-    normalize_window_size, now_unix_secs, AppConfig, ClipboardAutoEnqueueEvent, ClipboardUrlEvent,
-    DownloadTask, TaskStatus, XSession, EVENT_CLIPBOARD_URL_DETECTED, EVENT_CONFIG_UPDATED,
-    EVENT_QUEUE_CONTROL_UPDATED,
+    default_audio_format, default_audio_quality, normalize_update_channel, normalize_window_size,
+    now_unix_secs, validate_audio_format, validate_audio_quality, validate_update_channel,
+    AppConfig, ClipboardAutoEnqueueEvent, ClipboardUrlEvent, DownloadTask, PlayableMediaInfo,
+    PostProcess, SearchResultItem, TaskStatus, WindowVisibilityEvent, XSession,
+    EVENT_CLIPBOARD_URL_DETECTED, EVENT_CONFIG_UPDATED, EVENT_QUEUE_CONTROL_UPDATED,
+    EVENT_WINDOW_VISIBILITY_CHANGED,
 };
 use crate::providers::pixiv::{
     build_login_url, exchange_code_for_refresh_token, extract_auth_code, generate_pkce_pair,
 };
 use crate::providers::ytdlp::{
-    is_ytdlp_platform, normalize_cookie_browser, update_yt_dlp as update_yt_dlp_binary,
-    yt_dlp_version as youtube_yt_dlp_version,
+    is_open_audio_platform_url, is_ytdlp_platform, normalize_cookie_browser,
+    update_yt_dlp as update_yt_dlp_binary, yt_dlp_version as youtube_yt_dlp_version,
 };
 use crate::providers::{organize_tasks_by_platform, ProviderRegistry, ResolveContext};
 
@@ -55,8 +61,131 @@ const GITHUB_RELEASES_PREFIX: &str =
 /// Única URL de apoyo voluntario aceptada por el comando dedicado de Ko-fi.
 const KOFI_URL: &str = "https://ko-fi.com/MediaGlassDownloaderMGD";
 const SUPPORTED_LANGUAGES: &[&str] = &["auto", "es", "en"];
-const GITHUB_LATEST_RELEASE_API_URL: &str =
-    "https://api.github.com/repos/Kernel-Panic92/mediaglassdownloader/releases/latest";
+/// Endpoint fijo del canal estable (nunca proviene del frontend).
+const STABLE_UPDATE_ENDPOINT: &str =
+    "https://github.com/Kernel-Panic92/mediaglassdownloader/releases/latest/download/latest.json";
+/// Endpoint fijo del canal beta (release móvil "beta").
+const BETA_UPDATE_ENDPOINT: &str =
+    "https://github.com/Kernel-Panic92/mediaglassdownloader/releases/download/beta/beta.json";
+
+fn update_endpoint_for_channel(channel: &str) -> &'static str {
+    match normalize_update_channel(channel).as_str() {
+        "beta" => BETA_UPDATE_ENDPOINT,
+        _ => STABLE_UPDATE_ENDPOINT,
+    }
+}
+
+async fn active_update_channel(app: &AppHandle) -> String {
+    let Some(state) = app.try_state::<AppState>() else {
+        return "stable".to_string();
+    };
+    let config = state.config.lock().await;
+    normalize_update_channel(&config.update_channel)
+}
+
+fn updater_for_channel(
+    app: &AppHandle,
+    channel: &str,
+) -> Result<tauri_plugin_updater::Updater, String> {
+    let endpoint = update_endpoint_for_channel(channel);
+    let endpoint_url = Url::parse(endpoint)
+        .map_err(|error| format!("No se pudo preparar el endpoint de actualizaciones: {error}"))?;
+    app.updater_builder()
+        .endpoints(vec![endpoint_url])
+        .map_err(|error| format!("No se pudo configurar el endpoint de actualizaciones: {error}"))?
+        .build()
+        .map_err(|error| format!("No se pudo inicializar el actualizador: {error}"))
+}
+/// Lista blanca estricta de extensiones reproducibles (audio, video e imagen).
+const PLAYABLE_MEDIA_WHITELIST: &[(&str, &str, &str)] = &[
+    ("mp3", "audio", "audio/mpeg"),
+    ("m4a", "audio", "audio/mp4"),
+    ("aac", "audio", "audio/aac"),
+    ("opus", "audio", "audio/ogg"),
+    ("ogg", "audio", "audio/ogg"),
+    ("flac", "audio", "audio/flac"),
+    ("wav", "audio", "audio/wav"),
+    ("mp4", "video", "video/mp4"),
+    ("webm", "video", "video/webm"),
+    ("png", "image", "image/png"),
+    ("jpg", "image", "image/jpeg"),
+    ("jpeg", "image", "image/jpeg"),
+    ("webp", "image", "image/webp"),
+    ("gif", "image", "image/gif"),
+];
+
+#[derive(Debug)]
+struct ValidatedPlayableMedia {
+    path: PathBuf,
+    media_kind: &'static str,
+    mime: &'static str,
+    size_bytes: u64,
+}
+
+fn playable_media_rule(path: &Path) -> Option<(&'static str, &'static str)> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    PLAYABLE_MEDIA_WHITELIST
+        .iter()
+        .find(|(candidate, _, _)| *candidate == extension)
+        .map(|(_, kind, mime)| (*kind, *mime))
+}
+
+fn playable_media_path(task: &DownloadTask) -> &str {
+    match &task.post_process {
+        Some(PostProcess::UgoiraToGif {
+            output_gif_path, ..
+        }) if !output_gif_path.trim().is_empty() => output_gif_path.trim(),
+        _ => task.dest_path.trim(),
+    }
+}
+
+/// Valida que una tarea completada apunte a un archivo multimedia permitido
+/// dentro del directorio de descargas configurado (sin traversal ni ejecutables).
+fn validate_playable_media_task(
+    task: &DownloadTask,
+    download_dir: &str,
+) -> Result<ValidatedPlayableMedia, String> {
+    if !matches!(task.status, TaskStatus::Completed) {
+        return Err("Solo se pueden reproducir tareas completadas.".to_string());
+    }
+    let base_raw = download_dir.trim();
+    if base_raw.is_empty() {
+        return Err("La carpeta de descargas no está configurada.".to_string());
+    }
+    let target_raw = playable_media_path(task);
+    if target_raw.is_empty() {
+        return Err("La tarea no tiene una ruta de archivo válida.".to_string());
+    }
+    let target_path = Path::new(target_raw);
+    if !target_path.is_absolute()
+        || target_path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err("La ruta del archivo no es válida.".to_string());
+    }
+    let base = std::fs::canonicalize(base_raw)
+        .map_err(|_| "La carpeta de descargas permitida no está disponible.".to_string())?;
+    let canonical = std::fs::canonicalize(target_path)
+        .map_err(|_| "El archivo multimedia ya no está disponible.".to_string())?;
+    if !canonical.starts_with(&base) {
+        return Err("El archivo está fuera de la carpeta de descargas permitida.".to_string());
+    }
+    let metadata = std::fs::metadata(&canonical)
+        .map_err(|_| "No se pudo leer el archivo multimedia.".to_string())?;
+    if !metadata.is_file() {
+        return Err("La ruta indicada no corresponde a un archivo.".to_string());
+    }
+    let (media_kind, mime) = playable_media_rule(&canonical)
+        .ok_or_else(|| "Formato multimedia no permitido.".to_string())?;
+    Ok(ValidatedPlayableMedia {
+        path: canonical,
+        media_kind,
+        mime,
+        size_bytes: metadata.len(),
+    })
+}
+
 const STARTUP_RUN_KEY: &str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const STARTUP_VALUE_NAME: &str = "MediaGlass";
 const EVENT_LINKGRABBER_UPDATED: &str = "linkgrabber-updated";
@@ -92,6 +221,8 @@ struct AppState {
     window_save_pending: AtomicBool,
     window_save_scheduled: AtomicBool,
     tray_menu_items: StdMutex<Option<TrayMenuItems>>,
+    search_cancel: StdMutex<Option<oneshot::Sender<()>>>,
+    resolve_cancel: Arc<StdMutex<HashMap<String, Arc<AtomicBool>>>>,
 }
 
 impl Drop for AppState {
@@ -267,6 +398,11 @@ fn normalize_loaded_config(config: &mut AppConfig) {
         normalize_cookie_browser(config.youtube_cookies_browser.as_deref()).unwrap_or_default();
     config.default_youtube_quality =
         normalize_default_youtube_quality(&config.default_youtube_quality);
+    config.update_channel = normalize_update_channel(&config.update_channel);
+    config.audio_format =
+        validate_audio_format(&config.audio_format).unwrap_or_else(|_| default_audio_format());
+    config.audio_quality =
+        validate_audio_quality(&config.audio_quality).unwrap_or_else(|_| default_audio_quality());
     let (window_width, window_height) =
         normalize_window_size(config.window_width, config.window_height);
     config.window_width = window_width;
@@ -439,11 +575,19 @@ fn restore_window_state(window: &tauri::WebviewWindow, config: &AppConfig) {
     }
 }
 
+fn emit_window_visibility(app: &AppHandle, visible: bool) {
+    let _ = app.emit(
+        EVENT_WINDOW_VISIBILITY_CHANGED,
+        WindowVisibilityEvent { visible },
+    );
+}
+
 fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
+        emit_window_visibility(app, true);
     }
 }
 
@@ -529,6 +673,8 @@ fn should_notify_update(
 /// Dominios legítimos a los que pueden navegar las ventanas de inicio de sesión.
 const LOGIN_ALLOWED_DOMAINS: &[&str] = &[
     "pixiv.net",
+    "facebook.com",
+    "fbcdn.net",
     "x.com",
     "twitter.com",
     "accounts.google.com",
@@ -537,6 +683,9 @@ const LOGIN_ALLOWED_DOMAINS: &[&str] = &[
 
 fn is_allowed_login_url(url: &Url) -> bool {
     if url.scheme() != "https" {
+        return false;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
         return false;
     }
     let Some(host) = url.host_str().map(str::to_ascii_lowercase) else {
@@ -548,6 +697,22 @@ fn is_allowed_login_url(url: &Url) -> bool {
                 .strip_suffix(domain)
                 .is_some_and(|prefix| prefix.ends_with('.'))
     })
+}
+
+/// Valida navegación y popups del flujo OAuth de Pixiv: HTTPS de proveedores
+/// sociales legítimos o el callback personalizado pixiv://account/login.
+fn is_allowed_pixiv_oauth_url(url: &Url) -> bool {
+    if is_allowed_login_url(url) {
+        return true;
+    }
+    if !url.username().is_empty() || url.password().is_some() || url.port().is_some() {
+        return false;
+    }
+    url.scheme().eq_ignore_ascii_case("pixiv")
+        && url
+            .host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case("account"))
+        && (url.path().eq_ignore_ascii_case("/login") || url.path().eq_ignore_ascii_case("/login/"))
 }
 
 /// Convierte una etiqueta semver (con o sin prefijo v) en una tupla comparable.
@@ -564,9 +729,61 @@ fn parse_semver(value: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SemverParts {
+    core: (u64, u64, u64),
+    prerelease: Vec<String>,
+}
+
+fn parse_semver_parts(value: &str) -> Option<SemverParts> {
+    let trimmed = value.trim().trim_start_matches(['v', 'V']);
+    let without_build = trimmed.split('+').next().unwrap_or(trimmed);
+    let (core_text, prerelease_text) = match without_build.split_once('-') {
+        Some((core, prerelease)) => (core, Some(prerelease)),
+        None => (without_build, None),
+    };
+    let core = parse_semver(core_text)?;
+    let prerelease = prerelease_text
+        .map(|text| text.split('.').map(str::to_string).collect())
+        .unwrap_or_default();
+    Some(SemverParts { core, prerelease })
+}
+
+fn compare_prerelease(left: &[String], right: &[String]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    if left.is_empty() && right.is_empty() {
+        return Ordering::Equal;
+    }
+    if left.is_empty() {
+        return Ordering::Greater;
+    }
+    if right.is_empty() {
+        return Ordering::Less;
+    }
+    for (left_part, right_part) in left.iter().zip(right.iter()) {
+        let left_numeric = left_part.parse::<u64>().ok();
+        let right_numeric = right_part.parse::<u64>().ok();
+        let ordering = match (left_numeric, right_numeric) {
+            (Some(left), Some(right)) => left.cmp(&right),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => left_part.cmp(right_part),
+        };
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+    left.len().cmp(&right.len())
+}
+
 fn is_update_available(current: &str, latest: &str) -> bool {
-    match (parse_semver(current), parse_semver(latest)) {
-        (Some(current), Some(latest)) => latest > current,
+    match (parse_semver_parts(current), parse_semver_parts(latest)) {
+        (Some(current), Some(latest)) => {
+            latest.core > current.core
+                || (latest.core == current.core
+                    && compare_prerelease(&latest.prerelease, &current.prerelease)
+                        == std::cmp::Ordering::Greater)
+        }
         _ => false,
     }
 }
@@ -736,7 +953,11 @@ async fn toggle_queue_from_tray(app: AppHandle) {
     if running {
         state.control_tx.send_replace(QueueControl::Paused);
         match state.queue.pause_active().await {
-            Ok(tasks) => emit_queue(&app, &tasks),
+            Ok(mutation) => {
+                if !mutation.changed.is_empty() {
+                    queue_task_delta(&app, &mutation.changed);
+                }
+            }
             Err(error) => emit_log(
                 &app,
                 "error",
@@ -753,7 +974,11 @@ async fn toggle_queue_from_tray(app: AppHandle) {
         );
     } else {
         match state.queue.resume_paused().await {
-            Ok(tasks) => emit_queue(&app, &tasks),
+            Ok(mutation) => {
+                if !mutation.changed.is_empty() {
+                    queue_task_delta(&app, &mutation.changed);
+                }
+            }
             Err(error) => emit_log(
                 &app,
                 "error",
@@ -932,7 +1157,9 @@ fn start_clipboard_monitor(app: AppHandle) {
             let detected = {
                 let state = app.state::<AppState>();
                 deduper.observe(&text, |candidate| {
-                    state.registry.provider_for(candidate).is_some()
+                    is_supported_clipboard_link(candidate, |url| {
+                        state.registry.is_clipboard_capture_url(url)
+                    })
                 })
             };
             let Some(url) = detected else {
@@ -966,7 +1193,14 @@ fn start_clipboard_monitor(app: AppHandle) {
                 tauri::async_runtime::spawn(async move {
                     let result = {
                         let state = task_app.state::<AppState>();
-                        capture_url_to_linkgrabber(&task_app, state.inner(), &task_url, None).await
+                        capture_url_to_linkgrabber(
+                            &task_app,
+                            state.inner(),
+                            &task_url,
+                            None,
+                            AudioRequestOptions::default(),
+                        )
+                        .await
                     };
                     match result {
                         Ok(package) => {
@@ -1222,6 +1456,11 @@ struct PublicConfig {
     clipboard_auto_enqueue: bool,
     notifications_enabled: bool,
     default_youtube_quality: String,
+    update_channel: String,
+    audio_format: String,
+    audio_quality: String,
+    embed_metadata: bool,
+    embed_thumbnail: bool,
     youtube_cookies_browser: Option<String>,
     start_with_windows: bool,
     auto_check_updates: bool,
@@ -1247,6 +1486,13 @@ impl PublicConfig {
             default_youtube_quality: normalize_default_youtube_quality(
                 &config.default_youtube_quality,
             ),
+            update_channel: normalize_update_channel(&config.update_channel),
+            audio_format: validate_audio_format(&config.audio_format)
+                .unwrap_or_else(|_| default_audio_format()),
+            audio_quality: validate_audio_quality(&config.audio_quality)
+                .unwrap_or_else(|_| default_audio_quality()),
+            embed_metadata: config.embed_metadata,
+            embed_thumbnail: config.embed_thumbnail,
             youtube_cookies_browser: config.youtube_cookies_browser.clone(),
             start_with_windows: config.start_with_windows,
             auto_check_updates: config.auto_check_updates,
@@ -1367,6 +1613,10 @@ async fn save_config(
     auto_check_updates: Option<bool>,
     language: Option<String>,
     default_youtube_quality: Option<String>,
+    audio_format: Option<String>,
+    audio_quality: Option<String>,
+    embed_metadata: Option<bool>,
+    embed_thumbnail: Option<bool>,
     start_with_windows: Option<bool>,
 ) -> Result<PublicConfig, String> {
     let dir = download_dir.trim();
@@ -1428,6 +1678,18 @@ async fn save_config(
     }
     if let Some(value) = default_youtube_quality {
         updated.default_youtube_quality = normalize_default_youtube_quality(&value);
+    }
+    if let Some(value) = audio_format {
+        updated.audio_format = validate_audio_format(&value)?;
+    }
+    if let Some(value) = audio_quality {
+        updated.audio_quality = validate_audio_quality(&value)?;
+    }
+    if let Some(value) = embed_metadata {
+        updated.embed_metadata = value;
+    }
+    if let Some(value) = embed_thumbnail {
+        updated.embed_thumbnail = value;
     }
     if let Some(value) = start_with_windows {
         apply_start_with_windows(value)?;
@@ -1493,11 +1755,194 @@ struct BulkEnqueueResult {
     failed: usize,
 }
 
+#[derive(Debug, Clone, Default)]
+struct AudioRequestOptions {
+    audio_format: Option<String>,
+    audio_quality: Option<String>,
+    embed_metadata: Option<bool>,
+    embed_thumbnail: Option<bool>,
+}
+
+fn short_resolution_label(value: &str) -> String {
+    let clean = value.trim().trim_matches('/');
+    if clean.is_empty() {
+        return "URL".to_string();
+    }
+    let mut chars = clean.chars();
+    let prefix: String = chars.by_ref().take(28).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+/// Etiqueta corta y neutral para mostrar en el indicador de análisis.
+fn resolution_subject(url: &str) -> String {
+    let trimmed = url.trim();
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return short_resolution_label(trimmed);
+    };
+    let segments: Vec<&str> = parsed
+        .path_segments()
+        .map(|segments| segments.filter(|segment| !segment.is_empty()).collect())
+        .unwrap_or_default();
+    let is_pixiv_host = parsed.host_str().is_some_and(|host| {
+        let host = host.to_ascii_lowercase();
+        host == "pixiv.net" || host.ends_with(".pixiv.net")
+    });
+    if is_pixiv_host {
+        let users_index = if segments
+            .first()
+            .is_some_and(|segment| segment.eq_ignore_ascii_case("en"))
+        {
+            1
+        } else {
+            0
+        };
+        if segments
+            .get(users_index)
+            .is_some_and(|segment| segment.eq_ignore_ascii_case("users"))
+        {
+            if let Some(profile_id) = segments
+                .get(users_index + 1)
+                .filter(|segment| segment.chars().all(|character| character.is_ascii_digit()))
+            {
+                return format!("Pixiv #{profile_id}");
+            }
+        }
+    }
+    if let Some(handle) = segments.iter().find(|segment| segment.starts_with('@')) {
+        return short_resolution_label(handle);
+    }
+    if let Some(first) = segments
+        .iter()
+        .find(|segment| !segment.chars().all(|character| character.is_ascii_digit()))
+    {
+        return short_resolution_label(first);
+    }
+    if let Some(last) = segments.last() {
+        return short_resolution_label(last);
+    }
+    parsed
+        .host_str()
+        .map(|host| short_resolution_label(host.trim_start_matches("www.")))
+        .unwrap_or_else(|| short_resolution_label(trimmed))
+}
+
+/// Garantiza que cada resolución emita finished o error incluso ante retornos
+/// tempranos, cancelaciones o pánicos (Drop emite error si quedó incompleta).
+struct ResolveProgressJob {
+    app: AppHandle,
+    cancellations: Arc<StdMutex<HashMap<String, Arc<AtomicBool>>>>,
+    job_id: String,
+    target_view: ResolveTargetView,
+    message: String,
+    cancel: Arc<AtomicBool>,
+    completed: bool,
+}
+
+impl ResolveProgressJob {
+    fn start(app: &AppHandle, state: &AppState, target_view: ResolveTargetView, url: &str) -> Self {
+        let job_id = uuid::Uuid::new_v4().to_string();
+        let message = resolution_subject(url);
+        let cancel = Arc::new(AtomicBool::new(false));
+        state
+            .resolve_cancel
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(job_id.clone(), Arc::clone(&cancel));
+        emit_resolve_progress(
+            app,
+            &job_id,
+            ResolvePhase::Started,
+            target_view,
+            &message,
+            None,
+        );
+        Self {
+            app: app.clone(),
+            cancellations: Arc::clone(&state.resolve_cancel),
+            job_id,
+            target_view,
+            message,
+            cancel,
+            completed: false,
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    fn unregister(&self) {
+        self.cancellations
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&self.job_id);
+    }
+
+    fn progress(&self, items_found: usize) {
+        emit_resolve_progress(
+            &self.app,
+            &self.job_id,
+            ResolvePhase::Progress,
+            self.target_view,
+            &self.message,
+            Some(items_found),
+        );
+    }
+
+    fn finish(mut self, items_found: Option<usize>) {
+        self.unregister();
+        emit_resolve_progress(
+            &self.app,
+            &self.job_id,
+            ResolvePhase::Finished,
+            self.target_view,
+            &self.message,
+            items_found,
+        );
+        self.completed = true;
+    }
+
+    fn fail(mut self) {
+        self.unregister();
+        emit_resolve_progress(
+            &self.app,
+            &self.job_id,
+            ResolvePhase::Error,
+            self.target_view,
+            &self.message,
+            None,
+        );
+        self.completed = true;
+    }
+}
+
+impl Drop for ResolveProgressJob {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.unregister();
+            emit_resolve_progress(
+                &self.app,
+                &self.job_id,
+                ResolvePhase::Error,
+                self.target_view,
+                &self.message,
+                None,
+            );
+        }
+    }
+}
+
 async fn resolve_url_tasks(
     app: &AppHandle,
     state: &AppState,
     url: &str,
     quality: Option<String>,
+    audio_options: AudioRequestOptions,
+    progress_job: Option<&ResolveProgressJob>,
 ) -> Result<(AppConfig, String, Vec<DownloadTask>), String> {
     let config_snapshot = state.config.lock().await.clone();
     let download_dir = config_snapshot.download_dir.clone();
@@ -1507,14 +1952,52 @@ async fn resolve_url_tasks(
         return Err("Selecciona una carpeta de destino en Configuración.".to_string());
     }
 
-    let youtube_quality = quality.unwrap_or_else(|| {
-        normalize_default_youtube_quality(&config_snapshot.default_youtube_quality)
-    });
+    let youtube_quality = match quality.as_deref() {
+        Some(value) => normalize_default_youtube_quality(value),
+        None if is_open_audio_platform_url(url) => "audio".to_string(),
+        None => normalize_default_youtube_quality(&config_snapshot.default_youtube_quality),
+    };
+    let audio_only = youtube_quality == "audio";
+    let (audio_format, audio_quality, embed_metadata, embed_thumbnail) = if audio_only {
+        let format = match audio_options.audio_format.as_deref() {
+            Some(value) => validate_audio_format(value)?,
+            None => validate_audio_format(&config_snapshot.audio_format)
+                .unwrap_or_else(|_| default_audio_format()),
+        };
+        let audio_quality = match audio_options.audio_quality.as_deref() {
+            Some(value) => validate_audio_quality(value)?,
+            None => validate_audio_quality(&config_snapshot.audio_quality)
+                .unwrap_or_else(|_| default_audio_quality()),
+        };
+        (
+            Some(format),
+            Some(audio_quality),
+            audio_options
+                .embed_metadata
+                .unwrap_or(config_snapshot.embed_metadata),
+            audio_options
+                .embed_thumbnail
+                .unwrap_or(config_snapshot.embed_thumbnail),
+        )
+    } else {
+        (None, None, false, false)
+    };
     let context = ResolveContext {
         app: app.clone(),
         youtube_quality: Some(youtube_quality),
         youtube_cookies_browser: config_snapshot.youtube_cookies_browser.clone(),
+        audio_format,
+        audio_quality,
+        embed_metadata,
+        embed_thumbnail,
+        resolve_job_id: progress_job.map(|job| job.job_id.clone()),
+        resolve_target_view: progress_job.map(|job| job.target_view),
+        resolve_message: progress_job.map(|job| job.message.clone()),
+        cancel_flag: progress_job.map(|job| Arc::clone(&job.cancel)),
     };
+    if progress_job.is_some_and(ResolveProgressJob::is_cancelled) {
+        return Err("Resolución cancelada.".to_string());
+    }
     let mut tasks = match state
         .registry
         .resolve_with_context(
@@ -1538,6 +2021,9 @@ async fn resolve_url_tasks(
             return Err(safe_error);
         }
     };
+    if progress_job.is_some_and(ResolveProgressJob::is_cancelled) {
+        return Err("Resolución cancelada.".to_string());
+    }
     if tasks.is_empty() {
         return Err("El enlace no produjo ninguna descarga.".to_string());
     }
@@ -1554,16 +2040,27 @@ async fn enqueue_url_internal(
     state: &AppState,
     url: &str,
     quality: Option<String>,
+    audio_options: AudioRequestOptions,
 ) -> Result<usize, String> {
     let url = url.trim().to_string();
+    let job = ResolveProgressJob::start(app, state, ResolveTargetView::Downloads, &url);
     if url.is_empty() {
+        job.fail();
         return Err(
             "Pega un enlace de Pixiv, X, YouTube o un archivo directo antes de agregar la descarga."
                 .to_string(),
         );
     }
     let (config_snapshot, _download_dir, tasks) =
-        resolve_url_tasks(app, state, &url, quality).await?;
+        match resolve_url_tasks(app, state, &url, quality, audio_options, Some(&job)).await {
+            Ok(value) => value,
+            Err(error) => {
+                job.fail();
+                return Err(error);
+            }
+        };
+    let total_items = tasks.len();
+    job.progress(total_items);
     let provider = tasks[0].provider.clone();
     let added = match state.queue.add_tasks(tasks).await {
         Ok(added) => added,
@@ -1575,12 +2072,13 @@ async fn enqueue_url_internal(
                 format!("No se pudo guardar la cola: {safe_error}"),
                 None,
             );
+            job.fail();
             return Err(safe_error);
         }
     };
 
     let snapshot = state.queue.snapshot().await;
-    emit_queue(app, &snapshot);
+    queue_queue_snapshot(app, snapshot);
     let noun = if added.len() == 1 {
         "tarea agregada"
     } else {
@@ -1592,6 +2090,7 @@ async fn enqueue_url_internal(
         format!("{} {noun} a la cola ({provider}).", added.len()),
         None,
     );
+    job.finish(Some(total_items));
     Ok(added.len())
 }
 
@@ -1622,24 +2121,39 @@ async fn capture_url_to_linkgrabber(
     state: &AppState,
     url: &str,
     quality: Option<String>,
+    audio_options: AudioRequestOptions,
 ) -> Result<LinkPackage, String> {
     let trimmed = url.trim();
+    let job = ResolveProgressJob::start(app, state, ResolveTargetView::Grabber, trimmed);
     if trimmed.is_empty() {
+        job.fail();
         return Err("El enlace está vacío.".to_string());
     }
     let requested_quality = quality.clone();
     let (config_snapshot, download_dir, tasks) =
-        resolve_url_tasks(app, state, trimmed, quality).await?;
+        match resolve_url_tasks(app, state, trimmed, quality, audio_options, Some(&job)).await {
+            Ok(value) => value,
+            Err(error) => {
+                job.fail();
+                return Err(error);
+            }
+        };
+    let total_items = tasks.len();
+    job.progress(total_items);
     let platform = tasks[0].provider.clone();
     let quality_value = if is_ytdlp_platform(&platform) {
-        Some(
+        let resolved_quality = tasks
+            .first()
+            .and_then(|task| task.youtube_quality.as_deref())
+            .map(normalize_default_youtube_quality);
+        Some(resolved_quality.unwrap_or_else(|| {
             requested_quality
                 .as_deref()
                 .map(normalize_default_youtube_quality)
                 .unwrap_or_else(|| {
                     normalize_default_youtube_quality(&config_snapshot.default_youtube_quality)
-                }),
-        )
+                })
+        }))
     } else {
         None
     };
@@ -1659,11 +2173,13 @@ async fn capture_url_to_linkgrabber(
         quality_value,
         tasks,
     );
-    let packages = state
-        .linkgrabber
-        .add_package(package.clone())
-        .await
-        .map_err(|error| redact_config_secrets(&error, &config_snapshot))?;
+    let packages = match state.linkgrabber.add_package(package.clone()).await {
+        Ok(packages) => packages,
+        Err(error) => {
+            job.fail();
+            return Err(redact_config_secrets(&error, &config_snapshot));
+        }
+    };
     emit_linkgrabber_updated(app, &packages);
     emit_log(
         app,
@@ -1671,24 +2187,44 @@ async fn capture_url_to_linkgrabber(
         format!("Enlace capturado en el Capturador ({platform}): {title}"),
         None,
     );
+    job.finish(Some(total_items));
     Ok(package)
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn capture_urls(
     app: AppHandle,
     state: State<'_, AppState>,
     text: String,
     quality: Option<String>,
+    audio_format: Option<String>,
+    audio_quality: Option<String>,
+    embed_metadata: Option<bool>,
+    embed_thumbnail: Option<bool>,
 ) -> Result<BulkCaptureResult, String> {
     let urls = parse_bulk_urls(&text);
     if urls.is_empty() {
         return Err("No hay enlaces HTTP/HTTPS válidos en el texto.".to_string());
     }
+    let audio_options = AudioRequestOptions {
+        audio_format,
+        audio_quality,
+        embed_metadata,
+        embed_thumbnail,
+    };
     let mut packages = 0usize;
     let mut failed = 0usize;
     for url in urls {
-        match capture_url_to_linkgrabber(&app, state.inner(), &url, quality.clone()).await {
+        match capture_url_to_linkgrabber(
+            &app,
+            state.inner(),
+            &url,
+            quality.clone(),
+            audio_options.clone(),
+        )
+        .await
+        {
             Ok(_) => packages += 1,
             Err(error) => {
                 failed += 1;
@@ -1705,6 +2241,7 @@ async fn capture_urls(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn update_linkgrabber_package(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1712,6 +2249,11 @@ async fn update_linkgrabber_package(
     title: Option<String>,
     dest_dir: Option<String>,
     quality: Option<String>,
+    audio_only: Option<bool>,
+    audio_format: Option<String>,
+    audio_quality: Option<String>,
+    embed_metadata: Option<bool>,
+    embed_thumbnail: Option<bool>,
 ) -> Result<Vec<LinkPackage>, String> {
     if let Some(directory) = dest_dir.as_deref().map(str::trim) {
         if directory.is_empty() {
@@ -1735,6 +2277,11 @@ async fn update_linkgrabber_package(
             title.as_deref(),
             dest_dir.as_deref().map(str::trim),
             quality.as_deref(),
+            audio_only,
+            audio_format.as_deref(),
+            audio_quality.as_deref(),
+            embed_metadata,
+            embed_thumbnail,
         )
         .await?;
     emit_linkgrabber_updated(&app, &packages);
@@ -1750,6 +2297,26 @@ async fn remove_linkgrabber_package(
     let packages = state.linkgrabber.remove_package(package_id.trim()).await?;
     emit_linkgrabber_updated(&app, &packages);
     Ok(packages)
+}
+
+#[tauri::command]
+async fn remove_linkgrabber_packages(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    package_ids: Vec<String>,
+) -> Result<usize, String> {
+    let removed = state.linkgrabber.remove_packages(&package_ids).await?;
+    let packages = state.linkgrabber.snapshot().await;
+    emit_linkgrabber_updated(&app, &packages);
+    if removed > 0 {
+        emit_log(
+            &app,
+            "info",
+            format!("{removed} paquete(s) eliminados del Capturador."),
+            None,
+        );
+    }
+    Ok(removed)
 }
 
 #[tauri::command]
@@ -1802,7 +2369,7 @@ async fn start_linkgrabber_package(
         }
     };
     let queue_snapshot = state.queue.snapshot().await;
-    emit_queue(&app, &queue_snapshot);
+    queue_queue_snapshot(&app, queue_snapshot);
     let packages = state.linkgrabber.snapshot().await;
     emit_linkgrabber_updated(&app, &packages);
     emit_log(
@@ -1810,6 +2377,55 @@ async fn start_linkgrabber_package(
         "info",
         format!(
             "Paquete iniciado: {package_title} ({} archivos).",
+            added.len()
+        ),
+        None,
+    );
+    Ok(added.len())
+}
+
+#[tauri::command]
+async fn start_linkgrabber_packages(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    package_ids: Vec<String>,
+) -> Result<usize, String> {
+    if package_ids.is_empty() {
+        return Ok(0);
+    }
+    let packages = state.linkgrabber.take_packages(&package_ids).await?;
+    if packages.is_empty() {
+        return Ok(0);
+    }
+    let package_count = packages.len();
+    let mut all_tasks = Vec::new();
+    for package in &packages {
+        all_tasks.extend(package.tasks.iter().cloned());
+    }
+    let added = match state.queue.add_tasks(all_tasks).await {
+        Ok(added) => added,
+        Err(error) => {
+            for package in packages {
+                let _ = state.linkgrabber.add_package(package).await;
+            }
+            emit_log(
+                &app,
+                "error",
+                format!("No se pudieron mover los paquetes seleccionados a Descargas: {error}"),
+                None,
+            );
+            return Err(error);
+        }
+    };
+    let queue_snapshot = state.queue.snapshot().await;
+    queue_queue_snapshot(&app, queue_snapshot);
+    let remaining = state.linkgrabber.snapshot().await;
+    emit_linkgrabber_updated(&app, &remaining);
+    emit_log(
+        &app,
+        "info",
+        format!(
+            "{package_count} paquete(s) iniciados: {} archivos movidos a Descargas.",
             added.len()
         ),
         None,
@@ -1846,7 +2462,7 @@ async fn start_all_linkgrabber(
         }
     };
     let queue_snapshot = state.queue.snapshot().await;
-    emit_queue(&app, &queue_snapshot);
+    queue_queue_snapshot(&app, queue_snapshot);
     let remaining = state.linkgrabber.snapshot().await;
     emit_linkgrabber_updated(&app, &remaining);
     emit_log(
@@ -1859,31 +2475,61 @@ async fn start_all_linkgrabber(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn enqueue_url(
     app: AppHandle,
     state: State<'_, AppState>,
     url: String,
     quality: Option<String>,
+    audio_format: Option<String>,
+    audio_quality: Option<String>,
+    embed_metadata: Option<bool>,
+    embed_thumbnail: Option<bool>,
 ) -> Result<usize, String> {
-    enqueue_url_internal(&app, state.inner(), &url, quality).await
+    let audio_options = AudioRequestOptions {
+        audio_format,
+        audio_quality,
+        embed_metadata,
+        embed_thumbnail,
+    };
+    enqueue_url_internal(&app, state.inner(), &url, quality, audio_options).await
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn enqueue_urls(
     app: AppHandle,
     state: State<'_, AppState>,
     text: String,
     quality: Option<String>,
+    audio_format: Option<String>,
+    audio_quality: Option<String>,
+    embed_metadata: Option<bool>,
+    embed_thumbnail: Option<bool>,
 ) -> Result<BulkEnqueueResult, String> {
     let urls = parse_bulk_urls(&text);
     if urls.is_empty() {
         return Err("No hay enlaces HTTP/HTTPS válidos en el texto.".to_string());
     }
+    let audio_options = AudioRequestOptions {
+        audio_format,
+        audio_quality,
+        embed_metadata,
+        embed_thumbnail,
+    };
     let mut added = 0usize;
     let mut urls_added = 0usize;
     let mut failed = 0usize;
     for url in urls {
-        match enqueue_url_internal(&app, state.inner(), &url, quality.clone()).await {
+        match enqueue_url_internal(
+            &app,
+            state.inner(),
+            &url,
+            quality.clone(),
+            audio_options.clone(),
+        )
+        .await
+        {
             Ok(count) if count > 0 => {
                 added += count;
                 urls_added += 1;
@@ -1911,7 +2557,7 @@ async fn pause_queue(
 ) -> Result<Vec<DownloadTask>, String> {
     // El watch se actualiza primero para que el motor deje de tomar tareas.
     state.control_tx.send_replace(QueueControl::Paused);
-    let tasks = state.queue.pause_active().await.map_err(|error| {
+    let mutation = state.queue.pause_active().await.map_err(|error| {
         emit_log(
             &app,
             "error",
@@ -1920,14 +2566,16 @@ async fn pause_queue(
         );
         error
     })?;
-    emit_queue(&app, &tasks);
+    if !mutation.changed.is_empty() {
+        queue_task_delta(&app, &mutation.changed);
+    }
     emit_log(
         &app,
         "info",
         "Cola pausada. Las descargas activas se detienen entre bloques.",
         None,
     );
-    Ok(tasks)
+    Ok(mutation.tasks)
 }
 
 #[tauri::command]
@@ -1935,7 +2583,7 @@ async fn resume_queue(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<DownloadTask>, String> {
-    let tasks = state.queue.resume_paused().await.map_err(|error| {
+    let mutation = state.queue.resume_paused().await.map_err(|error| {
         emit_log(
             &app,
             "error",
@@ -1944,10 +2592,12 @@ async fn resume_queue(
         );
         error
     })?;
-    emit_queue(&app, &tasks);
+    if !mutation.changed.is_empty() {
+        queue_task_delta(&app, &mutation.changed);
+    }
     state.control_tx.send_replace(QueueControl::Running);
     emit_log(&app, "info", "Cola reanudada.", None);
-    Ok(tasks)
+    Ok(mutation.tasks)
 }
 
 #[tauri::command]
@@ -1962,7 +2612,7 @@ async fn retry_failed(
         .iter()
         .filter(|task| task.status.is_failed())
         .count();
-    let tasks = state.queue.retry_failed().await.map_err(|error| {
+    let mutation = state.queue.retry_failed().await.map_err(|error| {
         emit_log(
             &app,
             "error",
@@ -1971,7 +2621,9 @@ async fn retry_failed(
         );
         error
     })?;
-    emit_queue(&app, &tasks);
+    if !mutation.changed.is_empty() {
+        queue_task_delta(&app, &mutation.changed);
+    }
     if failed_count > 0 {
         let noun = if failed_count == 1 {
             "tarea fallida devuelta"
@@ -1985,7 +2637,7 @@ async fn retry_failed(
             None,
         );
     }
-    Ok(tasks)
+    Ok(mutation.tasks)
 }
 
 #[tauri::command]
@@ -2009,7 +2661,7 @@ async fn clear_completed(
         );
         error
     })?;
-    emit_queue(&app, &tasks);
+    queue_queue_snapshot(&app, tasks.clone());
     if completed_count > 0 {
         let noun = if completed_count == 1 {
             "tarea completada eliminada"
@@ -2033,7 +2685,7 @@ async fn pause_tasks(
     state: State<'_, AppState>,
     ids: Vec<String>,
 ) -> Result<Vec<DownloadTask>, String> {
-    let tasks = state.queue.pause_tasks(&ids).await.map_err(|error| {
+    let mutation = state.queue.pause_tasks(&ids).await.map_err(|error| {
         emit_log(
             &app,
             "error",
@@ -2042,7 +2694,9 @@ async fn pause_tasks(
         );
         error
     })?;
-    emit_queue(&app, &tasks);
+    if !mutation.changed.is_empty() {
+        queue_task_delta(&app, &mutation.changed);
+    }
     if !ids.is_empty() {
         emit_log(
             &app,
@@ -2055,7 +2709,7 @@ async fn pause_tasks(
             None,
         );
     }
-    Ok(tasks)
+    Ok(mutation.tasks)
 }
 
 /// Reanuda las pausadas seleccionadas y reintenta las fallidas seleccionadas.
@@ -2065,7 +2719,7 @@ async fn resume_tasks(
     state: State<'_, AppState>,
     ids: Vec<String>,
 ) -> Result<Vec<DownloadTask>, String> {
-    let tasks = state.queue.resume_tasks(&ids).await.map_err(|error| {
+    let mutation = state.queue.resume_tasks(&ids).await.map_err(|error| {
         emit_log(
             &app,
             "error",
@@ -2074,9 +2728,11 @@ async fn resume_tasks(
         );
         error
     })?;
+    if !mutation.changed.is_empty() {
+        queue_task_delta(&app, &mutation.changed);
+    }
     state.control_tx.send_replace(QueueControl::Running);
     emit_control_event(&app, QueueControl::Running);
-    emit_queue(&app, &tasks);
     if !ids.is_empty() {
         emit_log(
             &app,
@@ -2089,7 +2745,7 @@ async fn resume_tasks(
             None,
         );
     }
-    Ok(tasks)
+    Ok(mutation.tasks)
 }
 
 /// Cancela las tareas seleccionadas activas o en cola y las deja pausadas.
@@ -2099,7 +2755,7 @@ async fn cancel_tasks(
     state: State<'_, AppState>,
     ids: Vec<String>,
 ) -> Result<Vec<DownloadTask>, String> {
-    let tasks = state.queue.cancel_tasks(&ids).await.map_err(|error| {
+    let mutation = state.queue.cancel_tasks(&ids).await.map_err(|error| {
         emit_log(
             &app,
             "error",
@@ -2108,7 +2764,9 @@ async fn cancel_tasks(
         );
         error
     })?;
-    emit_queue(&app, &tasks);
+    if !mutation.changed.is_empty() {
+        queue_task_delta(&app, &mutation.changed);
+    }
     if !ids.is_empty() {
         emit_log(
             &app,
@@ -2121,7 +2779,7 @@ async fn cancel_tasks(
             None,
         );
     }
-    Ok(tasks)
+    Ok(mutation.tasks)
 }
 
 /// Detiene todas las descargas activas y en cola, dejándolas pausadas.
@@ -2133,7 +2791,7 @@ async fn stop_queue(
     // Primero se pausa el motor para que no reclame tareas nuevas.
     state.control_tx.send_replace(QueueControl::Paused);
     emit_control_event(&app, QueueControl::Paused);
-    let tasks = state.queue.stop_all().await.map_err(|error| {
+    let mutation = state.queue.stop_all().await.map_err(|error| {
         emit_log(
             &app,
             "error",
@@ -2142,14 +2800,16 @@ async fn stop_queue(
         );
         error
     })?;
-    emit_queue(&app, &tasks);
+    if !mutation.changed.is_empty() {
+        queue_task_delta(&app, &mutation.changed);
+    }
     emit_log(
         &app,
         "info",
         "Descargas detenidas. Puedes reanudarlas cuando quieras.",
         None,
     );
-    Ok(tasks)
+    Ok(mutation.tasks)
 }
 
 /// Abre una carpeta existente en el Explorador de Windows.
@@ -2214,7 +2874,7 @@ async fn remove_tasks(
         })?;
 
     let snapshot = state.queue.snapshot().await;
-    emit_queue(&app, &snapshot);
+    queue_queue_snapshot(&app, snapshot);
     if removed > 0 {
         let noun = if removed == 1 {
             "tarea eliminada"
@@ -2264,7 +2924,7 @@ async fn remove_group(
         })?;
 
     let snapshot = state.queue.snapshot().await;
-    emit_queue(&app, &snapshot);
+    queue_queue_snapshot(&app, snapshot);
     if removed > 0 {
         let noun = if removed == 1 {
             "tarea eliminada"
@@ -2284,6 +2944,26 @@ async fn remove_group(
         );
     }
     Ok(())
+}
+
+#[tauri::command]
+fn cancel_resolve_job(state: State<'_, AppState>, job_id: String) -> Result<bool, String> {
+    let job_id = job_id.trim();
+    if job_id.is_empty() {
+        return Err("El identificador de análisis no es válido.".to_string());
+    }
+    let found = if let Some(flag) = state
+        .resolve_cancel
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(job_id)
+    {
+        flag.store(true, Ordering::Relaxed);
+        true
+    } else {
+        false
+    };
+    Ok(found)
 }
 
 #[tauri::command]
@@ -2322,9 +3002,19 @@ async fn start_pixiv_login(
                         let _ = window.close();
                     }
                     false
+                } else if url.scheme().eq_ignore_ascii_case("pixiv") {
+                    // Callbacks pixiv:// distintos al de login nunca deben navegar.
+                    false
                 } else {
-                    // Solo se permite navegar por HTTPS a dominios de autenticación.
-                    is_allowed_login_url(url)
+                    // HTTPS de proveedores OAuth legítimos; sin falsificar User-Agent.
+                    is_allowed_pixiv_oauth_url(url)
+                }
+            })
+            .on_new_window(|url, _features| {
+                if is_allowed_pixiv_oauth_url(&url) {
+                    NewWindowResponse::Allow
+                } else {
+                    NewWindowResponse::Deny
                 }
             })
             .build()
@@ -2671,6 +3361,10 @@ async fn save_preferences(
     auto_check_updates: Option<bool>,
     language: Option<String>,
     default_youtube_quality: Option<String>,
+    audio_format: Option<String>,
+    audio_quality: Option<String>,
+    embed_metadata: Option<bool>,
+    embed_thumbnail: Option<bool>,
     start_with_windows: Option<bool>,
 ) -> Result<PublicConfig, String> {
     let mut config = state.config.lock().await;
@@ -2704,6 +3398,18 @@ async fn save_preferences(
     }
     if let Some(value) = default_youtube_quality {
         updated.default_youtube_quality = normalize_default_youtube_quality(&value);
+    }
+    if let Some(value) = audio_format {
+        updated.audio_format = validate_audio_format(&value)?;
+    }
+    if let Some(value) = audio_quality {
+        updated.audio_quality = validate_audio_quality(&value)?;
+    }
+    if let Some(value) = embed_metadata {
+        updated.embed_metadata = value;
+    }
+    if let Some(value) = embed_thumbnail {
+        updated.embed_thumbnail = value;
     }
     if let Some(value) = start_with_windows {
         apply_start_with_windows(value)?;
@@ -2789,6 +3495,58 @@ async fn update_yt_dlp(app: AppHandle) -> Result<String, String> {
 }
 
 #[tauri::command]
+async fn search_media(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source: String,
+    query: String,
+    limit: Option<u8>,
+) -> Result<Vec<SearchResultItem>, String> {
+    crate::providers::ytdlp::build_search_args(&source, &query, limit)?;
+    let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+    {
+        let mut guard = state
+            .search_cancel
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(cancel_tx);
+    }
+    crate::providers::ytdlp::search_media_with_timeout(
+        &app,
+        &source,
+        &query,
+        limit,
+        crate::providers::ytdlp::SEARCH_TIMEOUT,
+        Some(cancel_rx),
+    )
+    .await
+}
+
+#[tauri::command]
+fn validate_audio_config(audio_format: String, audio_quality: String) -> Result<(), String> {
+    validate_audio_format(&audio_format)?;
+    validate_audio_quality(&audio_quality)?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_ffmpeg_status(app: AppHandle) -> Result<Option<String>, String> {
+    crate::ffmpeg::ffmpeg_version(&app).await
+}
+
+#[tauri::command]
+async fn get_thumbnail_data(url: String) -> Result<Option<String>, String> {
+    let cache = ThumbnailCache::default_cache();
+    Ok(cache.get_or_fetch_data_uri(url.trim()).await)
+}
+
+#[tauri::command]
+async fn clear_thumbnail_cache() -> Result<usize, String> {
+    let cache = ThumbnailCache::default_cache();
+    cache.clear()
+}
+
+#[tauri::command]
 async fn get_yt_dlp_version(app: AppHandle) -> Result<Option<String>, String> {
     youtube_yt_dlp_version(&app).await
 }
@@ -2818,72 +3576,76 @@ struct UpdateInfo {
 }
 
 #[tauri::command]
+async fn set_update_channel(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    channel: String,
+) -> Result<PublicConfig, String> {
+    let normalized = validate_update_channel(&channel)?;
+    let mut config = state.config.lock().await;
+    let mut updated = config.clone();
+    updated.update_channel = normalized.clone();
+    state
+        .config_store
+        .save_settings(&updated)
+        .map_err(|error| {
+            let safe_error = redact_config_secrets(&error, &updated);
+            emit_log(
+                &app,
+                "error",
+                format!("No se pudo guardar el canal de actualizaciones: {safe_error}"),
+                None,
+            );
+            safe_error
+        })?;
+    *config = updated.clone();
+    let public_config = PublicConfig::from_config(&config);
+    drop(config);
+    emit_config_updated(&app, &updated);
+    emit_log(
+        &app,
+        "info",
+        format!("Canal de actualizaciones cambiado a {normalized}."),
+        None,
+    );
+    Ok(public_config)
+}
+
+#[tauri::command]
 async fn check_for_updates(
     app: AppHandle,
     dismissed_version: Option<String>,
 ) -> Result<UpdateInfo, String> {
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(25))
-        .build()
-        .map_err(|error| format!("No se pudo preparar la consulta de actualizaciones: {error}"))?;
-    let response = client
-        .get(GITHUB_LATEST_RELEASE_API_URL)
-        .header(reqwest::header::USER_AGENT, "MediaGlass")
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-        .send()
+    let channel = active_update_channel(&app).await;
+    let updater = updater_for_channel(&app, &channel)?;
+    let update = updater
+        .check()
         .await
-        .map_err(|error| {
-            format!(
-                "No se pudo consultar GitHub para buscar actualizaciones: {}",
-                error.without_url()
-            )
-        })?;
-    let status = response.status();
-    if status == reqwest::StatusCode::NOT_FOUND {
-        return Err("Todavía no hay versiones publicadas en GitHub.".to_string());
+        .map_err(|error| format!("No se pudo consultar la actualización en vivo: {error}"))?;
+    let Some(update) = update else {
+        return Ok(UpdateInfo {
+            current_version: APP_VERSION.to_string(),
+            latest_version: APP_VERSION.to_string(),
+            update_available: false,
+            release_url: GITHUB_RELEASES_URL.to_string(),
+            release_name: None,
+        });
+    };
+    let latest_version = update.version.trim_start_matches(['v', 'V']).to_string();
+    if parse_semver(&latest_version).is_none() {
+        return Err(format!(
+            "El actualizador devolvió una versión no válida: {}",
+            update.version
+        ));
     }
-    if !status.is_success() {
-        let message = if matches!(
-            status,
-            reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::TOO_MANY_REQUESTS
-        ) {
-            "GitHub limitó temporalmente las consultas. Inténtalo de nuevo en unos minutos."
-                .to_string()
-        } else {
-            format!("GitHub respondió HTTP {}.", status.as_u16())
-        };
-        emit_log(&app, "warn", message.clone(), None);
-        return Err(message);
-    }
-    let payload: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|error| format!("GitHub devolvió una respuesta inválida: {error}"))?;
-    let tag_name = payload
-        .get("tag_name")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|tag| !tag.is_empty())
-        .ok_or_else(|| "GitHub no devolvió una etiqueta de versión.".to_string())?;
-    if parse_semver(tag_name).is_none() {
-        return Err(format!("GitHub devolvió una versión no válida: {tag_name}"));
-    }
-    let release_url = payload
-        .get("html_url")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|url| is_allowed_release_url(url))
-        .unwrap_or(GITHUB_RELEASES_URL)
-        .to_string();
-    let release_name = payload
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(str::to_string);
-    let latest_version = tag_name.trim_start_matches(['v', 'V']).to_string();
-    let update_available = is_update_available(APP_VERSION, tag_name);
+    let candidate_url = format!("{GITHUB_RELEASES_URL}/tag/v{latest_version}");
+    let release_url = if is_allowed_release_url(&candidate_url) {
+        candidate_url
+    } else {
+        GITHUB_RELEASES_URL.to_string()
+    };
+    let release_name = Some(format!("MediaGlass v{latest_version}"));
+    let update_available = is_update_available(&update.current_version, &latest_version);
 
     let window_visible = app
         .get_webview_window("main")
@@ -2908,11 +3670,11 @@ async fn check_for_updates(
     emit_log(
         &app,
         "info",
-        format!("Comprobación de actualizaciones: última versión v{latest_version}."),
+        format!("Comprobación de actualizaciones ({channel}): última versión v{latest_version}."),
         None,
     );
     Ok(UpdateInfo {
-        current_version: APP_VERSION.to_string(),
+        current_version: update.current_version,
         latest_version,
         update_available,
         release_url,
@@ -2979,9 +3741,8 @@ fn emit_update_progress(
 #[tauri::command]
 async fn check_live_update(app: AppHandle) -> Result<LiveUpdateInfo, String> {
     let portable = detect_portable_mode();
-    let updater = app
-        .updater()
-        .map_err(|error| format!("No se pudo inicializar el actualizador: {error}"))?;
+    let channel = active_update_channel(&app).await;
+    let updater = updater_for_channel(&app, &channel)?;
     let update = updater
         .check()
         .await
@@ -3031,9 +3792,8 @@ async fn install_live_update(app: AppHandle, state: State<'_, AppState>) -> Resu
     }
 
     let result: Result<(), String> = async {
-        let updater = app
-            .updater()
-            .map_err(|error| format!("No se pudo inicializar el actualizador: {error}"))?;
+        let channel = active_update_channel(&app).await;
+        let updater = updater_for_channel(&app, &channel)?;
         let Some(update) = updater
             .check()
             .await
@@ -3171,6 +3931,58 @@ async fn copy_diagnostic_info(
 }
 
 #[tauri::command]
+async fn get_playable_media(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<PlayableMediaInfo, String> {
+    let task_id = task_id.trim();
+    if task_id.is_empty() {
+        return Err("La tarea multimedia no es válida.".to_string());
+    }
+    let tasks = state.queue.snapshot().await;
+    let task = tasks
+        .iter()
+        .find(|candidate| candidate.id == task_id)
+        .ok_or_else(|| "La tarea multimedia no existe en la cola.".to_string())?;
+    let download_dir = state.config.lock().await.download_dir.clone();
+    let validated = validate_playable_media_task(task, &download_dir)?;
+
+    app.asset_protocol_scope()
+        .allow_file(&validated.path)
+        .map_err(|error| {
+            format!("No se pudo habilitar el acceso seguro al archivo multimedia: {error}")
+        })?;
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "La ventana principal no está disponible.".to_string())?;
+    let url = window
+        .convert_file_src(&validated.path, None)
+        .map_err(|error| format!("No se pudo preparar el recurso multimedia: {error}"))?;
+
+    let file_name = validated
+        .path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| task.file_name.clone());
+    let title = if task.title.trim().is_empty() {
+        file_name.clone()
+    } else {
+        task.title.trim().to_string()
+    };
+    Ok(PlayableMediaInfo {
+        task_id: task.id.clone(),
+        title,
+        file_name,
+        media_kind: validated.media_kind.to_string(),
+        mime: validated.mime.to_string(),
+        size_bytes: validated.size_bytes,
+        url,
+    })
+}
+
+#[tauri::command]
 fn open_file(path: String) -> Result<(), String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
@@ -3288,6 +4100,8 @@ fn main() {
                 window_save_pending: AtomicBool::new(false),
                 window_save_scheduled: AtomicBool::new(false),
                 tray_menu_items: StdMutex::new(None),
+                search_cancel: StdMutex::new(None),
+                resolve_cancel: Arc::new(StdMutex::new(HashMap::new())),
             });
 
             setup_system_tray(app, startup_clipboard, &config.language)?;
@@ -3330,6 +4144,7 @@ fn main() {
                         if minimize {
                             api.prevent_close();
                             let _ = window.hide();
+                            emit_window_visibility(window.app_handle(), false);
                         }
                     }
                     _ => {}
@@ -3358,9 +4173,11 @@ fn main() {
             capture_urls,
             update_linkgrabber_package,
             remove_linkgrabber_package,
+            remove_linkgrabber_packages,
             remove_linkgrabber_task,
             clear_linkgrabber,
             start_linkgrabber_package,
+            start_linkgrabber_packages,
             start_all_linkgrabber,
             pause_queue,
             resume_queue,
@@ -3383,7 +4200,13 @@ fn main() {
             set_youtube_cookies_browser,
             update_yt_dlp,
             get_yt_dlp_version,
+            validate_audio_config,
+            get_ffmpeg_status,
+            search_media,
+            get_thumbnail_data,
+            clear_thumbnail_cache,
             open_pixiv_login_in_browser,
+            set_update_channel,
             check_for_updates,
             check_live_update,
             install_live_update,
@@ -3391,7 +4214,9 @@ fn main() {
             open_external_link,
             quit_app,
             copy_diagnostic_info,
-            open_file
+            open_file,
+            get_playable_media,
+            cancel_resolve_job
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar MediaGlass");
@@ -3400,6 +4225,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::resolve_progress::ResolveProgressEvent;
 
     #[test]
     fn loaded_config_normalizes_v030_preferences() {
@@ -3680,6 +4506,9 @@ mod tests {
             "https://api.x.com/2/oauth2/authorize",
             "https://accounts.google.com/o/oauth2/v2/auth",
             "https://appleid.apple.com/auth/authorize",
+            "https://www.facebook.com/v18.0/dialog/oauth",
+            "https://m.facebook.com/login.php",
+            "https://static.xx.fbcdn.net/rsrc.php/v3/y/main.js",
         ] {
             assert!(
                 is_allowed_login_url(&Url::parse(allowed).unwrap()),
@@ -3701,6 +4530,58 @@ mod tests {
             assert!(
                 !is_allowed_login_url(&Url::parse(blocked).unwrap()),
                 "no debería permitir: {blocked}"
+            );
+        }
+    }
+
+    #[test]
+    fn pixiv_oauth_validator_allows_social_providers_and_callback() {
+        for allowed in [
+            "https://app-api.pixiv.net/web/v1/login",
+            "https://accounts.pixiv.net/login",
+            "https://www.facebook.com/v18.0/dialog/oauth?client_id=123",
+            "https://m.facebook.com/login.php",
+            "https://static.xx.fbcdn.net/rsrc.php/v3/y/main.js",
+            "https://accounts.google.com/o/oauth2/v2/auth",
+            "https://appleid.apple.com/auth/authorize",
+            "https://x.com/i/oauth2/authorize",
+            "https://twitter.com/i/oauth2/authorize",
+            "https://api.x.com/2/oauth2/authorize",
+            "pixiv://account/login?code=abc123",
+            "pixiv://account/login/?via=login&code=xyz",
+            "PIXIV://ACCOUNT/login?code=abc123",
+        ] {
+            assert!(
+                is_allowed_pixiv_oauth_url(&Url::parse(allowed).unwrap()),
+                "debería permitir en OAuth de Pixiv: {allowed}"
+            );
+        }
+        for blocked in [
+            "javascript:alert(1)",
+            "http://accounts.pixiv.net/login",
+            "http://www.facebook.com/login",
+            "http://accounts.google.com/o/oauth2/v2/auth",
+            "http://appleid.apple.com/auth/authorize",
+            "http://x.com/i/oauth2/authorize",
+            "file:///C:/Windows/win.ini",
+            "data:text/html,<script>alert(1)</script>",
+            "https://evil.example/login",
+            "https://www.facebook.com.evil.example/login",
+            "https://evilfacebook.com/login",
+            "https://accounts.google.com.evil.example/",
+            "https://appleid.apple.com.evil.example/",
+            "https://x.com.evil.example/",
+            "https://evilpixiv.net/login",
+            "https://pixiv.net.evil.example/login",
+            "pixiv://evil/login?code=abc",
+            "pixiv://account/other?code=abc",
+            "pixiv://user@account/login?code=abc",
+            "https://accounts.google.com@evil.example/",
+            "about:blank",
+        ] {
+            assert!(
+                !is_allowed_pixiv_oauth_url(&Url::parse(blocked).unwrap()),
+                "no debería permitir en OAuth de Pixiv: {blocked}"
             );
         }
     }
@@ -3766,10 +4647,43 @@ mod tests {
         assert!(is_update_available("0.7.2", "v1.0.0"));
         assert!(is_update_available("0.7.1", "v0.7.2-beta.1"));
         assert!(!is_update_available("0.7.2", "v0.7.2-beta.1"));
+        assert!(is_update_available("1.2.0-beta.1", "v1.2.0"));
+        assert!(is_update_available("1.2.0-beta.1", "v1.2.0-beta.2"));
+        assert!(!is_update_available("1.2.0-beta.2", "v1.2.0-beta.1"));
+        assert!(!is_update_available("1.2.0", "v1.2.0-beta.9"));
         assert!(!is_update_available("0.7.2", "v0.7.2"));
         assert!(!is_update_available("0.7.2", "v0.7.1"));
         assert_eq!(parse_semver("2.10.3"), Some((2, 10, 3)));
         assert!(parse_semver("v0.7.2+meta").is_some());
+    }
+
+    #[test]
+    fn test_update_channel_endpoint_whitelist_for_stable_and_beta() {
+        assert_eq!(
+            update_endpoint_for_channel("stable"),
+            "https://github.com/Kernel-Panic92/mediaglassdownloader/releases/latest/download/latest.json"
+        );
+        assert_eq!(
+            update_endpoint_for_channel("beta"),
+            "https://github.com/Kernel-Panic92/mediaglassdownloader/releases/download/beta/beta.json"
+        );
+        for invalid in [
+            "nightly",
+            "",
+            "https://evil.example/latest.json",
+            "http://github.com/Kernel-Panic92/mediaglassdownloader/releases/latest/download/latest.json",
+        ] {
+            assert_eq!(update_endpoint_for_channel(invalid), STABLE_UPDATE_ENDPOINT);
+        }
+        assert!(STABLE_UPDATE_ENDPOINT.starts_with("https://"));
+        assert!(BETA_UPDATE_ENDPOINT.starts_with("https://"));
+        assert_ne!(STABLE_UPDATE_ENDPOINT, BETA_UPDATE_ENDPOINT);
+        let mut config = AppConfig {
+            update_channel: "https://evil.example/beta.json".to_string(),
+            ..AppConfig::default()
+        };
+        normalize_loaded_config(&mut config);
+        assert_eq!(config.update_channel, "stable");
     }
 
     #[test]
@@ -3854,5 +4768,240 @@ mod tests {
         assert!(is_allowed_external_url(KOFI_URL));
         assert!(!is_allowed_kofi_url("https://ko-fi.com/otro"));
         assert!(!is_allowed_kofi_url("https://evil.example/ko-fi"));
+    }
+
+    fn playable_test_task(id: &str, path: &Path, status: TaskStatus) -> DownloadTask {
+        DownloadTask {
+            id: id.to_string(),
+            provider: "Directo".to_string(),
+            url: "https://example.test/media".to_string(),
+            title: "Archivo de prueba".to_string(),
+            page: 1,
+            page_count: 1,
+            file_name: path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("archivo")
+                .to_string(),
+            dest_path: path.to_string_lossy().into_owned(),
+            headers: std::collections::HashMap::new(),
+            status,
+            downloaded_bytes: 4,
+            total_bytes: Some(4),
+            error: None,
+            attempts: 0,
+            courtesy_delay_ms: 0,
+            created_at: 0,
+            group_id: String::new(),
+            group_title: String::new(),
+            group_dir: String::new(),
+            post_process: None,
+            thumbnail_url: None,
+            thumbnail_cache_key: None,
+            audio_only: false,
+            audio_format: None,
+            audio_quality: None,
+            embed_metadata: true,
+            embed_thumbnail: true,
+            youtube_quality: None,
+            youtube_cookies_browser: None,
+        }
+    }
+
+    #[test]
+    fn test_playable_media_accepts_completed_whitelisted_extensions() {
+        let dir = std::env::temp_dir().join(format!(
+            "mediaglass-playable-accept-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let download_dir = dir.to_string_lossy().into_owned();
+
+        for (extension, expected_kind, expected_mime) in PLAYABLE_MEDIA_WHITELIST {
+            let file = dir.join(format!("muestra.{extension}"));
+            std::fs::write(&file, b"data").unwrap();
+            let task = playable_test_task("task-ext", &file, TaskStatus::Completed);
+            let validated = validate_playable_media_task(&task, &download_dir)
+                .unwrap_or_else(|error| panic!("extensión {extension} rechazada: {error}"));
+            assert_eq!(validated.path, std::fs::canonicalize(&file).unwrap());
+            assert_eq!(validated.media_kind, *expected_kind);
+            assert_eq!(validated.mime, *expected_mime);
+            assert_eq!(validated.size_bytes, 4);
+        }
+
+        // Ugoira completado: se valida el GIF final, no el ZIP temporal.
+        let zip = dir.join("ugoira.zip");
+        let gif = dir.join("animacion.gif");
+        std::fs::write(&zip, b"zip").unwrap();
+        std::fs::write(&gif, b"gif-data").unwrap();
+        let mut ugoira = playable_test_task("task-ugoira", &zip, TaskStatus::Completed);
+        ugoira.post_process = Some(PostProcess::UgoiraToGif {
+            frames: Vec::new(),
+            output_gif_path: gif.to_string_lossy().into_owned(),
+        });
+        let validated = validate_playable_media_task(&ugoira, &download_dir).unwrap();
+        assert_eq!(validated.media_kind, "image");
+        assert_eq!(validated.mime, "image/gif");
+        assert_eq!(validated.path, std::fs::canonicalize(&gif).unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_playable_media_rejects_executables_and_incomplete_tasks() {
+        let dir = std::env::temp_dir().join(format!(
+            "mediaglass-playable-reject-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let download_dir = dir.to_string_lossy().into_owned();
+
+        for extension in ["exe", "bat", "ps1", "msi", "cmd", "lnk", "zip"] {
+            let file = dir.join(format!("peligro.{extension}"));
+            std::fs::write(&file, b"data").unwrap();
+            let task = playable_test_task("task-blocked", &file, TaskStatus::Completed);
+            assert!(
+                validate_playable_media_task(&task, &download_dir).is_err(),
+                "la extensión {extension} debe rechazarse"
+            );
+        }
+
+        let mp3 = dir.join("cancion.mp3");
+        std::fs::write(&mp3, b"audio").unwrap();
+        assert!(validate_playable_media_task(
+            &playable_test_task("task-ok", &mp3, TaskStatus::Completed),
+            &download_dir
+        )
+        .is_ok());
+        for status in [
+            TaskStatus::Queued,
+            TaskStatus::Downloading,
+            TaskStatus::Paused,
+            TaskStatus::Failed("error".to_string()),
+        ] {
+            let task = playable_test_task("task-incomplete", &mp3, status);
+            assert!(validate_playable_media_task(&task, &download_dir).is_err());
+        }
+
+        let missing = dir.join("inexistente.mp3");
+        let task = playable_test_task("task-missing", &missing, TaskStatus::Completed);
+        assert!(validate_playable_media_task(&task, &download_dir).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_playable_media_rejects_path_traversal() {
+        let root = std::env::temp_dir().join(format!(
+            "mediaglass-playable-traversal-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let downloads = root.join("downloads");
+        let nested = downloads.join("lote");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let inside_file = nested.join("valido.png");
+        let outside_file = outside.join("secreto.png");
+        std::fs::write(&inside_file, b"png").unwrap();
+        std::fs::write(&outside_file, b"png").unwrap();
+        let download_dir = downloads.to_string_lossy().into_owned();
+
+        let valid = playable_test_task("task-inside", &inside_file, TaskStatus::Completed);
+        assert!(validate_playable_media_task(&valid, &download_dir).is_ok());
+
+        let outside_task = playable_test_task("task-outside", &outside_file, TaskStatus::Completed);
+        assert!(validate_playable_media_task(&outside_task, &download_dir).is_err());
+
+        let traversal = downloads.join("..").join("outside").join("secreto.png");
+        let traversal_task =
+            playable_test_task("task-traversal", &traversal, TaskStatus::Completed);
+        assert!(validate_playable_media_task(&traversal_task, &download_dir).is_err());
+
+        let relative = PathBuf::from("downloads").join("lote").join("valido.png");
+        let relative_task = playable_test_task("task-relative", &relative, TaskStatus::Completed);
+        assert!(validate_playable_media_task(&relative_task, &download_dir).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_progress_event_serializes_structured_snake_case_fields() {
+        let event = ResolveProgressEvent {
+            job_id: "job-123".to_string(),
+            phase: ResolvePhase::Progress,
+            target_view: ResolveTargetView::Grabber,
+            message: "@creador".to_string(),
+            items_found: Some(683),
+        };
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["job_id"], "job-123");
+        assert_eq!(value["phase"], "progress");
+        assert_eq!(value["target_view"], "grabber");
+        assert_eq!(value["message"], "@creador");
+        assert_eq!(value["items_found"], 683);
+
+        let finished = ResolveProgressEvent {
+            job_id: "job-456".to_string(),
+            phase: ResolvePhase::Finished,
+            target_view: ResolveTargetView::Downloads,
+            message: "archivo".to_string(),
+            items_found: None,
+        };
+        let value = serde_json::to_value(&finished).unwrap();
+        assert_eq!(value["phase"], "finished");
+        assert_eq!(value["target_view"], "downloads");
+        assert!(value.get("items_found").is_none());
+
+        let error = ResolveProgressEvent {
+            job_id: "job-789".to_string(),
+            phase: ResolvePhase::Error,
+            target_view: ResolveTargetView::Grabber,
+            message: "URL".to_string(),
+            items_found: None,
+        };
+        assert_eq!(serde_json::to_value(&error).unwrap()["phase"], "error");
+    }
+
+    #[test]
+    fn resolution_subject_prefers_handle_and_truncates_safely() {
+        assert_eq!(
+            resolution_subject("https://example.test/@creador/video/123"),
+            "@creador"
+        );
+        assert_eq!(
+            resolution_subject("https://example.test/galeria/archivo.png"),
+            "galeria"
+        );
+        assert_eq!(resolution_subject("https://example.test/12345"), "12345");
+        let long = format!("https://example.test/{}", "a".repeat(40));
+        let label = resolution_subject(&long);
+        assert!(label.ends_with('…'));
+        assert_eq!(label.chars().count(), 29);
+        assert_eq!(resolution_subject("   "), "URL");
+    }
+
+    #[test]
+    fn resolution_subject_shows_pixiv_profile_id() {
+        assert_eq!(
+            resolution_subject("https://www.pixiv.net/users/12345678"),
+            "Pixiv #12345678"
+        );
+        assert_eq!(
+            resolution_subject("https://www.pixiv.net/en/users/987654"),
+            "Pixiv #987654"
+        );
+        assert_eq!(
+            resolution_subject("https://pixiv.net/en/users/555/illustrations?foo=1"),
+            "Pixiv #555"
+        );
+        assert_eq!(
+            resolution_subject("https://example.test/users/12345678"),
+            "users"
+        );
+        assert_eq!(
+            resolution_subject("https://www.pixiv.net/artworks/12345678"),
+            "artworks"
+        );
     }
 }

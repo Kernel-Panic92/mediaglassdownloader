@@ -27,8 +27,9 @@ use tokio::sync::{Mutex, RwLock};
 use url::Url;
 use uuid::Uuid;
 
+use crate::core::downloader::emit_log;
 use crate::models::{now_unix_secs, DownloadTask, PostProcess, TaskStatus, UgoiraFrame};
-use crate::providers::PlatformProvider;
+use crate::providers::{PlatformProvider, ResolveContext};
 
 const API_BASE: &str = "https://app-api.pixiv.net";
 const OAUTH_TOKEN_URL: &str = "https://oauth.secure.pixiv.net/auth/token";
@@ -55,6 +56,15 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const TOKEN_EXPIRY_MARGIN_SECS: u64 = 60;
 const MAX_PROFILE_PAGES: usize = 200;
+/// Pausa cortés explícita entre páginas consecutivas de un perfil grande.
+const PIXIV_PROFILE_PAGE_DELAY_MS: u64 = 700;
+/// Reintentos adicionales ante HTTP 429 después del primer intento.
+const MAX_RATE_LIMIT_RETRIES: usize = 3;
+const RATE_LIMIT_BACKOFF_BASE_SECS: u64 = 3;
+const MAX_RETRY_AFTER_SECS: u64 = 60;
+const RATE_LIMIT_ERROR_MESSAGE: &str =
+    "Pixiv limitó temporalmente las solicitudes (HTTP 429). Espera unos minutos e inténtalo de nuevo.";
+const RESOLVE_CANCELLED_MESSAGE: &str = "Resolución cancelada.";
 
 /// Pausa de cortesía entre solicitudes a Pixiv (API y descargas).
 pub const PIXIV_COURTESY_DELAY_MS: u64 = 1_000;
@@ -410,6 +420,30 @@ fn collect_image_urls(illust: &Illust) -> Vec<String> {
 }
 
 /// Convierte una obra de Pixiv en una tarea por cada página descargable.
+fn illust_thumbnail_url(illust: &Illust) -> Option<String> {
+    let from_urls = |urls: &ImageUrls| {
+        urls.square_medium
+            .clone()
+            .or_else(|| urls.medium.clone())
+            .or_else(|| urls.large.clone())
+            .or_else(|| urls.original.clone())
+    };
+    if let Some(url) = illust.image_urls.as_ref().and_then(from_urls) {
+        return Some(url);
+    }
+    if let Some(pages) = illust.meta_pages.as_deref() {
+        for page in pages {
+            if let Some(url) = page.image_urls.as_ref().and_then(from_urls) {
+                return Some(url);
+            }
+        }
+    }
+    illust
+        .meta_single_page
+        .as_ref()
+        .and_then(|single| single.original_image_url.clone())
+}
+
 fn build_tasks_for_illust(illust: &Illust, dest_dir: &Path) -> Vec<DownloadTask> {
     let folder = artist_folder(illust);
     let (group_id, group_title, group_dir) = pixiv_group_fields(illust, dest_dir, &folder);
@@ -418,6 +452,8 @@ fn build_tasks_for_illust(illust: &Illust, dest_dir: &Path) -> Vec<DownloadTask>
     let headers = pixiv_download_headers();
     let created_at = now_unix_secs();
     let display_title = display_title(illust);
+    let (thumbnail_url, thumbnail_cache_key) =
+        crate::core::thumbnails::thumbnail_fields(illust_thumbnail_url(illust));
 
     urls.into_iter()
         .enumerate()
@@ -449,6 +485,13 @@ fn build_tasks_for_illust(illust: &Illust, dest_dir: &Path) -> Vec<DownloadTask>
                 group_title: group_title.clone(),
                 group_dir: group_dir.clone(),
                 post_process: None,
+                thumbnail_url: thumbnail_url.clone(),
+                thumbnail_cache_key: thumbnail_cache_key.clone(),
+                audio_only: false,
+                audio_format: None,
+                audio_quality: None,
+                embed_metadata: true,
+                embed_thumbnail: true,
                 youtube_quality: None,
 
                 youtube_cookies_browser: None,
@@ -478,6 +521,8 @@ fn build_ugoira_task(
     let (zip_name, gif_name) = ugoira_file_names(&illust.title, illust.id);
     let zip_path = dest_dir.join(&folder).join(&zip_name);
     let gif_path = dest_dir.join(&folder).join(&gif_name);
+    let (thumbnail_url, thumbnail_cache_key) =
+        crate::core::thumbnails::thumbnail_fields(illust_thumbnail_url(illust));
 
     DownloadTask {
         id: Uuid::new_v4().to_string(),
@@ -504,6 +549,13 @@ fn build_ugoira_task(
             frames,
             output_gif_path: gif_path.to_string_lossy().into_owned(),
         }),
+        thumbnail_url,
+        thumbnail_cache_key,
+        audio_only: false,
+        audio_format: None,
+        audio_quality: None,
+        embed_metadata: true,
+        embed_thumbnail: true,
         youtube_quality: None,
 
         youtube_cookies_browser: None,
@@ -516,6 +568,50 @@ fn is_valid_next_url(url: &str) -> bool {
 
 fn reqwest_error_text(error: &reqwest::Error) -> String {
     error.to_string().replace('\n', " ")
+}
+
+/// Calcula la espera ante HTTP 429: respeta Retry-After si es numérico y lo
+/// acota a un máximo razonable; si no, usa backoff exponencial 3s, 6s, 12s.
+fn retry_delay_after_rate_limit(attempt: usize, retry_after_header: Option<&str>) -> Duration {
+    let fallback_secs = RATE_LIMIT_BACKOFF_BASE_SECS
+        .saturating_mul(1u64 << attempt.min(10))
+        .min(MAX_RETRY_AFTER_SECS);
+    let seconds = retry_after_header
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(|value| value.min(MAX_RETRY_AFTER_SECS))
+        .unwrap_or(fallback_secs);
+    Duration::from_secs(seconds)
+}
+
+fn is_rate_limit_error(message: &str) -> bool {
+    message == RATE_LIMIT_ERROR_MESSAGE
+}
+
+/// Devuelve los resultados ya recolectados si el fallo es un 429 persistente;
+/// en cualquier otro caso propaga el error original.
+fn handle_profile_fetch_error(
+    collected: &mut Vec<DownloadTask>,
+    error: String,
+) -> Result<Vec<DownloadTask>, String> {
+    if is_rate_limit_error(&error) && !collected.is_empty() {
+        Ok(std::mem::take(collected))
+    } else {
+        Err(error)
+    }
+}
+
+fn warn_partial_profile(progress: Option<&ResolveContext>, user_id: u64, count: usize) {
+    if let Some(context) = progress {
+        context.report_progress(None, Some(count));
+        emit_log(
+            &context.app,
+            "warn",
+            format!(
+                "Pixiv devolvió HTTP 429 al resolver el perfil {user_id}; se conservaron {count} tareas ya recolectadas."
+            ),
+            None,
+        );
+    }
 }
 
 /// Extrae un mensaje legible (y no sensible) de un error OAuth de Pixiv.
@@ -625,6 +721,8 @@ struct Illust {
     meta_single_page: Option<MetaSinglePage>,
     #[serde(default)]
     meta_pages: Option<Vec<MetaPage>>,
+    #[serde(default)]
+    image_urls: Option<ImageUrls>,
 }
 
 impl Illust {
@@ -669,6 +767,10 @@ struct ImageUrls {
     original: Option<String>,
     #[serde(default)]
     large: Option<String>,
+    #[serde(default)]
+    medium: Option<String>,
+    #[serde(default)]
+    square_medium: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -877,65 +979,95 @@ impl PixivProvider {
     }
 
     /// Realiza un GET autenticado a la API de Pixiv y deserializa la respuesta.
+    /// Ante HTTP 429 reintenta con Retry-After/backoff y emite progreso en vivo.
     async fn api_get_json<T: DeserializeOwned>(
         &self,
         url: &str,
         access_token: &str,
+        progress: Option<&ResolveContext>,
     ) -> Result<T, String> {
-        self.wait_api_turn().await;
+        let mut rate_limit_retries = 0usize;
+        loop {
+            if progress.is_some_and(ResolveContext::is_cancelled) {
+                return Err(RESOLVE_CANCELLED_MESSAGE.to_string());
+            }
+            self.wait_api_turn().await;
 
-        let response = self
-            .client
-            .get(url)
-            .header(AUTHORIZATION, format!("Bearer {access_token}"))
-            .header(USER_AGENT, PIXIV_USER_AGENT)
-            .header(REFERER, PIXIV_REFERER)
-            .header("App-OS", PIXIV_APP_OS)
-            .header("App-OS-Version", PIXIV_APP_OS_VERSION)
-            .header("App-Version", PIXIV_APP_VERSION)
-            .header(ACCEPT, "application/json")
-            .send()
-            .await
-            .map_err(|error| {
+            let response = self
+                .client
+                .get(url)
+                .header(AUTHORIZATION, format!("Bearer {access_token}"))
+                .header(USER_AGENT, PIXIV_USER_AGENT)
+                .header(REFERER, PIXIV_REFERER)
+                .header("App-OS", PIXIV_APP_OS)
+                .header("App-OS-Version", PIXIV_APP_OS_VERSION)
+                .header("App-Version", PIXIV_APP_VERSION)
+                .header(ACCEPT, "application/json")
+                .send()
+                .await
+                .map_err(|error| {
+                    format!(
+                        "Error de red al consultar la API de Pixiv: {}",
+                        reqwest_error_text(&error)
+                    )
+                })?;
+
+            let status = response.status();
+            if status == StatusCode::TOO_MANY_REQUESTS
+                && rate_limit_retries < MAX_RATE_LIMIT_RETRIES
+            {
+                let retry_after = response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_string);
+                let delay =
+                    retry_delay_after_rate_limit(rate_limit_retries, retry_after.as_deref());
+                drop(response);
+                if let Some(context) = progress {
+                    let subject = context.resolve_message.as_deref().unwrap_or("URL");
+                    let wait_message = format!("{subject} · {} s", delay.as_secs());
+                    context.report_progress(Some(&wait_message), None);
+                    if !context.wait_or_cancel(delay).await {
+                        return Err(RESOLVE_CANCELLED_MESSAGE.to_string());
+                    }
+                } else {
+                    tokio::time::sleep(delay).await;
+                }
+                rate_limit_retries += 1;
+                continue;
+            }
+
+            if !status.is_success() {
+                if status == StatusCode::UNAUTHORIZED {
+                    // El token cacheado ya no sirve: se descarta para renovarlo después.
+                    self.token_cache.write().await.take();
+                }
+                let message = match status {
+                    StatusCode::UNAUTHORIZED => {
+                        "Pixiv rechazó el token de acceso (HTTP 401). Vuelve a intentarlo para renovarlo."
+                            .to_string()
+                    }
+                    StatusCode::FORBIDDEN => {
+                        "Pixiv denegó el acceso al recurso (HTTP 403). Verifica que la obra o el perfil sean públicos."
+                            .to_string()
+                    }
+                    StatusCode::NOT_FOUND => {
+                        "Pixiv no encontró la obra o el perfil solicitado (HTTP 404).".to_string()
+                    }
+                    StatusCode::TOO_MANY_REQUESTS => RATE_LIMIT_ERROR_MESSAGE.to_string(),
+                    other => format!("Pixiv respondió con un error (HTTP {}).", other.as_u16()),
+                };
+                return Err(message);
+            }
+
+            return response.json::<T>().await.map_err(|error| {
                 format!(
-                    "Error de red al consultar la API de Pixiv: {}",
+                    "Pixiv devolvió una respuesta inesperada: {}",
                     reqwest_error_text(&error)
                 )
-            })?;
-
-        let status = response.status();
-        if !status.is_success() {
-            if status == StatusCode::UNAUTHORIZED {
-                // El token cacheado ya no sirve: se descarta para renovarlo después.
-                self.token_cache.write().await.take();
-            }
-            let message = match status {
-                StatusCode::UNAUTHORIZED => {
-                    "Pixiv rechazó el token de acceso (HTTP 401). Vuelve a intentarlo para renovarlo."
-                        .to_string()
-                }
-                StatusCode::FORBIDDEN => {
-                    "Pixiv denegó el acceso al recurso (HTTP 403). Verifica que la obra o el perfil sean públicos."
-                        .to_string()
-                }
-                StatusCode::NOT_FOUND => {
-                    "Pixiv no encontró la obra o el perfil solicitado (HTTP 404).".to_string()
-                }
-                StatusCode::TOO_MANY_REQUESTS => {
-                    "Pixiv limitó temporalmente las solicitudes (HTTP 429). Espera unos minutos e inténtalo de nuevo."
-                        .to_string()
-                }
-                other => format!("Pixiv respondió con un error (HTTP {}).", other.as_u16()),
-            };
-            return Err(message);
+            });
         }
-
-        response.json::<T>().await.map_err(|error| {
-            format!(
-                "Pixiv devolvió una respuesta inesperada: {}",
-                reqwest_error_text(&error)
-            )
-        })
     }
 
     /// Resuelve una obra: las Ugoira consultan sus metadatos y el resto se
@@ -945,9 +1077,11 @@ impl PixivProvider {
         illust: &Illust,
         dest_dir: &Path,
         access_token: &str,
+        progress: Option<&ResolveContext>,
     ) -> Result<Vec<DownloadTask>, String> {
         if illust.is_ugoira() {
-            self.resolve_ugoira(illust, dest_dir, access_token).await
+            self.resolve_ugoira(illust, dest_dir, access_token, progress)
+                .await
         } else {
             Ok(build_tasks_for_illust(illust, dest_dir))
         }
@@ -958,9 +1092,11 @@ impl PixivProvider {
         illust: &Illust,
         dest_dir: &Path,
         access_token: &str,
+        progress: Option<&ResolveContext>,
     ) -> Result<Vec<DownloadTask>, String> {
         let url = format!("{API_BASE}/v1/ugoira/metadata?illust_id={}", illust.id);
-        let response: UgoiraMetadataResponse = self.api_get_json(&url, access_token).await?;
+        let response: UgoiraMetadataResponse =
+            self.api_get_json(&url, access_token, progress).await?;
         let (zip_url, frames) = ugoira_metadata_parts(response.ugoira_metadata)?;
         Ok(vec![build_ugoira_task(illust, &zip_url, frames, dest_dir)])
     }
@@ -970,11 +1106,13 @@ impl PixivProvider {
         illust_id: u64,
         dest_dir: &Path,
         access_token: &str,
+        progress: Option<&ResolveContext>,
     ) -> Result<Vec<DownloadTask>, String> {
         let url = format!("{API_BASE}/v1/illust/detail?illust_id={illust_id}");
-        let response: IllustDetailResponse = self.api_get_json(&url, access_token).await?;
+        let response: IllustDetailResponse =
+            self.api_get_json(&url, access_token, progress).await?;
         let tasks = self
-            .tasks_for_illust(&response.illust, dest_dir, access_token)
+            .tasks_for_illust(&response.illust, dest_dir, access_token, progress)
             .await?;
         if tasks.is_empty() {
             return Err(format!(
@@ -989,6 +1127,7 @@ impl PixivProvider {
         user_id: u64,
         dest_dir: &Path,
         access_token: &str,
+        progress: Option<&ResolveContext>,
     ) -> Result<Vec<DownloadTask>, String> {
         let mut tasks = Vec::new();
         let mut seen_artworks = HashSet::new();
@@ -1015,28 +1154,88 @@ impl PixivProvider {
                         "El perfil supera el límite de {MAX_PROFILE_PAGES} páginas; la descarga se canceló para evitar un bucle."
                     ));
                 }
+                if progress.is_some_and(ResolveContext::is_cancelled) {
+                    return Err(RESOLVE_CANCELLED_MESSAGE.to_string());
+                }
+                if pages_fetched > 1 {
+                    // Pausa cortés adicional entre páginas de perfiles grandes.
+                    let delay = Duration::from_millis(PIXIV_PROFILE_PAGE_DELAY_MS);
+                    if let Some(context) = progress {
+                        if !context.wait_or_cancel(delay).await {
+                            return Err(RESOLVE_CANCELLED_MESSAGE.to_string());
+                        }
+                    } else {
+                        tokio::time::sleep(delay).await;
+                    }
+                }
 
-                let page: UserIllustsResponse = self.api_get_json(&page_url, access_token).await?;
+                let page: UserIllustsResponse =
+                    match self.api_get_json(&page_url, access_token, progress).await {
+                        Ok(page) => page,
+                        Err(error) => match handle_profile_fetch_error(&mut tasks, error) {
+                            Ok(partial) => {
+                                warn_partial_profile(progress, user_id, partial.len());
+                                return Ok(partial);
+                            }
+                            Err(error) => return Err(error),
+                        },
+                    };
 
                 for illust in page.illusts.unwrap_or_default().iter() {
+                    if progress.is_some_and(ResolveContext::is_cancelled) {
+                        return Err(RESOLVE_CANCELLED_MESSAGE.to_string());
+                    }
                     if !seen_artworks.insert(illust.id) {
                         continue;
                     }
-                    let mut built = self
-                        .tasks_for_illust(illust, dest_dir, access_token)
-                        .await?;
+                    let mut built = match self
+                        .tasks_for_illust(illust, dest_dir, access_token, progress)
+                        .await
+                    {
+                        Ok(built) => built,
+                        Err(error) => match handle_profile_fetch_error(&mut tasks, error) {
+                            Ok(partial) => {
+                                warn_partial_profile(progress, user_id, partial.len());
+                                return Ok(partial);
+                            }
+                            Err(error) => return Err(error),
+                        },
+                    };
                     if built.is_empty() {
                         // Algunas respuestas de listado omiten las URLs originales;
                         // en ese caso se consulta el detalle de la obra.
                         let detail_url =
                             format!("{API_BASE}/v1/illust/detail?illust_id={}", illust.id);
                         let detail: IllustDetailResponse =
-                            self.api_get_json(&detail_url, access_token).await?;
-                        built = self
-                            .tasks_for_illust(&detail.illust, dest_dir, access_token)
-                            .await?;
+                            match self.api_get_json(&detail_url, access_token, progress).await {
+                                Ok(detail) => detail,
+                                Err(error) => match handle_profile_fetch_error(&mut tasks, error) {
+                                    Ok(partial) => {
+                                        warn_partial_profile(progress, user_id, partial.len());
+                                        return Ok(partial);
+                                    }
+                                    Err(error) => return Err(error),
+                                },
+                            };
+                        built = match self
+                            .tasks_for_illust(&detail.illust, dest_dir, access_token, progress)
+                            .await
+                        {
+                            Ok(built) => built,
+                            Err(error) => match handle_profile_fetch_error(&mut tasks, error) {
+                                Ok(partial) => {
+                                    warn_partial_profile(progress, user_id, partial.len());
+                                    return Ok(partial);
+                                }
+                                Err(error) => return Err(error),
+                            },
+                        };
                     }
                     tasks.extend(built);
+                }
+
+                if let Some(context) = progress {
+                    context.report_progress(None, Some(tasks.len()));
                 }
 
                 next_url = page
@@ -1052,6 +1251,48 @@ impl PixivProvider {
             ));
         }
         Ok(tasks)
+    }
+
+    async fn resolve_tasks_internal(
+        &self,
+        url: &str,
+        dest_dir: &str,
+        auth_token: Option<&str>,
+        progress: Option<&ResolveContext>,
+    ) -> Result<Vec<DownloadTask>, String> {
+        if progress.is_some_and(ResolveContext::is_cancelled) {
+            return Err(RESOLVE_CANCELLED_MESSAGE.to_string());
+        }
+        let target = parse_pixiv_url(url)
+            .ok_or_else(|| "La URL no corresponde a una obra o perfil de Pixiv.".to_string())?;
+
+        let dest_dir = dest_dir.trim();
+        if dest_dir.is_empty() {
+            return Err(
+                "Selecciona una carpeta de destino antes de agregar descargas.".to_string(),
+            );
+        }
+
+        let refresh_token = auth_token
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .ok_or_else(|| {
+                "Pixiv requiere un refresh_token. Configúralo en Ajustes.".to_string()
+            })?;
+
+        let access_token = self.access_token(refresh_token).await?;
+        let destination = Path::new(dest_dir);
+
+        match target {
+            PixivTarget::Artwork(illust_id) => {
+                self.resolve_artwork(illust_id, destination, &access_token, progress)
+                    .await
+            }
+            PixivTarget::User(user_id) => {
+                self.resolve_user(user_id, destination, &access_token, progress)
+                    .await
+            }
+        }
     }
 }
 
@@ -1077,35 +1318,20 @@ impl PlatformProvider for PixivProvider {
         dest_dir: &str,
         auth_token: Option<&str>,
     ) -> Result<Vec<DownloadTask>, String> {
-        let target = parse_pixiv_url(url)
-            .ok_or_else(|| "La URL no corresponde a una obra o perfil de Pixiv.".to_string())?;
+        self.resolve_tasks_internal(url, dest_dir, auth_token, None)
+            .await
+    }
 
-        let dest_dir = dest_dir.trim();
-        if dest_dir.is_empty() {
-            return Err(
-                "Selecciona una carpeta de destino antes de agregar descargas.".to_string(),
-            );
-        }
-
-        let refresh_token = auth_token
-            .map(str::trim)
-            .filter(|token| !token.is_empty())
-            .ok_or_else(|| {
-                "Pixiv requiere un refresh_token. Configúralo en Ajustes.".to_string()
-            })?;
-
-        let access_token = self.access_token(refresh_token).await?;
-        let destination = Path::new(dest_dir);
-
-        match target {
-            PixivTarget::Artwork(illust_id) => {
-                self.resolve_artwork(illust_id, destination, &access_token)
-                    .await
-            }
-            PixivTarget::User(user_id) => {
-                self.resolve_user(user_id, destination, &access_token).await
-            }
-        }
+    async fn resolve_tasks_with_context(
+        &self,
+        url: &str,
+        dest_dir: &str,
+        auth_token: Option<&str>,
+        _x_session: Option<&crate::models::XSession>,
+        context: &ResolveContext,
+    ) -> Result<Vec<DownloadTask>, String> {
+        self.resolve_tasks_internal(url, dest_dir, auth_token, Some(context))
+            .await
     }
 }
 
@@ -1268,6 +1494,7 @@ mod tests {
                 original_image_url: Some("https://i.pximg.net/img/9001_p0.jpg".to_string()),
             }),
             meta_pages: None,
+            image_urls: None,
         };
         let tasks = build_tasks_for_illust(&illust, Path::new("C:\\Descargas"));
         assert_eq!(tasks.len(), 1);
@@ -1291,6 +1518,11 @@ mod tests {
         assert_eq!(task.group_id, "pixiv-user-55");
         assert_eq!(task.group_title, "Artista: Uno");
         assert!(Path::new(&task.group_dir).ends_with(Path::new("Artista_ Uno (55)")));
+        assert_eq!(
+            task.thumbnail_url.as_deref(),
+            Some("https://i.pximg.net/img/9001_p0.jpg")
+        );
+        assert!(task.thumbnail_cache_key.is_some());
     }
 
     #[test]
@@ -1309,15 +1541,20 @@ mod tests {
                     image_urls: Some(ImageUrls {
                         original: Some("https://i.pximg.net/img/123_p0.jpg".to_string()),
                         large: None,
+                        medium: None,
+                        square_medium: None,
                     }),
                 },
                 MetaPage {
                     image_urls: Some(ImageUrls {
                         original: None,
                         large: Some("https://i.pximg.net/img/123_p1.png".to_string()),
+                        medium: None,
+                        square_medium: None,
                     }),
                 },
             ]),
+            image_urls: None,
         };
         let tasks = build_tasks_for_illust(&illust, Path::new("D:\\Media"));
         assert_eq!(tasks.len(), 2);
@@ -1533,6 +1770,7 @@ mod tests {
             }),
             meta_single_page: None,
             meta_pages: None,
+            image_urls: None,
         };
         assert!(illust.is_ugoira());
 
@@ -1587,5 +1825,80 @@ mod tests {
         ));
         assert!(!is_valid_next_url("http://app-api.pixiv.net/v1"));
         assert!(!is_valid_next_url("https://evil.example/v1"));
+    }
+
+    #[test]
+    fn computes_retry_after_and_exponential_backoff_for_429() {
+        assert_eq!(
+            retry_delay_after_rate_limit(0, None),
+            Duration::from_secs(3)
+        );
+        assert_eq!(
+            retry_delay_after_rate_limit(1, None),
+            Duration::from_secs(6)
+        );
+        assert_eq!(
+            retry_delay_after_rate_limit(2, None),
+            Duration::from_secs(12)
+        );
+        assert_eq!(
+            retry_delay_after_rate_limit(50, None),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            retry_delay_after_rate_limit(0, Some("7")),
+            Duration::from_secs(7)
+        );
+        assert_eq!(
+            retry_delay_after_rate_limit(0, Some(" 120 ")),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            retry_delay_after_rate_limit(1, Some("valor-invalido")),
+            Duration::from_secs(6)
+        );
+        assert_eq!(
+            retry_delay_after_rate_limit(0, Some("-5")),
+            Duration::from_secs(3)
+        );
+        assert_eq!(MAX_RATE_LIMIT_RETRIES, 3);
+        assert_eq!(PIXIV_PROFILE_PAGE_DELAY_MS, 700);
+    }
+
+    #[test]
+    fn preserves_already_collected_profile_tasks_on_persistent_429() {
+        let illust = Illust {
+            id: 4242,
+            kind: Some("illust".to_string()),
+            title: "Parcial".to_string(),
+            user: Some(IllustUser {
+                id: 9,
+                name: "Artista".to_string(),
+            }),
+            meta_single_page: Some(MetaSinglePage {
+                original_image_url: Some("https://i.pximg.net/img/4242_p0.jpg".to_string()),
+            }),
+            meta_pages: None,
+            image_urls: None,
+        };
+        let mut collected = build_tasks_for_illust(&illust, Path::new("C:\\Descargas"));
+        let count = collected.len();
+        assert!(is_rate_limit_error(RATE_LIMIT_ERROR_MESSAGE));
+        let partial =
+            handle_profile_fetch_error(&mut collected, RATE_LIMIT_ERROR_MESSAGE.to_string())
+                .expect("los resultados parciales deben conservarse ante 429");
+        assert_eq!(partial.len(), count);
+        assert!(collected.is_empty());
+
+        let mut empty: Vec<DownloadTask> = Vec::new();
+        assert!(
+            handle_profile_fetch_error(&mut empty, RATE_LIMIT_ERROR_MESSAGE.to_string()).is_err()
+        );
+
+        let mut other = build_tasks_for_illust(&illust, Path::new("C:\\Descargas"));
+        let error = handle_profile_fetch_error(&mut other, "HTTP 500".to_string())
+            .expect_err("un error distinto de 429 no debe devolver parciales");
+        assert!(error.contains("500"));
+        assert_eq!(other.len(), count);
     }
 }
