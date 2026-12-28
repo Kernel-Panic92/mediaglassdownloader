@@ -31,6 +31,7 @@ use crate::core::downloader::{
 };
 use crate::core::linkgrabber::{LinkGrabberManager, LinkGrabberStore, LinkPackage};
 use crate::core::queue::{ConfigStore, QueueControl, QueueManager, QueueStore};
+use crate::core::resolve_progress::{emit_resolve_progress, ResolvePhase, ResolveTargetView};
 use crate::core::secrets::default_secret_store;
 use crate::core::thumbnails::ThumbnailCache;
 use crate::models::{
@@ -189,7 +190,6 @@ const STARTUP_RUN_KEY: &str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersio
 const STARTUP_VALUE_NAME: &str = "MediaGlass";
 const EVENT_LINKGRABBER_UPDATED: &str = "linkgrabber-updated";
 const EVENT_LINKGRABBER_CAPTURE_RESULT: &str = "linkgrabber-capture-result";
-const EVENT_RESOLVE_PROGRESS: &str = "resolve-progress";
 
 type LoginSignal = Result<String, String>;
 type LoginSignalSlot = Arc<StdMutex<Option<oneshot::Sender<LoginSignal>>>>;
@@ -1754,35 +1754,6 @@ struct AudioRequestOptions {
     embed_thumbnail: Option<bool>,
 }
 
-/// Fase del ciclo de vida de una resolución de enlace.
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum ResolvePhase {
-    Started,
-    Progress,
-    Finished,
-    Error,
-}
-
-/// Vista de destino asociada a una resolución de enlace.
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum ResolveTargetView {
-    Grabber,
-    Downloads,
-}
-
-/// Evento "resolve-progress": estado en vivo de una resolución de URL.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-struct ResolveProgressEvent {
-    job_id: String,
-    phase: ResolvePhase,
-    target_view: ResolveTargetView,
-    message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    items_found: Option<usize>,
-}
-
 fn short_resolution_label(value: &str) -> String {
     let clean = value.trim().trim_matches('/');
     if clean.is_empty() {
@@ -1823,26 +1794,6 @@ fn resolution_subject(url: &str) -> String {
         .host_str()
         .map(|host| short_resolution_label(host.trim_start_matches("www.")))
         .unwrap_or_else(|| short_resolution_label(trimmed))
-}
-
-fn emit_resolve_progress(
-    app: &AppHandle,
-    job_id: &str,
-    phase: ResolvePhase,
-    target_view: ResolveTargetView,
-    message: &str,
-    items_found: Option<usize>,
-) {
-    let _ = app.emit(
-        EVENT_RESOLVE_PROGRESS,
-        ResolveProgressEvent {
-            job_id: job_id.to_string(),
-            phase,
-            target_view,
-            message: message.to_string(),
-            items_found,
-        },
-    );
 }
 
 /// Garantiza que cada resolución emita finished o error incluso ante retornos
@@ -1933,6 +1884,7 @@ async fn resolve_url_tasks(
     url: &str,
     quality: Option<String>,
     audio_options: AudioRequestOptions,
+    progress_job: Option<&ResolveProgressJob>,
 ) -> Result<(AppConfig, String, Vec<DownloadTask>), String> {
     let config_snapshot = state.config.lock().await.clone();
     let download_dir = config_snapshot.download_dir.clone();
@@ -1980,6 +1932,9 @@ async fn resolve_url_tasks(
         audio_quality,
         embed_metadata,
         embed_thumbnail,
+        resolve_job_id: progress_job.map(|job| job.job_id.clone()),
+        resolve_target_view: progress_job.map(|job| job.target_view),
+        resolve_message: progress_job.map(|job| job.message.clone()),
     };
     let mut tasks = match state
         .registry
@@ -2032,7 +1987,7 @@ async fn enqueue_url_internal(
         );
     }
     let (config_snapshot, _download_dir, tasks) =
-        match resolve_url_tasks(app, state, &url, quality, audio_options).await {
+        match resolve_url_tasks(app, state, &url, quality, audio_options, Some(&job)).await {
             Ok(value) => value,
             Err(error) => {
                 job.fail();
@@ -2111,7 +2066,7 @@ async fn capture_url_to_linkgrabber(
     }
     let requested_quality = quality.clone();
     let (config_snapshot, download_dir, tasks) =
-        match resolve_url_tasks(app, state, trimmed, quality, audio_options).await {
+        match resolve_url_tasks(app, state, trimmed, quality, audio_options, Some(&job)).await {
             Ok(value) => value,
             Err(error) => {
                 job.fail();
@@ -4098,6 +4053,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::resolve_progress::ResolveProgressEvent;
 
     #[test]
     fn loaded_config_normalizes_v030_preferences() {

@@ -5534,34 +5534,87 @@
     }
 
     const entries = filteredTaskEntries();
-    const total = entries.length;
-    const pageCount = Math.max(1, Math.ceil(total / DOWNLOADS_PAGE_SIZE));
-    state.downloadsPageCount = pageCount;
-    state.downloadsPage = Math.max(0, Math.min(state.downloadsPage, pageCount - 1));
-    const pageStart = state.downloadsPage * DOWNLOADS_PAGE_SIZE;
-    const pageEntries = entries.slice(pageStart, pageStart + DOWNLOADS_PAGE_SIZE);
+    const totalTasks = entries.length;
     const visibleTaskIds = new Set(entries.map((entry) => entry.task.id));
-    const pageTaskIds = new Set(pageEntries.map((entry) => entry.task.id));
+    const searching = state.downloadsSearchQuery.trim().length > 0;
 
     const groupMatchCounts = new Map();
+    const matchedGroups = new Map();
     for (const entry of entries) {
       groupMatchCounts.set(
         entry.group.id,
         (groupMatchCounts.get(entry.group.id) || 0) + 1
       );
-    }
-
-    const pageGroups = new Map();
-    for (const entry of pageEntries) {
-      let bucket = pageGroups.get(entry.group.id);
+      let bucket = matchedGroups.get(entry.group.id);
       if (!bucket) {
         bucket = { group: entry.group, tasks: [] };
-        pageGroups.set(entry.group.id, bucket);
+        matchedGroups.set(entry.group.id, bucket);
       }
       bucket.tasks.push(entry.task);
     }
 
-    // Desmonta tareas que salieron de la ventana acotada.
+    // Inicializa el estado colapsado antes de calcular las filas visibles.
+    const collapsedState = new Map();
+    for (const group of state.groups) {
+      if (!matchedGroups.has(group.id)) {
+        continue;
+      }
+      if (!state.groupCollapsed.has(group.id)) {
+        state.groupCollapsed.set(group.id, group.tasks.length > 3);
+      }
+      const collapsed =
+        searching || group.tasks.length === 1
+          ? false
+          : Boolean(state.groupCollapsed.get(group.id));
+      collapsedState.set(group.id, collapsed);
+    }
+
+    // Una descarga individual o un lote colapsado ocupan 1 fila; un lote
+    // expandido ocupa su cabecera + una fila por cada tarea hija filtrada.
+    const visibleRows = [];
+    for (const group of state.groups) {
+      const bucket = matchedGroups.get(group.id);
+      if (!bucket) {
+        continue;
+      }
+      if (group.tasks.length === 1) {
+        visibleRows.push({ kind: "single", group, task: bucket.tasks[0] });
+        continue;
+      }
+      visibleRows.push({ kind: "group-header", group });
+      if (!collapsedState.get(group.id)) {
+        for (const task of bucket.tasks) {
+          visibleRows.push({ kind: "task", group, task });
+        }
+      }
+    }
+
+    const totalRows = visibleRows.length;
+    const pageCount = Math.max(1, Math.ceil(totalRows / DOWNLOADS_PAGE_SIZE));
+    state.downloadsPageCount = pageCount;
+    state.downloadsPage = Math.max(0, Math.min(state.downloadsPage, pageCount - 1));
+    const pageStart = state.downloadsPage * DOWNLOADS_PAGE_SIZE;
+    const pageRows = visibleRows.slice(pageStart, pageStart + DOWNLOADS_PAGE_SIZE);
+
+    const pageGroups = new Map();
+    for (const row of pageRows) {
+      let bucket = pageGroups.get(row.group.id);
+      if (!bucket) {
+        bucket = { group: row.group, tasks: [] };
+        pageGroups.set(row.group.id, bucket);
+      }
+      if (row.task) {
+        bucket.tasks.push(row.task);
+      }
+    }
+    const pageTaskIds = new Set();
+    for (const bucket of pageGroups.values()) {
+      for (const task of bucket.tasks) {
+        pageTaskIds.add(task.id);
+      }
+    }
+
+    // Desmonta tareas que salieron de la página actual.
     for (const [taskId, refs] of Array.from(state.taskElements.entries())) {
       if (!pageTaskIds.has(taskId)) {
         releaseThumbnail(refs.thumb);
@@ -5572,7 +5625,7 @@
       }
     }
 
-    // Desmonta tarjetas de grupos que no tienen filas en la página actual.
+    // Desmonta tarjetas de grupos sin filas en la página actual.
     for (const [gid, refs] of Array.from(state.groupElements.entries())) {
       if (!pageGroups.has(gid)) {
         releaseThumbnailsIn(refs.root);
@@ -5583,16 +5636,14 @@
       }
     }
 
-    const searching = state.downloadsSearchQuery.trim().length > 0;
     for (const { group, tasks } of pageGroups.values()) {
-      if (!state.groupCollapsed.has(group.id)) {
-        state.groupCollapsed.set(group.id, group.tasks.length > 3);
-      }
       const refs = ensureGroupElement(group);
       if (!refs) {
         continue;
       }
-      setClass(refs.root, "is-single", group.tasks.length === 1);
+      const single = group.tasks.length === 1;
+      const collapsed = Boolean(collapsedState.get(group.id));
+      setClass(refs.root, "is-single", single);
 
       const nextTaskIds = tasks.map((task) => task.id);
       for (const task of tasks) {
@@ -5627,17 +5678,13 @@
         state.groupTaskOrder.set(group.id, nextTaskIds);
       }
 
-      const collapsed =
-        searching || group.tasks.length === 1
-          ? false
-          : Boolean(state.groupCollapsed.get(group.id));
       setHidden(refs.taskList, collapsed);
       setAttr(refs.toggleBtn, "aria-expanded", collapsed ? "false" : "true");
       setText(
         refs.toggleLabel,
         collapsed ? t("downloads.groupToggleExpand") : t("downloads.groupToggleCollapse")
       );
-      const matchingCount = groupMatchCounts.get(group.id) || tasks.length;
+      const matchingCount = groupMatchCounts.get(group.id) || tasks.length || group.tasks.length;
       setAttr(
         refs.toggleBtn,
         "title",
@@ -5650,9 +5697,7 @@
       updateGroupCard(group.id);
     }
 
-    const pageGroupIds = state.groups
-      .filter((group) => pageGroups.has(group.id))
-      .map((group) => group.id);
+    const pageGroupIds = Array.from(pageGroups.keys());
     const previousGroupIds = state.renderedGroupOrder || [];
     const groupOrderChanged =
       previousGroupIds.length !== pageGroupIds.length ||
@@ -5673,7 +5718,7 @@
       }
     }
 
-    const showEmpty = total === 0;
+    const showEmpty = totalTasks === 0;
     setHidden(els.emptyState, !showEmpty);
     setHidden(els.groupList, showEmpty);
     if (showEmpty) {
@@ -5689,7 +5734,7 @@
       }
     }
 
-    updateDownloadsPagination(total, pageStart, pageEntries.length);
+    updateDownloadsPagination(totalRows, pageStart, pageRows.length);
     updateSelectionUi(visibleTaskIds);
   }
 

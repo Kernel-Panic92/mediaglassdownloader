@@ -116,6 +116,30 @@ pub struct ResolveContext {
     pub audio_quality: Option<String>,
     pub embed_metadata: bool,
     pub embed_thumbnail: bool,
+    /// Trabajo de resolución activo para emitir progreso en vivo.
+    pub resolve_job_id: Option<String>,
+    pub resolve_target_view: Option<crate::core::resolve_progress::ResolveTargetView>,
+    pub resolve_message: Option<String>,
+}
+
+impl ResolveContext {
+    /// Emite una actualización de progreso del trabajo de resolución activo.
+    pub fn report_progress(&self, message: Option<&str>, items_found: Option<usize>) {
+        let (Some(job_id), Some(target_view)) =
+            (self.resolve_job_id.as_deref(), self.resolve_target_view)
+        else {
+            return;
+        };
+        let label = message.or(self.resolve_message.as_deref()).unwrap_or("URL");
+        crate::core::resolve_progress::emit_resolve_progress(
+            &self.app,
+            job_id,
+            crate::core::resolve_progress::ResolvePhase::Progress,
+            target_view,
+            label,
+            items_found,
+        );
+    }
 }
 
 /// Contrato común para todos los proveedores de contenido.
