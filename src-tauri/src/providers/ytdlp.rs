@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -15,12 +16,14 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Manager};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::oneshot;
 use url::Url;
 use uuid::Uuid;
 
 use crate::core::downloader::emit_log;
 use crate::models::{
-    now_unix_secs, validate_audio_format, validate_audio_quality, DownloadTask, TaskStatus,
+    now_unix_secs, validate_audio_format, validate_audio_quality, DownloadTask, SearchResultItem,
+    TaskStatus,
 };
 use crate::providers::pixiv::sanitize_component;
 use crate::providers::{PlatformProvider, ResolveContext};
@@ -662,6 +665,272 @@ pub fn is_drm_platform_url(url: &str) -> bool {
             "pandora.com",
         ],
     )
+}
+
+/// Límite por defecto de resultados de búsqueda integrada.
+pub const SEARCH_DEFAULT_LIMIT: usize = 10;
+/// Límite máximo permitido de resultados de búsqueda.
+pub const SEARCH_MAX_LIMIT: usize = 15;
+/// Longitud máxima aceptada para una consulta de búsqueda.
+pub const SEARCH_QUERY_MAX_CHARS: usize = 200;
+/// Tiempo máximo por defecto para una búsqueda en yt-dlp.
+pub const SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Códigos de error estables para la búsqueda integrada.
+pub const ERROR_CODE_SEARCH_QUERY: &str = "ERR_SEARCH_QUERY";
+pub const ERROR_CODE_SEARCH_SOURCE: &str = "ERR_SEARCH_SOURCE";
+pub const ERROR_CODE_SEARCH_FAILED: &str = "ERR_SEARCH_FAILED";
+pub const ERROR_CODE_SEARCH_CANCELLED: &str = "ERR_SEARCH_CANCELLED";
+
+/// Normaliza la fuente de búsqueda contra una lista blanca estricta.
+pub fn normalize_search_source(value: &str) -> Result<&'static str, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "youtube" => Ok("youtube"),
+        "soundcloud" => Ok("soundcloud"),
+        _ => Err(ERROR_CODE_SEARCH_SOURCE.to_string()),
+    }
+}
+
+/// Sanea una consulta: elimina controles, colapsa espacios y trunca a 200 chars.
+pub fn sanitize_search_query(value: &str) -> Result<String, String> {
+    let cleaned: String = value
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let truncated: String = collapsed.chars().take(SEARCH_QUERY_MAX_CHARS).collect();
+    let trimmed = truncated.trim().to_string();
+    if trimmed.is_empty() {
+        Err(ERROR_CODE_SEARCH_QUERY.to_string())
+    } else {
+        Ok(trimmed)
+    }
+}
+
+/// Acota el límite de resultados al rango 1..=15 (10 por defecto).
+pub fn normalize_search_limit(limit: Option<u8>) -> usize {
+    limit
+        .map(|value| (value as usize).clamp(1, SEARCH_MAX_LIMIT))
+        .unwrap_or(SEARCH_DEFAULT_LIMIT)
+}
+
+/// Construye argumentos seguros de búsqueda para yt-dlp.
+pub fn build_search_args(
+    source: &str,
+    query: &str,
+    limit: Option<u8>,
+) -> Result<Vec<String>, String> {
+    let source = normalize_search_source(source)?;
+    let query = sanitize_search_query(query)?;
+    let limit = normalize_search_limit(limit);
+    let prefix = match source {
+        "youtube" => "ytsearch",
+        "soundcloud" => "scsearch",
+        _ => return Err(ERROR_CODE_SEARCH_SOURCE.to_string()),
+    };
+    Ok(vec![
+        "--flat-playlist".to_string(),
+        "--dump-json".to_string(),
+        "--no-warnings".to_string(),
+        "--".to_string(),
+        format!("{prefix}{limit}:{query}"),
+    ])
+}
+
+fn is_https_search_url(raw: &str) -> bool {
+    Url::parse(raw)
+        .ok()
+        .is_some_and(|url| url.scheme() == "https")
+}
+
+fn search_result_thumbnail(object: &serde_json::Map<String, Value>) -> Option<String> {
+    if let Some(url) = object
+        .get("thumbnail")
+        .and_then(value_to_trimmed_string)
+        .filter(|url| is_https_search_url(url))
+    {
+        return Some(url);
+    }
+    let list = object.get("thumbnails").and_then(Value::as_array)?;
+    list.iter().rev().find_map(|item| {
+        let url = item.get("url").and_then(value_to_trimmed_string)?;
+        is_https_search_url(&url).then_some(url)
+    })
+}
+
+fn validate_search_webpage_url(raw: &str, source: &str) -> Option<String> {
+    let parsed = Url::parse(raw.trim()).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    let host = parsed
+        .host_str()?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let allowed = match source {
+        "youtube" => {
+            host == "youtube.com"
+                || host.ends_with(".youtube.com")
+                || host == "youtu.be"
+                || host.ends_with(".youtu.be")
+        }
+        "soundcloud" => host == "soundcloud.com" || host.ends_with(".soundcloud.com"),
+        _ => false,
+    };
+    allowed.then(|| parsed.to_string())
+}
+
+fn search_item_from_value(value: &Value, source: &str) -> Option<SearchResultItem> {
+    let object = value.as_object()?;
+    let id = object.get("id").and_then(value_to_trimmed_string)?;
+    let raw_webpage = object
+        .get("webpage_url")
+        .and_then(value_to_trimmed_string)
+        .or_else(|| object.get("url").and_then(value_to_trimmed_string))
+        .or_else(|| object.get("original_url").and_then(value_to_trimmed_string))?;
+    let webpage_url = validate_search_webpage_url(&raw_webpage, source)?;
+    let title = object
+        .get("title")
+        .and_then(value_to_trimmed_string)
+        .unwrap_or_else(|| id.clone());
+    let uploader = ["uploader", "channel", "artist", "creator"]
+        .iter()
+        .find_map(|key| object.get(*key).and_then(value_to_trimmed_string))
+        .unwrap_or_default();
+    let duration_secs = object
+        .get("duration")
+        .and_then(|value| {
+            value.as_f64().or_else(|| {
+                value
+                    .as_str()
+                    .and_then(|text| text.trim().parse::<f64>().ok())
+            })
+        })
+        .filter(|duration| duration.is_finite() && *duration >= 0.0)
+        .map(|duration| duration.round() as u64);
+    Some(SearchResultItem {
+        id,
+        title,
+        uploader,
+        duration_secs,
+        thumbnail_url: search_result_thumbnail(object),
+        webpage_url,
+        source: source.to_string(),
+    })
+}
+
+/// Parsea la salida de yt-dlp (un objeto JSON por línea) y descarta resultados
+/// con URLs que no sean HTTPS del dominio esperado para la fuente.
+pub fn parse_search_results(stdout: &str, source: &str) -> Result<Vec<SearchResultItem>, String> {
+    let source = normalize_search_source(source)?;
+    let mut results = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if let Some(item) = search_item_from_value(&value, source) {
+            results.push(item);
+        }
+    }
+    Ok(results)
+}
+
+async fn wait_for_search_cancel(cancel: Option<oneshot::Receiver<()>>) {
+    if let Some(receiver) = cancel {
+        let _ = receiver.await;
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Ejecuta una búsqueda en yt-dlp con timeout y cancelación opcional.
+pub async fn search_media_with_timeout(
+    app: &AppHandle,
+    source: &str,
+    query: &str,
+    limit: Option<u8>,
+    timeout: Duration,
+    cancel: Option<oneshot::Receiver<()>>,
+) -> Result<Vec<SearchResultItem>, String> {
+    let source = normalize_search_source(source)?;
+    let args = build_search_args(source, query, limit)?;
+    let limit = normalize_search_limit(limit);
+    let executable = ensure_yt_dlp(app).await?;
+    let mut command = yt_dlp_process(&executable);
+    command
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let output = tokio::select! {
+        _ = wait_for_search_cancel(cancel) => {
+            return Err(ERROR_CODE_SEARCH_CANCELLED.to_string());
+        }
+        result = tokio::time::timeout(timeout, command.output()) => {
+            match result {
+                Ok(output) => output,
+                Err(_) => {
+                    emit_log(app, "warn", "La búsqueda en yt-dlp superó el tiempo máximo.", None);
+                    return Err(ERROR_CODE_SEARCH_FAILED.to_string());
+                }
+            }
+        }
+    };
+    let output = match output {
+        Ok(output) => output,
+        Err(error) => {
+            emit_log(
+                app,
+                "warn",
+                format!("No se pudo ejecutar yt-dlp para buscar: {error}"),
+                None,
+            );
+            return Err(ERROR_CODE_SEARCH_FAILED.to_string());
+        }
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("error desconocido");
+        let detail: String = detail.chars().take(180).collect();
+        emit_log(
+            app,
+            "warn",
+            format!("La búsqueda en yt-dlp falló: {detail}"),
+            None,
+        );
+        return Err(ERROR_CODE_SEARCH_FAILED.to_string());
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut results = parse_search_results(&stdout, source)?;
+    results.truncate(limit);
+    Ok(results)
+}
+
+/// Busca música o videos usando el timeout y límite por defecto.
+#[allow(dead_code)]
+pub async fn search_media(
+    app: &AppHandle,
+    source: &str,
+    query: &str,
+    limit: Option<u8>,
+) -> Result<Vec<SearchResultItem>, String> {
+    search_media_with_timeout(app, source, query, limit, SEARCH_TIMEOUT, None).await
 }
 
 /// Entrada individual devuelta por yt-dlp.
@@ -2126,6 +2395,105 @@ mod tests {
         assert!(is_unsupported_url_error(
             "ERROR: Unsupported URL: https://example.com/share"
         ));
+    }
+
+    #[test]
+    fn test_search_query_sanitization_and_flag_injection_prevention() {
+        assert_eq!(
+            sanitize_search_query("  Daft Punk\n\tInstant\rCrush  ").unwrap(),
+            "Daft Punk Instant Crush"
+        );
+        let long = "a".repeat(SEARCH_QUERY_MAX_CHARS + 50);
+        let sanitized = sanitize_search_query(&long).unwrap();
+        assert_eq!(sanitized.chars().count(), SEARCH_QUERY_MAX_CHARS);
+        assert!(sanitize_search_query("  \n\t\r  ").is_err());
+        assert!(sanitize_search_query("\u{0000}").is_err());
+
+        let args = build_search_args("youtube", "--exec calc.exe --version", Some(10)).unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "--flat-playlist",
+                "--dump-json",
+                "--no-warnings",
+                "--",
+                "ytsearch10:--exec calc.exe --version"
+            ]
+        );
+        assert_eq!(args[3], "--");
+        assert!(!args[..3].iter().any(|arg| arg.contains("--exec")));
+        let soundcloud = build_search_args("soundcloud", "Daft Punk", Some(5)).unwrap();
+        assert_eq!(
+            soundcloud.last().map(String::as_str),
+            Some("scsearch5:Daft Punk")
+        );
+    }
+
+    #[test]
+    fn test_search_source_whitelist_and_limit_bounds() {
+        assert_eq!(normalize_search_source("YouTube").unwrap(), "youtube");
+        assert_eq!(
+            normalize_search_source(" SoundCloud ").unwrap(),
+            "soundcloud"
+        );
+        for invalid in ["spotify", "ytmusic", "youtube soundcloud", "", "ytsearch"] {
+            assert!(
+                normalize_search_source(invalid).is_err(),
+                "fuente inválida {invalid}"
+            );
+            assert!(build_search_args(invalid, "consulta", Some(10)).is_err());
+        }
+        assert_eq!(normalize_search_limit(None), 10);
+        assert_eq!(normalize_search_limit(Some(0)), 1);
+        assert_eq!(normalize_search_limit(Some(1)), 1);
+        assert_eq!(normalize_search_limit(Some(10)), 10);
+        assert_eq!(normalize_search_limit(Some(15)), 15);
+        assert_eq!(normalize_search_limit(Some(99)), 15);
+        assert_eq!(
+            build_search_args("youtube", "x", Some(0)).unwrap()[4],
+            "ytsearch1:x"
+        );
+        assert_eq!(
+            build_search_args("youtube", "x", Some(200)).unwrap()[4],
+            "ytsearch15:x"
+        );
+    }
+
+    #[test]
+    fn test_parse_ytdlp_flat_playlist_json_lines() {
+        let stdout = r#"{"id":"abc123","title":"Video Uno","uploader":"Canal","duration":123,"thumbnail":"https://i.ytimg.com/vi/abc123/hqdefault.jpg","webpage_url":"https://www.youtube.com/watch?v=abc123"}
+{"id":"httpbad","title":"HTTP","webpage_url":"http://www.youtube.com/watch?v=httpbad"}
+{"id":"evil","title":"Evil","webpage_url":"https://www.youtube.com.evil.example/watch?v=evil"}
+{"id":"sc1","title":"Track","channel":"Artista","duration":201.6,"thumbnails":[{"url":"https://i1.sndcdn.com/art.jpg"}],"url":"https://soundcloud.com/artista/track"}
+linea-invalida
+"#;
+        let youtube = parse_search_results(stdout, "youtube").unwrap();
+        assert_eq!(youtube.len(), 1);
+        assert_eq!(youtube[0].id, "abc123");
+        assert_eq!(youtube[0].title, "Video Uno");
+        assert_eq!(youtube[0].uploader, "Canal");
+        assert_eq!(youtube[0].duration_secs, Some(123));
+        assert_eq!(
+            youtube[0].thumbnail_url.as_deref(),
+            Some("https://i.ytimg.com/vi/abc123/hqdefault.jpg")
+        );
+        assert_eq!(
+            youtube[0].webpage_url,
+            "https://www.youtube.com/watch?v=abc123"
+        );
+        assert_eq!(youtube[0].source, "youtube");
+
+        let soundcloud = parse_search_results(stdout, "soundcloud").unwrap();
+        assert_eq!(soundcloud.len(), 1);
+        assert_eq!(soundcloud[0].id, "sc1");
+        assert_eq!(soundcloud[0].uploader, "Artista");
+        assert_eq!(soundcloud[0].duration_secs, Some(202));
+        assert_eq!(soundcloud[0].source, "soundcloud");
+        assert_eq!(
+            soundcloud[0].webpage_url,
+            "https://soundcloud.com/artista/track"
+        );
+        assert!(parse_search_results(stdout, "spotify").is_err());
     }
 
     #[test]

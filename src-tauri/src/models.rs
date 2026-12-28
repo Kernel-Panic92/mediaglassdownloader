@@ -153,6 +153,18 @@ pub struct DownloadTask {
     pub youtube_cookies_browser: Option<String>,
 }
 
+/// Resultado individual de búsqueda integrada (YouTube / SoundCloud).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SearchResultItem {
+    pub id: String,
+    pub title: String,
+    pub uploader: String,
+    pub duration_secs: Option<u64>,
+    pub thumbnail_url: Option<String>,
+    pub webpage_url: String,
+    pub source: String,
+}
+
 /// Evento "queue-updated": la cola completa tal como queda persistida.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct QueueUpdatedEvent {
