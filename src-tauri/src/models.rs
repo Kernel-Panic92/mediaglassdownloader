@@ -130,6 +130,21 @@ pub struct DownloadTask {
     /// Hash SHA-256 de la URL usado como nombre en la caché local de miniaturas.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thumbnail_cache_key: Option<String>,
+    /// Activa el Modo Audio (Solo audio) para esta tarea.
+    #[serde(default)]
+    pub audio_only: bool,
+    /// Formato de audio solicitado: mp3, m4a, opus o flac.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_format: Option<String>,
+    /// Calidad/bitrate de audio solicitado: best, 320, 192 o 128.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_quality: Option<String>,
+    /// Incrustar metadatos (título, artista, álbum, pista) al convertir audio.
+    #[serde(default = "default_true")]
+    pub embed_metadata: bool,
+    /// Incrustar carátula en el archivo de audio cuando haya miniatura.
+    #[serde(default = "default_true")]
+    pub embed_thumbnail: bool,
     /// Calidad seleccionada para YouTube: best, 1080, 720 o audio.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub youtube_quality: Option<String>,
@@ -311,6 +326,18 @@ pub struct AppConfig {
     /// Calidad predeterminada de YouTube: best, 1080, 720 o audio.
     #[serde(default = "default_youtube_quality")]
     pub default_youtube_quality: String,
+    /// Formato de audio predeterminado para Modo Audio: mp3, m4a, opus o flac.
+    #[serde(default = "default_audio_format")]
+    pub audio_format: String,
+    /// Calidad/bitrate de audio predeterminado: best, 320, 192 o 128.
+    #[serde(default = "default_audio_quality")]
+    pub audio_quality: String,
+    /// Incrustar metadatos en Modo Audio por defecto.
+    #[serde(default = "default_true")]
+    pub embed_metadata: bool,
+    /// Incrustar carátula en Modo Audio por defecto.
+    #[serde(default = "default_true")]
+    pub embed_thumbnail: bool,
     /// Iniciar MediaGlass con Windows (minimizado en la bandeja).
     #[serde(default)]
     pub start_with_windows: bool,
@@ -362,11 +389,56 @@ fn default_youtube_quality() -> String {
     "best".to_string()
 }
 
+pub fn default_audio_format() -> String {
+    "mp3".to_string()
+}
+
+pub fn default_audio_quality() -> String {
+    "best".to_string()
+}
+
+pub const AUDIO_FORMATS: &[&str] = &["mp3", "m4a", "opus", "flac"];
+pub const AUDIO_QUALITIES: &[&str] = &["best", "320", "192", "128"];
+
+/// Valida el formato de audio contra la lista blanca estricta.
+pub fn validate_audio_format(value: &str) -> Result<String, String> {
+    let normalized = value.trim().to_ascii_lowercase();
+    if AUDIO_FORMATS.contains(&normalized.as_str()) {
+        Ok(normalized)
+    } else {
+        Err(format!(
+            "Formato de audio no válido: '{value}'. Usa mp3, m4a, opus o flac."
+        ))
+    }
+}
+
+/// Valida la calidad/bitrate de audio contra la lista blanca estricta.
+pub fn validate_audio_quality(value: &str) -> Result<String, String> {
+    let normalized = match value.trim().to_ascii_lowercase().as_str() {
+        "best" => "best",
+        "320" | "320k" => "320",
+        "192" | "192k" => "192",
+        "128" | "128k" => "128",
+        _ => {
+            return Err(format!(
+                "Calidad de audio no válida: '{value}'. Usa best, 320, 192 o 128."
+            ))
+        }
+    };
+    if AUDIO_QUALITIES.contains(&normalized) {
+        Ok(normalized.to_string())
+    } else {
+        Err(format!(
+            "Calidad de audio no válida: '{value}'. Usa best, 320, 192 o 128."
+        ))
+    }
+}
+
 fn default_max_concurrent_downloads() -> u8 {
     2
 }
 
-fn default_true() -> bool {
+pub fn default_true() -> bool {
     true
 }
 
@@ -438,6 +510,10 @@ impl Default for AppConfig {
             clipboard_auto_enqueue: true,
             notifications_enabled: true,
             default_youtube_quality: default_youtube_quality(),
+            audio_format: default_audio_format(),
+            audio_quality: default_audio_quality(),
+            embed_metadata: true,
+            embed_thumbnail: true,
             start_with_windows: false,
             auto_check_updates: true,
             language: default_language(),
@@ -493,6 +569,34 @@ mod tests {
         assert_eq!(value["totalCount"], 5);
         assert!(value.get("speed_bps").is_none());
         assert!(value.get("eta_seconds").is_none());
+    }
+
+    #[test]
+    fn test_audio_format_and_quality_whitelist_validation() {
+        for format in ["mp3", "m4a", "opus", "flac"] {
+            assert_eq!(validate_audio_format(format).unwrap(), format);
+        }
+        for quality in ["best", "320", "192", "128"] {
+            assert_eq!(validate_audio_quality(quality).unwrap(), quality);
+        }
+        assert_eq!(validate_audio_quality("320K").unwrap(), "320");
+        for invalid in ["exe", "wav", "mp3 --exec", "mp3;calc", "", "../mp3"] {
+            assert!(
+                validate_audio_format(invalid).is_err(),
+                "formato inválido {invalid}"
+            );
+        }
+        for invalid in ["999", "64", "bestk", "320 --exec", "", "../../0"] {
+            assert!(
+                validate_audio_quality(invalid).is_err(),
+                "calidad inválida {invalid}"
+            );
+        }
+        let config = AppConfig::default();
+        assert_eq!(config.audio_format, "mp3");
+        assert_eq!(config.audio_quality, "best");
+        assert!(config.embed_metadata);
+        assert!(config.embed_thumbnail);
     }
 
     #[test]

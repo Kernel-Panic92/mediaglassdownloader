@@ -38,6 +38,21 @@ pub struct LinkPackage {
     /// Hash SHA-256 de la URL de la miniatura usada por la caché local.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thumbnail_cache_key: Option<String>,
+    /// Modo Audio activo para las tareas del paquete.
+    #[serde(default)]
+    pub audio_only: bool,
+    /// Formato de audio del paquete: mp3, m4a, opus o flac.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_format: Option<String>,
+    /// Calidad/bitrate de audio del paquete: best, 320, 192 o 128.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_quality: Option<String>,
+    /// Incrustar metadatos en Modo Audio.
+    #[serde(default = "crate::models::default_true")]
+    pub embed_metadata: bool,
+    /// Incrustar carátula en Modo Audio.
+    #[serde(default = "crate::models::default_true")]
+    pub embed_thumbnail: bool,
     pub created_at: u64,
 }
 
@@ -47,11 +62,15 @@ fn rebase_path(path: &str, old_base: &Path, new_base: &Path) -> Option<String> {
     Some(new_base.join(relative).to_string_lossy().into_owned())
 }
 
-fn extension_for_quality(quality: &str) -> &'static str {
-    if quality == "audio" {
-        "m4a"
-    } else {
-        "mp4"
+fn replace_task_extension(task: &mut DownloadTask, new_ext: &str) {
+    if let Some((stem, old_ext)) = task.file_name.rsplit_once('.') {
+        if !old_ext.eq_ignore_ascii_case(new_ext) {
+            let new_name = format!("{stem}.{new_ext}");
+            if let Some(parent) = Path::new(&task.dest_path).parent() {
+                task.dest_path = parent.join(&new_name).to_string_lossy().into_owned();
+            }
+            task.file_name = new_name;
+        }
     }
 }
 
@@ -84,6 +103,19 @@ impl LinkPackage {
                     .as_deref()
                     .map(crate::core::thumbnails::cache_key_for_url)
             });
+        let audio_only = tasks
+            .iter()
+            .any(|task| task.audio_only || task.youtube_quality.as_deref() == Some("audio"));
+        let audio_format = tasks.iter().find_map(|task| task.audio_format.clone());
+        let audio_quality = tasks.iter().find_map(|task| task.audio_quality.clone());
+        let embed_metadata = tasks
+            .first()
+            .map(|task| task.embed_metadata)
+            .unwrap_or(true);
+        let embed_thumbnail = tasks
+            .first()
+            .map(|task| task.embed_thumbnail)
+            .unwrap_or(true);
         let mut package = Self {
             id: Uuid::new_v4().to_string(),
             source_url,
@@ -94,6 +126,11 @@ impl LinkPackage {
             tasks,
             thumbnail_url,
             thumbnail_cache_key,
+            audio_only,
+            audio_format,
+            audio_quality,
+            embed_metadata,
+            embed_thumbnail,
             created_at: now_unix_secs(),
         };
         let package_title = package.title.clone();
@@ -156,7 +193,8 @@ impl LinkPackage {
             "best" => "best",
             "1080" | "1080p" => "1080",
             "720" | "720p" => "720",
-            "audio" | "m4a" | "mp3" => "audio",
+            "audio" | "solo audio" => "audio",
+            "m4a" | "mp3" | "opus" | "flac" => "audio",
             _ => {
                 return Err(format!(
                     "Calidad no válida: '{quality}'. Usa best, 1080, 720 o audio."
@@ -166,23 +204,134 @@ impl LinkPackage {
         if self.quality.is_none() {
             return Ok(());
         }
-        self.quality = Some(normalized.to_string());
-        let new_ext = extension_for_quality(normalized);
-        for task in self.tasks.iter_mut() {
-            task.youtube_quality = Some(normalized.to_string());
-            if let Some((stem, old_ext)) = task.file_name.rsplit_once('.') {
-                if !old_ext.eq_ignore_ascii_case(new_ext) {
-                    let new_name = format!("{stem}.{new_ext}");
-                    if let Some(parent) = Path::new(&task.dest_path).parent() {
-                        task.dest_path = parent.join(&new_name).to_string_lossy().into_owned();
-                    }
-                    task.file_name = new_name;
-                }
+        if normalized == "audio" {
+            let input_format = matches!(
+                quality.trim().to_ascii_lowercase().as_str(),
+                "mp3" | "m4a" | "opus" | "flac"
+            )
+            .then(|| quality.trim().to_ascii_lowercase());
+            if let Some(format) = input_format {
+                self.audio_format = Some(format);
+            }
+            let format = self
+                .audio_format
+                .clone()
+                .or_else(|| self.tasks.iter().find_map(|task| task.audio_format.clone()))
+                .unwrap_or_else(|| "m4a".to_string());
+            let format = crate::models::validate_audio_format(&format)?;
+            let audio_quality = self
+                .audio_quality
+                .clone()
+                .or_else(|| {
+                    self.tasks
+                        .iter()
+                        .find_map(|task| task.audio_quality.clone())
+                })
+                .unwrap_or_else(|| "best".to_string());
+            let audio_quality = crate::models::validate_audio_quality(&audio_quality)?;
+            self.quality = Some("audio".to_string());
+            self.audio_only = true;
+            self.audio_format = Some(format.clone());
+            self.audio_quality = Some(audio_quality.clone());
+            for task in self.tasks.iter_mut() {
+                task.youtube_quality = Some("audio".to_string());
+                task.audio_only = true;
+                task.audio_format = Some(format.clone());
+                task.audio_quality = Some(audio_quality.clone());
+                task.embed_metadata = self.embed_metadata;
+                task.embed_thumbnail = self.embed_thumbnail;
+                replace_task_extension(task, &format);
+            }
+        } else {
+            self.quality = Some(normalized.to_string());
+            self.audio_only = false;
+            for task in self.tasks.iter_mut() {
+                task.youtube_quality = Some(normalized.to_string());
+                task.audio_only = false;
+                task.audio_format = None;
+                task.audio_quality = None;
+                replace_task_extension(task, "mp4");
             }
         }
         Ok(())
     }
 
+    /// Actualiza opciones específicas de Modo Audio del paquete y sus tareas.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_audio_options(
+        &mut self,
+        audio_only: Option<bool>,
+        audio_format: Option<&str>,
+        audio_quality: Option<&str>,
+        embed_metadata: Option<bool>,
+        embed_thumbnail: Option<bool>,
+    ) -> Result<(), String> {
+        let normalized_format = audio_format
+            .map(crate::models::validate_audio_format)
+            .transpose()?;
+        let normalized_quality = audio_quality
+            .map(crate::models::validate_audio_quality)
+            .transpose()?;
+        if let Some(value) = embed_metadata {
+            self.embed_metadata = value;
+        }
+        if let Some(value) = embed_thumbnail {
+            self.embed_thumbnail = value;
+        }
+        if let Some(value) = audio_only {
+            self.audio_only = value;
+            if value {
+                self.quality = Some("audio".to_string());
+            } else if self.quality.as_deref() == Some("audio") {
+                self.quality = Some("best".to_string());
+            }
+        }
+        if let Some(format) = normalized_format {
+            self.audio_format = Some(format);
+        }
+        if let Some(quality) = normalized_quality {
+            self.audio_quality = Some(quality);
+        }
+        if self.audio_only {
+            let mut format = self
+                .audio_format
+                .clone()
+                .or_else(|| self.tasks.iter().find_map(|task| task.audio_format.clone()))
+                .unwrap_or_else(|| "m4a".to_string());
+            format = crate::models::validate_audio_format(&format)?;
+            let mut audio_quality = self
+                .audio_quality
+                .clone()
+                .or_else(|| {
+                    self.tasks
+                        .iter()
+                        .find_map(|task| task.audio_quality.clone())
+                })
+                .unwrap_or_else(|| "best".to_string());
+            audio_quality = crate::models::validate_audio_quality(&audio_quality)?;
+            self.audio_format = Some(format.clone());
+            self.audio_quality = Some(audio_quality.clone());
+            for task in self.tasks.iter_mut() {
+                task.youtube_quality = Some("audio".to_string());
+                task.audio_only = true;
+                task.audio_format = Some(format.clone());
+                task.audio_quality = Some(audio_quality.clone());
+                task.embed_metadata = self.embed_metadata;
+                task.embed_thumbnail = self.embed_thumbnail;
+                replace_task_extension(task, &format);
+            }
+        } else {
+            for task in self.tasks.iter_mut() {
+                task.audio_only = false;
+                task.audio_format = None;
+                task.audio_quality = None;
+                if self.quality.is_some() {
+                    task.youtube_quality = self.quality.clone();
+                }
+            }
+        }
+        Ok(())
+    }
     pub fn remove_task(&mut self, task_id: &str) -> bool {
         self.tasks.retain(|task| task.id != task_id);
         self.tasks.is_empty()
@@ -262,12 +411,18 @@ impl LinkGrabberManager {
         Ok(packages.clone())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn update_package(
         &self,
         package_id: &str,
         title: Option<&str>,
         dest_dir: Option<&str>,
         quality: Option<&str>,
+        audio_only: Option<bool>,
+        audio_format: Option<&str>,
+        audio_quality: Option<&str>,
+        embed_metadata: Option<bool>,
+        embed_thumbnail: Option<bool>,
     ) -> Result<Vec<LinkPackage>, String> {
         let mut packages = self.packages.lock().await;
         let package = packages
@@ -282,6 +437,20 @@ impl LinkGrabberManager {
         }
         if let Some(quality) = quality {
             package.set_quality(quality)?;
+        }
+        if audio_only.is_some()
+            || audio_format.is_some()
+            || audio_quality.is_some()
+            || embed_metadata.is_some()
+            || embed_thumbnail.is_some()
+        {
+            package.set_audio_options(
+                audio_only,
+                audio_format,
+                audio_quality,
+                embed_metadata,
+                embed_thumbnail,
+            )?;
         }
         self.store.save(&packages)?;
         Ok(packages.clone())
@@ -375,6 +544,11 @@ mod tests {
             post_process: None,
             thumbnail_url: None,
             thumbnail_cache_key: None,
+            audio_only: false,
+            audio_format: None,
+            audio_quality: None,
+            embed_metadata: true,
+            embed_thumbnail: true,
             youtube_quality: Some("best".to_string()),
             youtube_cookies_browser: None,
         }
@@ -423,7 +597,17 @@ mod tests {
         let id = package.id.clone();
         manager.add_package(package).await.unwrap();
         let packages = manager
-            .update_package(&id, Some("Nuevo nombre"), Some("D:/Media"), Some("audio"))
+            .update_package(
+                &id,
+                Some("Nuevo nombre"),
+                Some("D:/Media"),
+                Some("audio"),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
             .await
             .unwrap();
         let updated = &packages[0];

@@ -477,6 +477,11 @@ fn build_tasks_for_illust(illust: &Illust, dest_dir: &Path) -> Vec<DownloadTask>
                 post_process: None,
                 thumbnail_url: thumbnail_url.clone(),
                 thumbnail_cache_key: thumbnail_cache_key.clone(),
+                audio_only: false,
+                audio_format: None,
+                audio_quality: None,
+                embed_metadata: true,
+                embed_thumbnail: true,
                 youtube_quality: None,
 
                 youtube_cookies_browser: None,
@@ -536,6 +541,11 @@ fn build_ugoira_task(
         }),
         thumbnail_url,
         thumbnail_cache_key,
+        audio_only: false,
+        audio_format: None,
+        audio_quality: None,
+        embed_metadata: true,
+        embed_thumbnail: true,
         youtube_quality: None,
 
         youtube_cookies_browser: None,

@@ -158,6 +158,11 @@ fn build_host_task(
         post_process: None,
         thumbnail_url: None,
         thumbnail_cache_key: None,
+        audio_only: false,
+        audio_format: None,
+        audio_quality: None,
+        embed_metadata: true,
+        embed_thumbnail: true,
         youtube_quality: None,
         youtube_cookies_browser: None,
     }

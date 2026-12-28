@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod core;
+mod ffmpeg;
 mod models;
 mod providers;
 
@@ -33,16 +34,18 @@ use crate::core::queue::{ConfigStore, QueueControl, QueueManager, QueueStore};
 use crate::core::secrets::default_secret_store;
 use crate::core::thumbnails::ThumbnailCache;
 use crate::models::{
-    normalize_window_size, now_unix_secs, AppConfig, ClipboardAutoEnqueueEvent, ClipboardUrlEvent,
-    DownloadTask, TaskStatus, WindowVisibilityEvent, XSession, EVENT_CLIPBOARD_URL_DETECTED,
-    EVENT_CONFIG_UPDATED, EVENT_QUEUE_CONTROL_UPDATED, EVENT_WINDOW_VISIBILITY_CHANGED,
+    default_audio_format, default_audio_quality, normalize_window_size, now_unix_secs,
+    validate_audio_format, validate_audio_quality, AppConfig, ClipboardAutoEnqueueEvent,
+    ClipboardUrlEvent, DownloadTask, TaskStatus, WindowVisibilityEvent, XSession,
+    EVENT_CLIPBOARD_URL_DETECTED, EVENT_CONFIG_UPDATED, EVENT_QUEUE_CONTROL_UPDATED,
+    EVENT_WINDOW_VISIBILITY_CHANGED,
 };
 use crate::providers::pixiv::{
     build_login_url, exchange_code_for_refresh_token, extract_auth_code, generate_pkce_pair,
 };
 use crate::providers::ytdlp::{
-    is_ytdlp_platform, normalize_cookie_browser, update_yt_dlp as update_yt_dlp_binary,
-    yt_dlp_version as youtube_yt_dlp_version,
+    is_open_audio_platform_url, is_ytdlp_platform, normalize_cookie_browser,
+    update_yt_dlp as update_yt_dlp_binary, yt_dlp_version as youtube_yt_dlp_version,
 };
 use crate::providers::{organize_tasks_by_platform, ProviderRegistry, ResolveContext};
 
@@ -268,6 +271,10 @@ fn normalize_loaded_config(config: &mut AppConfig) {
         normalize_cookie_browser(config.youtube_cookies_browser.as_deref()).unwrap_or_default();
     config.default_youtube_quality =
         normalize_default_youtube_quality(&config.default_youtube_quality);
+    config.audio_format =
+        validate_audio_format(&config.audio_format).unwrap_or_else(|_| default_audio_format());
+    config.audio_quality =
+        validate_audio_quality(&config.audio_quality).unwrap_or_else(|_| default_audio_quality());
     let (window_width, window_height) =
         normalize_window_size(config.window_width, config.window_height);
     config.window_width = window_width;
@@ -977,7 +984,14 @@ fn start_clipboard_monitor(app: AppHandle) {
                 tauri::async_runtime::spawn(async move {
                     let result = {
                         let state = task_app.state::<AppState>();
-                        capture_url_to_linkgrabber(&task_app, state.inner(), &task_url, None).await
+                        capture_url_to_linkgrabber(
+                            &task_app,
+                            state.inner(),
+                            &task_url,
+                            None,
+                            AudioRequestOptions::default(),
+                        )
+                        .await
                     };
                     match result {
                         Ok(package) => {
@@ -1233,6 +1247,10 @@ struct PublicConfig {
     clipboard_auto_enqueue: bool,
     notifications_enabled: bool,
     default_youtube_quality: String,
+    audio_format: String,
+    audio_quality: String,
+    embed_metadata: bool,
+    embed_thumbnail: bool,
     youtube_cookies_browser: Option<String>,
     start_with_windows: bool,
     auto_check_updates: bool,
@@ -1258,6 +1276,12 @@ impl PublicConfig {
             default_youtube_quality: normalize_default_youtube_quality(
                 &config.default_youtube_quality,
             ),
+            audio_format: validate_audio_format(&config.audio_format)
+                .unwrap_or_else(|_| default_audio_format()),
+            audio_quality: validate_audio_quality(&config.audio_quality)
+                .unwrap_or_else(|_| default_audio_quality()),
+            embed_metadata: config.embed_metadata,
+            embed_thumbnail: config.embed_thumbnail,
             youtube_cookies_browser: config.youtube_cookies_browser.clone(),
             start_with_windows: config.start_with_windows,
             auto_check_updates: config.auto_check_updates,
@@ -1378,6 +1402,10 @@ async fn save_config(
     auto_check_updates: Option<bool>,
     language: Option<String>,
     default_youtube_quality: Option<String>,
+    audio_format: Option<String>,
+    audio_quality: Option<String>,
+    embed_metadata: Option<bool>,
+    embed_thumbnail: Option<bool>,
     start_with_windows: Option<bool>,
 ) -> Result<PublicConfig, String> {
     let dir = download_dir.trim();
@@ -1439,6 +1467,18 @@ async fn save_config(
     }
     if let Some(value) = default_youtube_quality {
         updated.default_youtube_quality = normalize_default_youtube_quality(&value);
+    }
+    if let Some(value) = audio_format {
+        updated.audio_format = validate_audio_format(&value)?;
+    }
+    if let Some(value) = audio_quality {
+        updated.audio_quality = validate_audio_quality(&value)?;
+    }
+    if let Some(value) = embed_metadata {
+        updated.embed_metadata = value;
+    }
+    if let Some(value) = embed_thumbnail {
+        updated.embed_thumbnail = value;
     }
     if let Some(value) = start_with_windows {
         apply_start_with_windows(value)?;
@@ -1504,11 +1544,20 @@ struct BulkEnqueueResult {
     failed: usize,
 }
 
+#[derive(Debug, Clone, Default)]
+struct AudioRequestOptions {
+    audio_format: Option<String>,
+    audio_quality: Option<String>,
+    embed_metadata: Option<bool>,
+    embed_thumbnail: Option<bool>,
+}
+
 async fn resolve_url_tasks(
     app: &AppHandle,
     state: &AppState,
     url: &str,
     quality: Option<String>,
+    audio_options: AudioRequestOptions,
 ) -> Result<(AppConfig, String, Vec<DownloadTask>), String> {
     let config_snapshot = state.config.lock().await.clone();
     let download_dir = config_snapshot.download_dir.clone();
@@ -1518,13 +1567,44 @@ async fn resolve_url_tasks(
         return Err("Selecciona una carpeta de destino en Configuración.".to_string());
     }
 
-    let youtube_quality = quality.unwrap_or_else(|| {
-        normalize_default_youtube_quality(&config_snapshot.default_youtube_quality)
-    });
+    let youtube_quality = match quality.as_deref() {
+        Some(value) => normalize_default_youtube_quality(value),
+        None if is_open_audio_platform_url(url) => "audio".to_string(),
+        None => normalize_default_youtube_quality(&config_snapshot.default_youtube_quality),
+    };
+    let audio_only = youtube_quality == "audio";
+    let (audio_format, audio_quality, embed_metadata, embed_thumbnail) = if audio_only {
+        let format = match audio_options.audio_format.as_deref() {
+            Some(value) => validate_audio_format(value)?,
+            None => validate_audio_format(&config_snapshot.audio_format)
+                .unwrap_or_else(|_| default_audio_format()),
+        };
+        let audio_quality = match audio_options.audio_quality.as_deref() {
+            Some(value) => validate_audio_quality(value)?,
+            None => validate_audio_quality(&config_snapshot.audio_quality)
+                .unwrap_or_else(|_| default_audio_quality()),
+        };
+        (
+            Some(format),
+            Some(audio_quality),
+            audio_options
+                .embed_metadata
+                .unwrap_or(config_snapshot.embed_metadata),
+            audio_options
+                .embed_thumbnail
+                .unwrap_or(config_snapshot.embed_thumbnail),
+        )
+    } else {
+        (None, None, false, false)
+    };
     let context = ResolveContext {
         app: app.clone(),
         youtube_quality: Some(youtube_quality),
         youtube_cookies_browser: config_snapshot.youtube_cookies_browser.clone(),
+        audio_format,
+        audio_quality,
+        embed_metadata,
+        embed_thumbnail,
     };
     let mut tasks = match state
         .registry
@@ -1565,6 +1645,7 @@ async fn enqueue_url_internal(
     state: &AppState,
     url: &str,
     quality: Option<String>,
+    audio_options: AudioRequestOptions,
 ) -> Result<usize, String> {
     let url = url.trim().to_string();
     if url.is_empty() {
@@ -1574,7 +1655,7 @@ async fn enqueue_url_internal(
         );
     }
     let (config_snapshot, _download_dir, tasks) =
-        resolve_url_tasks(app, state, &url, quality).await?;
+        resolve_url_tasks(app, state, &url, quality, audio_options).await?;
     let provider = tasks[0].provider.clone();
     let added = match state.queue.add_tasks(tasks).await {
         Ok(added) => added,
@@ -1633,6 +1714,7 @@ async fn capture_url_to_linkgrabber(
     state: &AppState,
     url: &str,
     quality: Option<String>,
+    audio_options: AudioRequestOptions,
 ) -> Result<LinkPackage, String> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
@@ -1640,17 +1722,21 @@ async fn capture_url_to_linkgrabber(
     }
     let requested_quality = quality.clone();
     let (config_snapshot, download_dir, tasks) =
-        resolve_url_tasks(app, state, trimmed, quality).await?;
+        resolve_url_tasks(app, state, trimmed, quality, audio_options).await?;
     let platform = tasks[0].provider.clone();
     let quality_value = if is_ytdlp_platform(&platform) {
-        Some(
+        let resolved_quality = tasks
+            .first()
+            .and_then(|task| task.youtube_quality.as_deref())
+            .map(normalize_default_youtube_quality);
+        Some(resolved_quality.unwrap_or_else(|| {
             requested_quality
                 .as_deref()
                 .map(normalize_default_youtube_quality)
                 .unwrap_or_else(|| {
                     normalize_default_youtube_quality(&config_snapshot.default_youtube_quality)
-                }),
-        )
+                })
+        }))
     } else {
         None
     };
@@ -1686,20 +1772,39 @@ async fn capture_url_to_linkgrabber(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn capture_urls(
     app: AppHandle,
     state: State<'_, AppState>,
     text: String,
     quality: Option<String>,
+    audio_format: Option<String>,
+    audio_quality: Option<String>,
+    embed_metadata: Option<bool>,
+    embed_thumbnail: Option<bool>,
 ) -> Result<BulkCaptureResult, String> {
     let urls = parse_bulk_urls(&text);
     if urls.is_empty() {
         return Err("No hay enlaces HTTP/HTTPS válidos en el texto.".to_string());
     }
+    let audio_options = AudioRequestOptions {
+        audio_format,
+        audio_quality,
+        embed_metadata,
+        embed_thumbnail,
+    };
     let mut packages = 0usize;
     let mut failed = 0usize;
     for url in urls {
-        match capture_url_to_linkgrabber(&app, state.inner(), &url, quality.clone()).await {
+        match capture_url_to_linkgrabber(
+            &app,
+            state.inner(),
+            &url,
+            quality.clone(),
+            audio_options.clone(),
+        )
+        .await
+        {
             Ok(_) => packages += 1,
             Err(error) => {
                 failed += 1;
@@ -1716,6 +1821,7 @@ async fn capture_urls(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn update_linkgrabber_package(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1723,6 +1829,11 @@ async fn update_linkgrabber_package(
     title: Option<String>,
     dest_dir: Option<String>,
     quality: Option<String>,
+    audio_only: Option<bool>,
+    audio_format: Option<String>,
+    audio_quality: Option<String>,
+    embed_metadata: Option<bool>,
+    embed_thumbnail: Option<bool>,
 ) -> Result<Vec<LinkPackage>, String> {
     if let Some(directory) = dest_dir.as_deref().map(str::trim) {
         if directory.is_empty() {
@@ -1746,6 +1857,11 @@ async fn update_linkgrabber_package(
             title.as_deref(),
             dest_dir.as_deref().map(str::trim),
             quality.as_deref(),
+            audio_only,
+            audio_format.as_deref(),
+            audio_quality.as_deref(),
+            embed_metadata,
+            embed_thumbnail,
         )
         .await?;
     emit_linkgrabber_updated(&app, &packages);
@@ -1870,31 +1986,61 @@ async fn start_all_linkgrabber(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn enqueue_url(
     app: AppHandle,
     state: State<'_, AppState>,
     url: String,
     quality: Option<String>,
+    audio_format: Option<String>,
+    audio_quality: Option<String>,
+    embed_metadata: Option<bool>,
+    embed_thumbnail: Option<bool>,
 ) -> Result<usize, String> {
-    enqueue_url_internal(&app, state.inner(), &url, quality).await
+    let audio_options = AudioRequestOptions {
+        audio_format,
+        audio_quality,
+        embed_metadata,
+        embed_thumbnail,
+    };
+    enqueue_url_internal(&app, state.inner(), &url, quality, audio_options).await
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn enqueue_urls(
     app: AppHandle,
     state: State<'_, AppState>,
     text: String,
     quality: Option<String>,
+    audio_format: Option<String>,
+    audio_quality: Option<String>,
+    embed_metadata: Option<bool>,
+    embed_thumbnail: Option<bool>,
 ) -> Result<BulkEnqueueResult, String> {
     let urls = parse_bulk_urls(&text);
     if urls.is_empty() {
         return Err("No hay enlaces HTTP/HTTPS válidos en el texto.".to_string());
     }
+    let audio_options = AudioRequestOptions {
+        audio_format,
+        audio_quality,
+        embed_metadata,
+        embed_thumbnail,
+    };
     let mut added = 0usize;
     let mut urls_added = 0usize;
     let mut failed = 0usize;
     for url in urls {
-        match enqueue_url_internal(&app, state.inner(), &url, quality.clone()).await {
+        match enqueue_url_internal(
+            &app,
+            state.inner(),
+            &url,
+            quality.clone(),
+            audio_options.clone(),
+        )
+        .await
+        {
             Ok(count) if count > 0 => {
                 added += count;
                 urls_added += 1;
@@ -2682,6 +2828,10 @@ async fn save_preferences(
     auto_check_updates: Option<bool>,
     language: Option<String>,
     default_youtube_quality: Option<String>,
+    audio_format: Option<String>,
+    audio_quality: Option<String>,
+    embed_metadata: Option<bool>,
+    embed_thumbnail: Option<bool>,
     start_with_windows: Option<bool>,
 ) -> Result<PublicConfig, String> {
     let mut config = state.config.lock().await;
@@ -2715,6 +2865,18 @@ async fn save_preferences(
     }
     if let Some(value) = default_youtube_quality {
         updated.default_youtube_quality = normalize_default_youtube_quality(&value);
+    }
+    if let Some(value) = audio_format {
+        updated.audio_format = validate_audio_format(&value)?;
+    }
+    if let Some(value) = audio_quality {
+        updated.audio_quality = validate_audio_quality(&value)?;
+    }
+    if let Some(value) = embed_metadata {
+        updated.embed_metadata = value;
+    }
+    if let Some(value) = embed_thumbnail {
+        updated.embed_thumbnail = value;
     }
     if let Some(value) = start_with_windows {
         apply_start_with_windows(value)?;
@@ -2797,6 +2959,18 @@ async fn update_yt_dlp(app: AppHandle) -> Result<String, String> {
             Err(error)
         }
     }
+}
+
+#[tauri::command]
+fn validate_audio_config(audio_format: String, audio_quality: String) -> Result<(), String> {
+    validate_audio_format(&audio_format)?;
+    validate_audio_quality(&audio_quality)?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_ffmpeg_status(app: AppHandle) -> Result<Option<String>, String> {
+    crate::ffmpeg::ffmpeg_version(&app).await
 }
 
 #[tauri::command]
@@ -3407,6 +3581,8 @@ fn main() {
             set_youtube_cookies_browser,
             update_yt_dlp,
             get_yt_dlp_version,
+            validate_audio_config,
+            get_ffmpeg_status,
             get_thumbnail_data,
             clear_thumbnail_cache,
             open_pixiv_login_in_browser,

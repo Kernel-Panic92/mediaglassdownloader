@@ -112,6 +112,10 @@ pub struct ResolveContext {
     pub app: AppHandle,
     pub youtube_quality: Option<String>,
     pub youtube_cookies_browser: Option<String>,
+    pub audio_format: Option<String>,
+    pub audio_quality: Option<String>,
+    pub embed_metadata: bool,
+    pub embed_thumbnail: bool,
 }
 
 /// Contrato común para todos los proveedores de contenido.
@@ -494,6 +498,11 @@ mod tests {
             post_process: None,
             thumbnail_url: None,
             thumbnail_cache_key: None,
+            audio_only: false,
+            audio_format: None,
+            audio_quality: None,
+            embed_metadata: true,
+            embed_thumbnail: true,
             youtube_quality: None,
             youtube_cookies_browser: None,
         }
