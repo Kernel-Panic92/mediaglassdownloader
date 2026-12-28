@@ -31,6 +31,7 @@ use crate::core::downloader::{
 use crate::core::linkgrabber::{LinkGrabberManager, LinkGrabberStore, LinkPackage};
 use crate::core::queue::{ConfigStore, QueueControl, QueueManager, QueueStore};
 use crate::core::secrets::default_secret_store;
+use crate::core::thumbnails::ThumbnailCache;
 use crate::models::{
     normalize_window_size, now_unix_secs, AppConfig, ClipboardAutoEnqueueEvent, ClipboardUrlEvent,
     DownloadTask, TaskStatus, WindowVisibilityEvent, XSession, EVENT_CLIPBOARD_URL_DETECTED,
@@ -2799,6 +2800,18 @@ async fn update_yt_dlp(app: AppHandle) -> Result<String, String> {
 }
 
 #[tauri::command]
+async fn get_thumbnail_data(url: String) -> Result<Option<String>, String> {
+    let cache = ThumbnailCache::default_cache();
+    Ok(cache.get_or_fetch_data_uri(url.trim()).await)
+}
+
+#[tauri::command]
+async fn clear_thumbnail_cache() -> Result<usize, String> {
+    let cache = ThumbnailCache::default_cache();
+    cache.clear()
+}
+
+#[tauri::command]
 async fn get_yt_dlp_version(app: AppHandle) -> Result<Option<String>, String> {
     youtube_yt_dlp_version(&app).await
 }
@@ -3394,6 +3407,8 @@ fn main() {
             set_youtube_cookies_browser,
             update_yt_dlp,
             get_yt_dlp_version,
+            get_thumbnail_data,
+            clear_thumbnail_cache,
             open_pixiv_login_in_browser,
             check_for_updates,
             check_live_update,

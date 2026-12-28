@@ -1972,6 +1972,8 @@ mod tests {
             group_title: "Grupo de prueba".to_string(),
             group_dir: "C:/Descargas".to_string(),
             post_process,
+            thumbnail_url: None,
+            thumbnail_cache_key: None,
             youtube_quality: None,
 
             youtube_cookies_browser: None,

@@ -309,6 +309,7 @@
       "browse-btn",
       "browse-label",
       "open-downloads-folder-btn",
+      "clear-thumbnail-cache-btn",
       "save-config-btn",
       "save-config-label",
       "forget-token-btn",
@@ -336,6 +337,7 @@
       "toast-stack",
       "group-template",
       "task-template",
+      "thumb-fallback-template",
       "log-template",
       "theme-label",
       "theme-toggle",
@@ -878,6 +880,9 @@
       });
     }
     els.openDownloadsFolderBtn.addEventListener("click", handleOpenDownloadsFolder);
+    if (els.clearThumbnailCacheBtn) {
+      els.clearThumbnailCacheBtn.addEventListener("click", handleClearThumbnailCache);
+    }
     els.saveTokenBtn.addEventListener("click", handleSavePixivToken);
     els.forgetTokenBtn.addEventListener("click", handleForgetToken);
     els.accountsPixivBrowserBtn.addEventListener("click", handlePixivBrowserLogin);
@@ -1927,6 +1932,138 @@
     return element;
   }
 
+  const thumbnailLoadState = new WeakMap();
+
+  function isValidThumbnailDataUri(value) {
+    return (
+      typeof value === "string" &&
+      /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/.test(value.trim())
+    );
+  }
+
+  function releaseThumbnail(thumbEl) {
+    if (!thumbEl) {
+      return;
+    }
+    const state = thumbnailLoadState.get(thumbEl);
+    if (state) {
+      state.controller.abort();
+      thumbnailLoadState.delete(thumbEl);
+    }
+    thumbEl.hidden = true;
+    thumbEl.removeAttribute("src");
+    thumbEl.classList.remove("is-loaded");
+    const container = thumbEl.parentElement;
+    if (container) {
+      container.classList.remove("has-thumb");
+    }
+    delete thumbEl.dataset.thumbUrl;
+    delete thumbEl.dataset.thumbState;
+  }
+
+  function releaseThumbnailsIn(container) {
+    if (!container) {
+      return;
+    }
+    for (const thumb of container.querySelectorAll(".item-thumb")) {
+      releaseThumbnail(thumb);
+    }
+  }
+
+  async function loadThumbnailData(thumbEl, url) {
+    const controller = new AbortController();
+    thumbnailLoadState.set(thumbEl, { controller, url });
+    try {
+      const dataUri = await invoke("get_thumbnail_data", { url });
+      if (thumbnailLoadState.get(thumbEl)?.controller !== controller) {
+        return;
+      }
+      if (!isValidThumbnailDataUri(dataUri)) {
+        thumbnailLoadState.delete(thumbEl);
+        thumbEl.dataset.thumbState = "failed";
+        return;
+      }
+      const container = thumbEl.parentElement;
+      thumbEl.addEventListener(
+        "load",
+        () => {
+          if (thumbnailLoadState.get(thumbEl)?.controller !== controller) {
+            return;
+          }
+          thumbEl.dataset.thumbState = "loaded";
+          thumbEl.hidden = false;
+          thumbEl.classList.add("is-loaded");
+          if (container) {
+            container.classList.add("has-thumb");
+          }
+        },
+        { once: true, signal: controller.signal }
+      );
+      thumbEl.addEventListener(
+        "error",
+        () => {
+          if (thumbnailLoadState.get(thumbEl)?.controller !== controller) {
+            return;
+          }
+          releaseThumbnail(thumbEl);
+          thumbEl.dataset.thumbUrl = url;
+          thumbEl.dataset.thumbState = "failed";
+        },
+        { once: true, signal: controller.signal }
+      );
+      thumbEl.hidden = false;
+      thumbEl.src = dataUri.trim();
+    } catch (_error) {
+      if (thumbnailLoadState.get(thumbEl)?.controller === controller) {
+        thumbnailLoadState.delete(thumbEl);
+        thumbEl.dataset.thumbState = "failed";
+      }
+    }
+  }
+
+  function applyThumbnail(thumbEl, rawUrl) {
+    if (!thumbEl) {
+      return;
+    }
+    const url =
+      typeof rawUrl === "string" && /^https:\/\//i.test(rawUrl.trim())
+        ? rawUrl.trim()
+        : "";
+    if (!url) {
+      if (thumbEl.dataset.thumbUrl || thumbEl.getAttribute("src")) {
+        releaseThumbnail(thumbEl);
+      }
+      return;
+    }
+    if (
+      thumbEl.dataset.thumbUrl === url &&
+      ["loading", "loaded", "failed"].includes(thumbEl.dataset.thumbState || "")
+    ) {
+      return;
+    }
+    releaseThumbnail(thumbEl);
+    thumbEl.dataset.thumbUrl = url;
+    thumbEl.dataset.thumbState = "loading";
+    void loadThumbnailData(thumbEl, url);
+  }
+
+  async function handleClearThumbnailCache() {
+    const button = els.clearThumbnailCacheBtn;
+    if (!button || button.disabled) {
+      return;
+    }
+    button.disabled = true;
+    try {
+      const removed = await invoke("clear_thumbnail_cache");
+      const count = Number(removed) || 0;
+      showToast(t("toast.thumbnailCacheCleared", { count }), "success");
+    } catch (error) {
+      showToast(normalizeError(error), "error");
+    } finally {
+      button.disabled = false;
+    }
+  }
+
   function applyLinkGrabberPackages(packages) {
     state.linkPackages = Array.isArray(packages)
       ? packages.filter((item) => item && typeof item.id === "string")
@@ -2132,6 +2269,17 @@
     card.dataset.packageId = pkg.id;
 
     const head = makeElement("div", "grabber-package-head");
+    const thumbWrap = makeElement("div", "grabber-package-thumb task-icon");
+    if (els.thumbFallbackTemplate && els.thumbFallbackTemplate.content) {
+      thumbWrap.appendChild(els.thumbFallbackTemplate.content.cloneNode(true));
+    }
+    const thumbImg = makeElement("img", "item-thumb grabber-thumb");
+    thumbImg.alt = "";
+    thumbImg.loading = "lazy";
+    thumbImg.decoding = "async";
+    thumbImg.hidden = true;
+    thumbWrap.appendChild(thumbImg);
+    head.appendChild(thumbWrap);
     head.appendChild(
       makeElement("span", "provider-badge " + providerClass(pkg.platform), pkg.platform || "yt-dlp")
     );
@@ -2284,6 +2432,14 @@
       }
     }
     card.appendChild(taskList);
+    const firstTaskThumbnail = tasks.find(
+      (task) => task && typeof task.thumbnail_url === "string" && task.thumbnail_url.trim()
+    );
+    const packageThumbnail =
+      pkg.thumbnailUrl ||
+      pkg.thumbnail_url ||
+      (firstTaskThumbnail ? firstTaskThumbnail.thumbnail_url : "");
+    applyThumbnail(thumbImg, packageThumbnail);
     return { element: card, renderedRows };
   }
 
@@ -2315,6 +2471,7 @@
     const pageCount = Math.max(1, Math.ceil(total / GRABBER_PAGE_SIZE));
     state.linkGrabberPageCount = pageCount;
     state.linkGrabberPage = Math.max(0, Math.min(state.linkGrabberPage, pageCount - 1));
+    releaseThumbnailsIn(els.grabberList);
     els.grabberList.replaceChildren();
     if (!hasPackages) {
       setHidden(els.grabberPagination, true);
@@ -3544,6 +3701,7 @@
       Number(task.page_count) || 1,
       typeof task.provider === "string" ? task.provider : "",
       typeof task.dest_path === "string" ? task.dest_path : "",
+      typeof task.thumbnail_url === "string" ? task.thumbnail_url : "",
     ].join("|");
   }
 
@@ -3844,6 +4002,8 @@
     const hit = (selector) => root.querySelector(selector);
     refs = {
       root,
+      icon: hit(".task-icon"),
+      thumb: hit(".item-thumb"),
       checkbox: hit(".task-checkbox"),
       title: hit(".task-title"),
       meta: hit(".task-meta"),
@@ -3936,6 +4096,7 @@
     if (refs.root.className !== statusClass) {
       refs.root.className = statusClass;
     }
+    applyThumbnail(refs.thumb, task.thumbnail_url);
     setText(refs.statusLabel, info.label);
 
     const downloaded = finiteNumber(task.downloaded_bytes);
@@ -4396,6 +4557,7 @@
     // Desmonta tareas que salieron de la ventana acotada.
     for (const [taskId, refs] of Array.from(state.taskElements.entries())) {
       if (!pageTaskIds.has(taskId)) {
+        releaseThumbnail(refs.thumb);
         refs.root.remove();
         state.taskElements.delete(taskId);
         state.taskSignatures.delete(taskId);
@@ -4406,6 +4568,7 @@
     // Desmonta tarjetas de grupos que no tienen filas en la página actual.
     for (const [gid, refs] of Array.from(state.groupElements.entries())) {
       if (!pageGroups.has(gid)) {
+        releaseThumbnailsIn(refs.root);
         refs.root.remove();
         state.groupElements.delete(gid);
         state.groupTaskOrder.delete(gid);

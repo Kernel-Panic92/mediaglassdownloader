@@ -1096,6 +1096,8 @@ mod tests {
             group_title: "Lote de prueba".to_string(),
             group_dir: "C:/Descargas/Pruebas".to_string(),
             post_process: None,
+            thumbnail_url: None,
+            thumbnail_cache_key: None,
             youtube_quality: None,
 
             youtube_cookies_browser: None,

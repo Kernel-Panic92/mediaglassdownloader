@@ -610,6 +610,7 @@ pub struct YouTubeEntry {
     pub video_id: String,
     pub title: String,
     pub webpage_url: String,
+    pub thumbnail_url: Option<String>,
 }
 
 /// Resultado del JSON de `yt-dlp --dump-single-json --flat-playlist`.
@@ -633,6 +634,23 @@ fn extract_video_id_from_url(value: &str) -> Option<String> {
         YouTubeTarget::Video { video_id, .. } => Some(video_id),
         YouTubeTarget::Playlist { .. } => None,
     }
+}
+
+fn thumbnail_url_from_value(object: &serde_json::Map<String, Value>) -> Option<String> {
+    if let Some(url) = object
+        .get("thumbnail")
+        .and_then(value_to_trimmed_string)
+        .filter(|url| url.to_ascii_lowercase().starts_with("https://"))
+    {
+        return Some(url);
+    }
+    let list = object.get("thumbnails").and_then(Value::as_array)?;
+    list.iter().rev().find_map(|item| {
+        let url = item.get("url").and_then(value_to_trimmed_string)?;
+        url.to_ascii_lowercase()
+            .starts_with("https://")
+            .then_some(url)
+    })
 }
 
 fn youtube_entry_from_value(value: &Value) -> Option<YouTubeEntry> {
@@ -671,6 +689,14 @@ fn youtube_entry_from_value(value: &Value) -> Option<YouTubeEntry> {
         video_id,
         title,
         webpage_url,
+        thumbnail_url: thumbnail_url_from_value(object),
+    })
+}
+
+fn entry_thumbnail_url(entry: &YouTubeEntry, platform: &str) -> Option<String> {
+    entry.thumbnail_url.clone().or_else(|| {
+        (platform == "YouTube" && is_valid_video_id(&entry.video_id))
+            .then(|| format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", entry.video_id))
     })
 }
 
@@ -823,6 +849,8 @@ fn build_ytdlp_tasks(
             .map(|(index, entry)| {
                 let file_name = youtube_file_name(&entry.title, &entry.video_id, quality);
                 let dest_path = folder.join(&file_name);
+                let (thumbnail_url, thumbnail_cache_key) =
+                    crate::core::thumbnails::thumbnail_fields(entry_thumbnail_url(entry, platform));
                 DownloadTask {
                     id: Uuid::new_v4().to_string(),
                     provider: platform.to_string(),
@@ -844,6 +872,8 @@ fn build_ytdlp_tasks(
                     group_title: group_title.clone(),
                     group_dir: group_dir.clone(),
                     post_process: None,
+                    thumbnail_url,
+                    thumbnail_cache_key,
                     youtube_quality: Some(quality.as_str().to_string()),
                     youtube_cookies_browser: cookies_browser.map(str::to_string),
                 }
@@ -864,6 +894,8 @@ fn build_ytdlp_tasks(
                 sanitize_component(&target.id, "video")
             )
         };
+        let (thumbnail_url, thumbnail_cache_key) =
+            crate::core::thumbnails::thumbnail_fields(entry_thumbnail_url(entry, platform));
         vec![DownloadTask {
             id: Uuid::new_v4().to_string(),
             provider: platform.to_string(),
@@ -885,6 +917,8 @@ fn build_ytdlp_tasks(
             group_title,
             group_dir,
             post_process: None,
+            thumbnail_url,
+            thumbnail_cache_key,
             youtube_quality: Some(quality.as_str().to_string()),
             youtube_cookies_browser: cookies_browser.map(str::to_string),
         }]
@@ -1528,7 +1562,8 @@ mod tests {
         let single = r#"{
             "id": "dQw4w9WgXcQ",
             "title": "Video de prueba",
-            "webpage_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+            "webpage_url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "thumbnail": "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"
         }"#;
         let parsed = parse_yt_dlp_json(single, false).unwrap();
         assert!(!parsed.is_playlist);
@@ -1538,6 +1573,10 @@ mod tests {
         assert_eq!(
             parsed.entries[0].webpage_url,
             "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        );
+        assert_eq!(
+            parsed.entries[0].thumbnail_url.as_deref(),
+            Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg")
         );
 
         let playlist = r#"{

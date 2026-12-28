@@ -549,6 +549,7 @@
                     </label>
                     <div class="config-secondary-action">
                       <button id="open-downloads-folder-btn" class="btn btn-glass btn-tiny" type="button" data-i18n="settings.openDownloadsFolder">Abrir carpeta de descargas</button>
+                      <button id="clear-thumbnail-cache-btn" class="btn btn-glass btn-tiny" type="button" data-i18n="settings.clearThumbnailCache">Limpiar caché de miniaturas</button>
                     </div>
                   </div>
                 </section>
@@ -1034,6 +1035,7 @@ https://www.gnu.org/licenses/gpl-3.0.html</pre>
           <input class="task-checkbox" type="checkbox" data-i18n-aria="downloads.taskSelectAria" aria-label="Seleccionar tarea" />
         </label>
         <div class="task-icon" aria-hidden="true">
+          <img class="item-thumb task-thumb" alt="" loading="lazy" decoding="async" hidden />
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" focusable="false">
             <path d="M12 4v11" />
             <path d="m7.5 10.5 4.5 4.5 4.5-4.5" />
@@ -1073,6 +1075,13 @@ https://www.gnu.org/licenses/gpl-3.0.html</pre>
       </li>
     </template>
 
+    <template id="thumb-fallback-template">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+        <rect x="3" y="5" width="18" height="14" rx="3" />
+        <circle cx="8.5" cy="9.5" r="1.5" />
+        <path d="m3 16 5-5 4 4 3-3 6 6" />
+      </svg>
+    </template>
     <template id="log-template">
       <div class="log-entry log-info">
         <span class="log-time"></span>

@@ -124,6 +124,12 @@ pub struct DownloadTask {
     /// El valor por defecto mantiene compatibilidad con queue.json antiguos.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub post_process: Option<PostProcess>,
+    /// URL HTTPS de la miniatura del contenido, si el proveedor la aporta.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_url: Option<String>,
+    /// Hash SHA-256 de la URL usado como nombre en la caché local de miniaturas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_cache_key: Option<String>,
     /// Calidad seleccionada para YouTube: best, 1080, 720 o audio.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub youtube_quality: Option<String>,

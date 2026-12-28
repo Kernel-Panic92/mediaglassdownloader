@@ -156,6 +156,8 @@ fn build_host_task(
         group_title,
         group_dir: dest_dir.to_string_lossy().into_owned(),
         post_process: None,
+        thumbnail_url: None,
+        thumbnail_cache_key: None,
         youtube_quality: None,
         youtube_cookies_browser: None,
     }

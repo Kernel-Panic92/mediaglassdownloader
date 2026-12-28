@@ -457,6 +457,31 @@ async fn validate_probe_url(url: &Url) -> Option<()> {
     Some(())
 }
 
+/// Comprueba si una URL es HTTPS pública y segura frente a SSRF.
+pub(crate) async fn is_safe_public_https_url(url: &Url) -> bool {
+    validate_probe_url(url).await.is_some()
+}
+
+fn is_direct_image_url(url: &str) -> bool {
+    let Ok(parsed) = Url::parse(url) else {
+        return false;
+    };
+    let Some(segment) = parsed
+        .path_segments()
+        .and_then(|mut parts| parts.next_back())
+        .filter(|part| !part.trim().is_empty())
+    else {
+        return false;
+    };
+    let Some((_, extension)) = segment.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "jpg" | "jpeg" | "png" | "webp" | "gif"
+    )
+}
+
 async fn probe_direct_download_inner(mut current: Url) -> Option<DirectTarget> {
     let client = reqwest::Client::builder()
         .redirect(Policy::none())
@@ -521,6 +546,8 @@ pub fn build_direct_tasks(
         "MediaGlass/0.2 (Windows desktop downloader)".to_string(),
     );
     headers.insert("Accept".to_string(), "*/*".to_string());
+    let thumbnail = is_direct_image_url(&target.url).then(|| target.url.clone());
+    let (thumbnail_url, thumbnail_cache_key) = crate::core::thumbnails::thumbnail_fields(thumbnail);
 
     Ok(vec![DownloadTask {
         id: Uuid::new_v4().to_string(),
@@ -542,6 +569,8 @@ pub fn build_direct_tasks(
         group_id: format!("direct-{}", Uuid::new_v4()),
         group_title: target.file_name.clone(),
         group_dir: dest_dir.to_string(),
+        thumbnail_url,
+        thumbnail_cache_key,
         post_process: None,
         youtube_quality: None,
         youtube_cookies_browser: None,
@@ -654,6 +683,11 @@ mod tests {
         assert_eq!(task.file_name, "foto.png");
         assert!(Path::new(&task.dest_path).ends_with(Path::new("C:/Descargas").join("foto.png")));
         assert_eq!(task.group_title, "foto.png");
+        assert_eq!(
+            task.thumbnail_url.as_deref(),
+            Some("https://example.com/archivos/foto.png")
+        );
+        assert!(task.thumbnail_cache_key.is_some());
         assert!(task.youtube_quality.is_none());
     }
 

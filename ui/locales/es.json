@@ -416,7 +416,8 @@
     "clean": "Configuración al día",
     "youtubeBrowserNone": "Ninguno",
     "youtubeBrowserNote": "Chrome y Edge bloquean sus cookies...",
-    "appearanceSaved": "Idioma actualizado."
+    "appearanceSaved": "Idioma actualizado.",
+    "clearThumbnailCache": "Limpiar caché de miniaturas"
   },
   "about": {
     "description": "Descargador de escritorio ultraliviano con interfaz Liquid Glass, proveedores múltiples y control total de tu cola.",
@@ -541,7 +542,8 @@
     "addFailedSkipped": "No se pudo agregar ningún enlace ({failed} omitidos).",
     "addedOne": "1 descarga agregada a la cola.",
     "addedMany": "{count} descargas agregadas a la cola.",
-    "filterEmptySearchTitle": "Sin resultados para la búsqueda"
+    "filterEmptySearchTitle": "Sin resultados para la búsqueda",
+    "thumbnailCacheCleared": "Caché de miniaturas limpiada ({count} archivos)."
   },
   "errors": {
     "unsupportedUrl": "Este sitio o carpeta compartida aún no está soportado. Comprueba que el enlace sea público o intenta con un archivo directo."
