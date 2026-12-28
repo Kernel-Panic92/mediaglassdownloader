@@ -672,6 +672,8 @@ fn should_notify_update(
 /// Dominios legítimos a los que pueden navegar las ventanas de inicio de sesión.
 const LOGIN_ALLOWED_DOMAINS: &[&str] = &[
     "pixiv.net",
+    "facebook.com",
+    "fbcdn.net",
     "x.com",
     "twitter.com",
     "accounts.google.com",
@@ -680,6 +682,9 @@ const LOGIN_ALLOWED_DOMAINS: &[&str] = &[
 
 fn is_allowed_login_url(url: &Url) -> bool {
     if url.scheme() != "https" {
+        return false;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
         return false;
     }
     let Some(host) = url.host_str().map(str::to_ascii_lowercase) else {
@@ -691,6 +696,22 @@ fn is_allowed_login_url(url: &Url) -> bool {
                 .strip_suffix(domain)
                 .is_some_and(|prefix| prefix.ends_with('.'))
     })
+}
+
+/// Valida navegación y popups del flujo OAuth de Pixiv: HTTPS de proveedores
+/// sociales legítimos o el callback personalizado pixiv://account/login.
+fn is_allowed_pixiv_oauth_url(url: &Url) -> bool {
+    if is_allowed_login_url(url) {
+        return true;
+    }
+    if !url.username().is_empty() || url.password().is_some() || url.port().is_some() {
+        return false;
+    }
+    url.scheme().eq_ignore_ascii_case("pixiv")
+        && url
+            .host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case("account"))
+        && (url.path().eq_ignore_ascii_case("/login") || url.path().eq_ignore_ascii_case("/login/"))
 }
 
 /// Convierte una etiqueta semver (con o sin prefijo v) en una tupla comparable.
@@ -2858,9 +2879,19 @@ async fn start_pixiv_login(
                         let _ = window.close();
                     }
                     false
+                } else if url.scheme().eq_ignore_ascii_case("pixiv") {
+                    // Callbacks pixiv:// distintos al de login nunca deben navegar.
+                    false
                 } else {
-                    // Solo se permite navegar por HTTPS a dominios de autenticación.
-                    is_allowed_login_url(url)
+                    // HTTPS de proveedores OAuth legítimos; sin falsificar User-Agent.
+                    is_allowed_pixiv_oauth_url(url)
+                }
+            })
+            .on_new_window(|url, _features| {
+                if is_allowed_pixiv_oauth_url(&url) {
+                    NewWindowResponse::Allow
+                } else {
+                    NewWindowResponse::Deny
                 }
             })
             .build()
@@ -4347,6 +4378,9 @@ mod tests {
             "https://api.x.com/2/oauth2/authorize",
             "https://accounts.google.com/o/oauth2/v2/auth",
             "https://appleid.apple.com/auth/authorize",
+            "https://www.facebook.com/v18.0/dialog/oauth",
+            "https://m.facebook.com/login.php",
+            "https://static.xx.fbcdn.net/rsrc.php/v3/y/main.js",
         ] {
             assert!(
                 is_allowed_login_url(&Url::parse(allowed).unwrap()),
@@ -4368,6 +4402,58 @@ mod tests {
             assert!(
                 !is_allowed_login_url(&Url::parse(blocked).unwrap()),
                 "no debería permitir: {blocked}"
+            );
+        }
+    }
+
+    #[test]
+    fn pixiv_oauth_validator_allows_social_providers_and_callback() {
+        for allowed in [
+            "https://app-api.pixiv.net/web/v1/login",
+            "https://accounts.pixiv.net/login",
+            "https://www.facebook.com/v18.0/dialog/oauth?client_id=123",
+            "https://m.facebook.com/login.php",
+            "https://static.xx.fbcdn.net/rsrc.php/v3/y/main.js",
+            "https://accounts.google.com/o/oauth2/v2/auth",
+            "https://appleid.apple.com/auth/authorize",
+            "https://x.com/i/oauth2/authorize",
+            "https://twitter.com/i/oauth2/authorize",
+            "https://api.x.com/2/oauth2/authorize",
+            "pixiv://account/login?code=abc123",
+            "pixiv://account/login/?via=login&code=xyz",
+            "PIXIV://ACCOUNT/login?code=abc123",
+        ] {
+            assert!(
+                is_allowed_pixiv_oauth_url(&Url::parse(allowed).unwrap()),
+                "debería permitir en OAuth de Pixiv: {allowed}"
+            );
+        }
+        for blocked in [
+            "javascript:alert(1)",
+            "http://accounts.pixiv.net/login",
+            "http://www.facebook.com/login",
+            "http://accounts.google.com/o/oauth2/v2/auth",
+            "http://appleid.apple.com/auth/authorize",
+            "http://x.com/i/oauth2/authorize",
+            "file:///C:/Windows/win.ini",
+            "data:text/html,<script>alert(1)</script>",
+            "https://evil.example/login",
+            "https://www.facebook.com.evil.example/login",
+            "https://evilfacebook.com/login",
+            "https://accounts.google.com.evil.example/",
+            "https://appleid.apple.com.evil.example/",
+            "https://x.com.evil.example/",
+            "https://evilpixiv.net/login",
+            "https://pixiv.net.evil.example/login",
+            "pixiv://evil/login?code=abc",
+            "pixiv://account/other?code=abc",
+            "pixiv://user@account/login?code=abc",
+            "https://accounts.google.com@evil.example/",
+            "about:blank",
+        ] {
+            assert!(
+                !is_allowed_pixiv_oauth_url(&Url::parse(blocked).unwrap()),
+                "no debería permitir en OAuth de Pixiv: {blocked}"
             );
         }
     }
