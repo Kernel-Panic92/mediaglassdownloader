@@ -64,6 +64,7 @@ const RATE_LIMIT_BACKOFF_BASE_SECS: u64 = 3;
 const MAX_RETRY_AFTER_SECS: u64 = 60;
 const RATE_LIMIT_ERROR_MESSAGE: &str =
     "Pixiv limitó temporalmente las solicitudes (HTTP 429). Espera unos minutos e inténtalo de nuevo.";
+const RESOLVE_CANCELLED_MESSAGE: &str = "Resolución cancelada.";
 
 /// Pausa de cortesía entre solicitudes a Pixiv (API y descargas).
 pub const PIXIV_COURTESY_DELAY_MS: u64 = 1_000;
@@ -987,6 +988,9 @@ impl PixivProvider {
     ) -> Result<T, String> {
         let mut rate_limit_retries = 0usize;
         loop {
+            if progress.is_some_and(ResolveContext::is_cancelled) {
+                return Err(RESOLVE_CANCELLED_MESSAGE.to_string());
+            }
             self.wait_api_turn().await;
 
             let response = self
@@ -1019,13 +1023,17 @@ impl PixivProvider {
                     .map(str::to_string);
                 let delay =
                     retry_delay_after_rate_limit(rate_limit_retries, retry_after.as_deref());
+                drop(response);
                 if let Some(context) = progress {
                     let subject = context.resolve_message.as_deref().unwrap_or("URL");
                     let wait_message = format!("{subject} · {} s", delay.as_secs());
                     context.report_progress(Some(&wait_message), None);
+                    if !context.wait_or_cancel(delay).await {
+                        return Err(RESOLVE_CANCELLED_MESSAGE.to_string());
+                    }
+                } else {
+                    tokio::time::sleep(delay).await;
                 }
-                drop(response);
-                tokio::time::sleep(delay).await;
                 rate_limit_retries += 1;
                 continue;
             }
@@ -1146,9 +1154,19 @@ impl PixivProvider {
                         "El perfil supera el límite de {MAX_PROFILE_PAGES} páginas; la descarga se canceló para evitar un bucle."
                     ));
                 }
+                if progress.is_some_and(ResolveContext::is_cancelled) {
+                    return Err(RESOLVE_CANCELLED_MESSAGE.to_string());
+                }
                 if pages_fetched > 1 {
                     // Pausa cortés adicional entre páginas de perfiles grandes.
-                    tokio::time::sleep(Duration::from_millis(PIXIV_PROFILE_PAGE_DELAY_MS)).await;
+                    let delay = Duration::from_millis(PIXIV_PROFILE_PAGE_DELAY_MS);
+                    if let Some(context) = progress {
+                        if !context.wait_or_cancel(delay).await {
+                            return Err(RESOLVE_CANCELLED_MESSAGE.to_string());
+                        }
+                    } else {
+                        tokio::time::sleep(delay).await;
+                    }
                 }
 
                 let page: UserIllustsResponse =
@@ -1164,6 +1182,9 @@ impl PixivProvider {
                     };
 
                 for illust in page.illusts.unwrap_or_default().iter() {
+                    if progress.is_some_and(ResolveContext::is_cancelled) {
+                        return Err(RESOLVE_CANCELLED_MESSAGE.to_string());
+                    }
                     if !seen_artworks.insert(illust.id) {
                         continue;
                     }
@@ -1239,6 +1260,9 @@ impl PixivProvider {
         auth_token: Option<&str>,
         progress: Option<&ResolveContext>,
     ) -> Result<Vec<DownloadTask>, String> {
+        if progress.is_some_and(ResolveContext::is_cancelled) {
+            return Err(RESOLVE_CANCELLED_MESSAGE.to_string());
+        }
         let target = parse_pixiv_url(url)
             .ok_or_else(|| "La URL no corresponde a una obra o perfil de Pixiv.".to_string())?;
 

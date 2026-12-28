@@ -81,7 +81,8 @@
   const SPEED_CHART_TOP = 14;
   const DOWNLOADS_PAGE_SIZE = 80;
   const GRABBER_PAGE_SIZE = 50;
-  const GRABBER_TASK_ROW_BUDGET = 60;
+  // Máximo de filas DOM por página del Capturador (tarjetas de paquete + tareas).
+  const GRABBER_MAX_ROWS_PER_PAGE = 80;
 
   const STATUS = {
     queued: { labelKey: "common.statusQueued" },
@@ -406,8 +407,10 @@
       "resolve-pill-text",
       "resolve-banner-grabber",
       "resolve-banner-grabber-text",
+      "resolve-banner-grabber-cancel",
       "resolve-banner-downloads",
       "resolve-banner-downloads-text",
+      "resolve-banner-downloads-cancel",
       "about-quit-btn",
       "about-update-panel",
       "about-update-text",
@@ -521,6 +524,9 @@
     });
     await listen("task-progress", (event) => {
       routeBackendEvent({ type: "task-progress", payload: event ? event.payload : null });
+    });
+    await listen("task-delta", (event) => {
+      routeBackendEvent({ type: "task-delta", payload: event ? event.payload : null });
     });
     await listen("metrics-updated", (event) => {
       routeBackendEvent({ type: "metrics-updated", payload: event ? event.payload : null });
@@ -846,6 +852,38 @@
     showView(latest.targetView === "grabber" ? "linkgrabber" : "downloads");
   }
 
+  async function handleResolveCancel(targetView) {
+    const jobs = Array.from(state.resolveJobs.values()).filter(
+      (job) => job.targetView === targetView
+    );
+    if (jobs.length === 0) {
+      return;
+    }
+    const button =
+      targetView === "grabber"
+        ? els.resolveBannerGrabberCancel
+        : els.resolveBannerDownloadsCancel;
+    if (button) {
+      button.disabled = true;
+    }
+    try {
+      for (const job of jobs) {
+        const found = await invoke("cancel_resolve_job", { jobId: job.jobId });
+        if (found !== false) {
+          state.resolveJobs.delete(job.jobId);
+          renderResolveProgressUi();
+        }
+      }
+    } catch (error) {
+      showToast(normalizeError(error), "error");
+    } finally {
+      if (button) {
+        button.disabled = false;
+      }
+      renderResolveProgressUi();
+    }
+  }
+
   function handleBackendEvent(event) {
     if (!event) {
       return;
@@ -895,6 +933,10 @@
       rebuildGroups();
       state.queueSyncPending = true;
       scheduleVisualFlush();
+      return;
+    }
+    if (event.type === "task-delta") {
+      applyTaskDeltaEvent(event.payload);
       return;
     }
     if (event.type === "task-progress") {
@@ -1222,6 +1264,16 @@
     document.addEventListener("pointerdown", handleDocumentPointerDown);
     if (els.resolvePill) {
       els.resolvePill.addEventListener("click", handleResolvePillClick);
+    }
+    if (els.resolveBannerGrabberCancel) {
+      els.resolveBannerGrabberCancel.addEventListener("click", () => {
+        void handleResolveCancel("grabber");
+      });
+    }
+    if (els.resolveBannerDownloadsCancel) {
+      els.resolveBannerDownloadsCancel.addEventListener("click", () => {
+        void handleResolveCancel("downloads");
+      });
     }
 
     if (els.themeToggle) {
@@ -3253,7 +3305,7 @@
 
     const start = state.linkGrabberPage * GRABBER_PAGE_SIZE;
     const pagePackages = state.linkPackages.slice(start, start + GRABBER_PAGE_SIZE);
-    let remainingTaskRows = GRABBER_TASK_ROW_BUDGET;
+    let remainingTaskRows = Math.max(0, GRABBER_MAX_ROWS_PER_PAGE - pagePackages.length);
     for (const pkg of pagePackages) {
       const rendered = buildGrabberPackageElement(pkg, remainingTaskRows);
       remainingTaskRows = Math.max(0, remainingTaskRows - rendered.renderedRows);
@@ -4628,6 +4680,7 @@
 
     for (const task of state.tasks) {
       taskIndex.set(task.id, task);
+      state.taskStatusKeys.set(task.id, statusInfo(task.status).key);
       const gid = taskGroupId(task);
       let group = groupIndex.get(gid);
       if (!group) {
@@ -6286,6 +6339,55 @@
     );
   }
 
+  function applyTaskDeltaEvent(payload) {
+    const incoming = Array.isArray(payload)
+      ? payload
+      : payload && typeof payload === "object" && Array.isArray(payload.tasks)
+        ? payload.tasks
+        : [];
+    if (incoming.length === 0) {
+      return;
+    }
+    let needsResync = false;
+    const changedIds = [];
+    const changedGroups = new Set();
+    for (const raw of incoming) {
+      if (!isTaskLike(raw)) {
+        continue;
+      }
+      const existing = state.taskIndex.get(raw.id);
+      if (!existing) {
+        needsResync = true;
+        continue;
+      }
+      const previousGroupId = taskGroupId(existing);
+      Object.assign(existing, raw);
+      const nextGroupId = taskGroupId(existing);
+      if (previousGroupId !== nextGroupId) {
+        needsResync = true;
+        continue;
+      }
+      if (statusInfo(existing.status).key !== "downloading") {
+        state.taskSpeeds.delete(existing.id);
+      }
+      changedIds.push(existing.id);
+      changedGroups.add(nextGroupId);
+    }
+    if (needsResync) {
+      void resyncRuntimeState();
+      return;
+    }
+    for (const id of changedIds) {
+      state.pendingProgressTasks.add(id);
+    }
+    for (const groupId of changedGroups) {
+      state.pendingProgressGroups.add(groupId);
+    }
+    if (changedIds.length > 0 || changedGroups.size > 0) {
+      scheduleVisualFlush();
+    }
+  }
+
   function applyProgressEvent(payload) {
     if (!payload || typeof payload.task_id !== "string") {
       return;
@@ -6380,8 +6482,12 @@
       }
       const previousKey = state.taskStatusKeys.get(taskId);
       const newKey = statusInfo(task.status).key;
-      if (state.taskSignatures.get(taskId) !== taskVisualSignature(task)) {
-        applyTaskToElement(task);
+      if (state.taskElements.has(taskId)) {
+        if (state.taskSignatures.get(taskId) !== taskVisualSignature(task)) {
+          applyTaskToElement(task);
+        }
+      } else {
+        state.taskStatusKeys.set(taskId, newKey);
       }
       if (previousKey !== newKey) {
         statusChanged = true;

@@ -36,6 +36,7 @@ const YT_DLP_CHECKSUMS_URL: &str =
 const YT_DLP_DOWNLOAD_USER_AGENT: &str =
     "MediaGlass/0.2 (Windows desktop downloader; yt-dlp bootstrap)";
 const METADATA_TIMEOUT: Duration = Duration::from_secs(90);
+const RESOLVE_CANCELLED_MESSAGE: &str = "Resolución cancelada.";
 /// Navegadores locales soportados por yt-dlp --cookies-from-browser.
 pub const YOUTUBE_COOKIE_BROWSERS: &[&str] = &["edge", "chrome", "firefox", "brave"];
 /// Devuelve el nombre canónico de una plataforma yt-dlp.
@@ -1840,11 +1841,25 @@ pub fn parse_yt_dlp_progress_line(line: &str) -> Option<YtDlpProgress> {
     })
 }
 
+async fn wait_for_resolve_cancel(context: Option<&ResolveContext>) {
+    if let Some(context) = context {
+        while !context.is_cancelled() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    } else {
+        std::future::pending::<()>().await;
+    }
+}
+
 async fn run_yt_dlp_metadata_command(
     executable: &Path,
     target: &YtDlpTarget,
     cookies_browser: Option<&str>,
+    context: Option<&ResolveContext>,
 ) -> Result<std::process::Output, String> {
+    if context.is_some_and(ResolveContext::is_cancelled) {
+        return Err(RESOLVE_CANCELLED_MESSAGE.to_string());
+    }
     let mut command = yt_dlp_process(executable);
     command
         .arg("--dump-single-json")
@@ -1865,10 +1880,15 @@ async fn run_yt_dlp_metadata_command(
     command.arg(&target.url);
     command.kill_on_drop(true);
 
-    tokio::time::timeout(METADATA_TIMEOUT, command.output())
-        .await
-        .map_err(|_| "yt-dlp tardó demasiado en obtener los metadatos del enlace.".to_string())?
-        .map_err(|error| format!("No se pudo ejecutar yt-dlp: {error}"))
+    tokio::select! {
+        _ = tokio::time::sleep(METADATA_TIMEOUT) => {
+            Err("yt-dlp tardó demasiado en obtener los metadatos del enlace.".to_string())
+        }
+        result = command.output() => {
+            result.map_err(|error| format!("No se pudo ejecutar yt-dlp: {error}"))
+        }
+        _ = wait_for_resolve_cancel(context) => Err(RESOLVE_CANCELLED_MESSAGE.to_string()),
+    }
 }
 
 async fn fetch_yt_dlp_metadata_json(
@@ -1876,13 +1896,15 @@ async fn fetch_yt_dlp_metadata_json(
     executable: &Path,
     target: &YtDlpTarget,
     cookies_browser: Option<&str>,
+    context: Option<&ResolveContext>,
 ) -> Result<String, String> {
-    let mut output = run_yt_dlp_metadata_command(executable, target, cookies_browser).await?;
+    let mut output =
+        run_yt_dlp_metadata_command(executable, target, cookies_browser, context).await?;
     if !output.status.success() && cookies_browser.is_some() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         if is_browser_cookie_error(&stderr) {
             emit_log(app, "warn", COOKIE_FALLBACK_WARNING, None);
-            output = run_yt_dlp_metadata_command(executable, target, None).await?;
+            output = run_yt_dlp_metadata_command(executable, target, None, context).await?;
         }
     }
 
@@ -1962,6 +1984,9 @@ impl PlatformProvider for YtDlpProvider {
         _x_session: Option<&crate::models::XSession>,
         context: &ResolveContext,
     ) -> Result<Vec<DownloadTask>, String> {
+        if context.is_cancelled() {
+            return Err(RESOLVE_CANCELLED_MESSAGE.to_string());
+        }
         if is_drm_platform_url(url) {
             return Err(ERROR_CODE_DRM_UNSUPPORTED.to_string());
         }
@@ -1990,8 +2015,12 @@ impl PlatformProvider for YtDlpProvider {
             &executable,
             &target,
             cookies_browser.as_deref(),
+            Some(context),
         )
         .await?;
+        if context.is_cancelled() {
+            return Err(RESOLVE_CANCELLED_MESSAGE.to_string());
+        }
         let parsed = parse_yt_dlp_json(&json, target.is_playlist)?;
         let audio_options = if quality == YouTubeQuality::Audio {
             let format = match context.audio_format.as_deref() {

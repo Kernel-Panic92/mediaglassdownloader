@@ -5,6 +5,9 @@
 //! can_handle devuelva true.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use tauri::AppHandle;
@@ -120,9 +123,37 @@ pub struct ResolveContext {
     pub resolve_job_id: Option<String>,
     pub resolve_target_view: Option<crate::core::resolve_progress::ResolveTargetView>,
     pub resolve_message: Option<String>,
+    /// Señal cooperativa de cancelación del trabajo activo.
+    pub cancel_flag: Option<Arc<AtomicBool>>,
 }
 
 impl ResolveContext {
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel_flag
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
+    /// Espera el intervalo indicado o aborta antes si se solicitó cancelar.
+    /// Devuelve false cuando la cancelación fue solicitada.
+    pub async fn wait_or_cancel(&self, duration: Duration) -> bool {
+        let Some(flag) = self.cancel_flag.as_ref() else {
+            tokio::time::sleep(duration).await;
+            return true;
+        };
+        let deadline = tokio::time::Instant::now() + duration;
+        loop {
+            if flag.load(Ordering::Relaxed) {
+                return false;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return true;
+            }
+            let step = (deadline - now).min(Duration::from_millis(100));
+            tokio::time::sleep(step).await;
+        }
+    }
     /// Emite una actualización de progreso del trabajo de resolución activo.
     pub fn report_progress(&self, message: Option<&str>, items_found: Option<usize>) {
         let (Some(job_id), Some(target_view)) =

@@ -637,6 +637,8 @@
     "defaultLabel": "link",
     "pillAria": "View target of active link analysis",
     "pillTitle": "Go to target view",
-    "bannerAria": "Link analysis in progress"
+    "bannerAria": "Link analysis in progress",
+    "cancel": "Cancel",
+    "cancelAria": "Cancel link analysis"
   }
 }
