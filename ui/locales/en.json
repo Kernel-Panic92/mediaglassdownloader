@@ -327,7 +327,16 @@
     "qualityAudio": "Audio only / Music",
     "tasksTruncated": "Showing {shown} of {total} files",
     "audioFormatAria": "Package audio format",
-    "audioQualityAria": "Package audio quality"
+    "audioQualityAria": "Package audio quality",
+    "selectAll": "Select all",
+    "selectPackageAria": "Select package {title}",
+    "selectPackageTitle": "Select package",
+    "selectedOne": "1 package selected",
+    "selectedMany": "{count} packages selected",
+    "startSelected": "Start selected ({count})",
+    "removeSelected": "Remove selected ({count})",
+    "clearSelection": "Clear selection",
+    "batchRegionAria": "Actions for selected packages"
   },
   "accounts": {
     "pixivName": "Pixiv",
@@ -578,7 +587,9 @@
     "filterEmptySearchTitle": "No search results",
     "thumbnailCacheCleared": "Thumbnail cache cleared ({count} files).",
     "updateChannelChanged": "Update channel changed to {channel}.",
-    "updateChannelError": "Could not change the update channel."
+    "updateChannelError": "Could not change the update channel.",
+    "grabberSelectedRemovedOne": "Selected package removed.",
+    "grabberSelectedRemovedMany": "{count} selected packages removed."
   },
   "errors": {
     "unsupportedUrl": "This site or shared folder isn't supported yet. Check that the link is public or try a direct file link.",

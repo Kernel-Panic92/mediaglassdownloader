@@ -336,8 +336,20 @@
                 <p class="config-card-sub" data-i18n="linkgrabber.subtitle">Revisa y ajusta cada paquete antes de enviarlo a Descargas.</p>
               </div>
               <div class="grabber-toolbar-actions">
+                <label class="grabber-select-all select-all-control" for="grabber-select-all-checkbox">
+                  <input id="grabber-select-all-checkbox" type="checkbox" />
+                  <span data-i18n="linkgrabber.selectAll">Seleccionar todos</span>
+                </label>
                 <button id="grabber-start-all-btn" class="btn btn-primary" type="button" data-i18n="linkgrabber.startAll">▶ Iniciar todas las descargas</button>
                 <button id="grabber-clear-btn" class="btn btn-ghost" type="button" data-i18n="linkgrabber.clearAll">Limpiar capturador</button>
+              </div>
+            </div>
+            <div id="grabber-batch-bar" class="grabber-batch-bar glass" role="region" data-i18n-aria="linkgrabber.batchRegionAria" aria-label="Acciones para los paquetes seleccionados" hidden>
+              <span id="grabber-batch-count" class="grabber-batch-count"></span>
+              <div class="grabber-batch-actions">
+                <button id="grabber-start-selected-btn" class="btn btn-primary btn-tiny" type="button">Iniciar seleccionados (0)</button>
+                <button id="grabber-remove-selected-btn" class="btn btn-glass btn-tiny grabber-batch-danger" type="button">Eliminar seleccionados (0)</button>
+                <button id="grabber-clear-selection-btn" class="btn btn-ghost btn-tiny" type="button" data-i18n="linkgrabber.clearSelection">Limpiar selección</button>
               </div>
             </div>
             <div id="linkgrabber-list" class="list-window">

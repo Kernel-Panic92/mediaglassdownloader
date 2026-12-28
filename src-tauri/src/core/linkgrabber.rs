@@ -1,5 +1,6 @@
 //! Capturador de enlaces (LinkGrabber): paquetes en espera persistidos.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -505,6 +506,64 @@ impl LinkGrabberManager {
         }
         Ok(taken)
     }
+
+    /// Extrae los paquetes seleccionados preservando el orden original; el
+    /// resto de paquetes no seleccionados permanece en su orden relativo.
+    pub async fn take_packages(&self, ids: &[String]) -> Result<Vec<LinkPackage>, String> {
+        let targets: HashSet<&str> = ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| !id.is_empty())
+            .collect();
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut packages = self.packages.lock().await;
+        let original = packages.clone();
+        let mut taken = Vec::new();
+        let mut remaining = Vec::with_capacity(packages.len());
+        for package in packages.drain(..) {
+            if targets.contains(package.id.as_str()) {
+                taken.push(package);
+            } else {
+                remaining.push(package);
+            }
+        }
+        *packages = remaining;
+        if taken.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Err(error) = self.store.save(&packages) {
+            // Restaura el estado en memoria si no se pudo persistir.
+            *packages = original;
+            return Err(error);
+        }
+        Ok(taken)
+    }
+
+    /// Elimina solo los paquetes seleccionados y devuelve cuántos quitó.
+    pub async fn remove_packages(&self, ids: &[String]) -> Result<usize, String> {
+        let targets: HashSet<&str> = ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| !id.is_empty())
+            .collect();
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        let mut packages = self.packages.lock().await;
+        let original = packages.clone();
+        let before = packages.len();
+        packages.retain(|package| !targets.contains(package.id.as_str()));
+        let removed = before - packages.len();
+        if removed > 0 {
+            if let Err(error) = self.store.save(&packages) {
+                *packages = original;
+                return Err(error);
+            }
+        }
+        Ok(removed)
+    }
 }
 
 #[cfg(test)]
@@ -651,6 +710,117 @@ mod tests {
             .await
             .iter()
             .all(|task| task.group_title == "Paquete a iniciar"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn batch_package(index: usize) -> LinkPackage {
+        LinkPackage::new(
+            format!("https://example.test/pack/{index}"),
+            "Directo".to_string(),
+            format!("Paquete {index}"),
+            "C:/Descargas".to_string(),
+            None,
+            vec![sample_task(
+                &format!("task-{index}"),
+                "C:/Descargas",
+                &format!("Archivo {index}"),
+            )],
+        )
+    }
+
+    #[tokio::test]
+    async fn take_packages_moves_only_selected_and_preserves_order() {
+        let dir = temp_dir("grabber-take-many");
+        let store_path = dir.join("linkgrabber.json");
+        let manager = LinkGrabberManager::load(LinkGrabberStore::new(&store_path)).unwrap();
+        let mut ids = Vec::new();
+        for index in 1..=4 {
+            let package = batch_package(index);
+            ids.push(package.id.clone());
+            manager.add_package(package).await.unwrap();
+        }
+
+        let taken = manager
+            .take_packages(&[ids[1].clone(), ids[3].clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            taken
+                .iter()
+                .map(|package| package.id.clone())
+                .collect::<Vec<_>>(),
+            vec![ids[1].clone(), ids[3].clone()]
+        );
+        assert_eq!(taken[0].tasks[0].id, "task-2");
+        assert_eq!(taken[1].tasks[0].id, "task-4");
+        assert_eq!(
+            manager
+                .snapshot()
+                .await
+                .iter()
+                .map(|package| package.id.clone())
+                .collect::<Vec<_>>(),
+            vec![ids[0].clone(), ids[2].clone()]
+        );
+
+        let reloaded = LinkGrabberManager::load(LinkGrabberStore::new(&store_path)).unwrap();
+        assert_eq!(
+            reloaded
+                .snapshot()
+                .await
+                .iter()
+                .map(|package| package.id.clone())
+                .collect::<Vec<_>>(),
+            vec![ids[0].clone(), ids[2].clone()]
+        );
+        assert!(manager
+            .take_packages(&["inexistente".to_string()])
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(manager.snapshot().await.len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn remove_packages_deletes_only_selected() {
+        let dir = temp_dir("grabber-remove-many");
+        let store_path = dir.join("linkgrabber.json");
+        let manager = LinkGrabberManager::load(LinkGrabberStore::new(&store_path)).unwrap();
+        let mut ids = Vec::new();
+        for index in 1..=4 {
+            let package = batch_package(index);
+            ids.push(package.id.clone());
+            manager.add_package(package).await.unwrap();
+        }
+
+        let removed = manager
+            .remove_packages(&[ids[1].clone(), ids[3].clone(), "inexistente".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(removed, 2);
+        let remaining = manager.snapshot().await;
+        assert_eq!(
+            remaining
+                .iter()
+                .map(|package| package.id.clone())
+                .collect::<Vec<_>>(),
+            vec![ids[0].clone(), ids[2].clone()]
+        );
+        for package in &remaining {
+            assert_ne!(package.id, ids[1]);
+            assert_ne!(package.id, ids[3]);
+        }
+
+        let reloaded = LinkGrabberManager::load(LinkGrabberStore::new(&store_path)).unwrap();
+        assert_eq!(reloaded.snapshot().await, remaining);
+        assert_eq!(
+            manager
+                .remove_packages(&["inexistente".to_string()])
+                .await
+                .unwrap(),
+            0
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
