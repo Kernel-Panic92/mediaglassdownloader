@@ -4,5 +4,6 @@ pub mod clipboard;
 pub mod downloader;
 pub mod linkgrabber;
 pub mod queue;
+pub mod resolve_progress;
 pub mod secrets;
 pub mod thumbnails;
