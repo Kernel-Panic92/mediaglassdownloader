@@ -189,6 +189,7 @@ const STARTUP_RUN_KEY: &str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersio
 const STARTUP_VALUE_NAME: &str = "MediaGlass";
 const EVENT_LINKGRABBER_UPDATED: &str = "linkgrabber-updated";
 const EVENT_LINKGRABBER_CAPTURE_RESULT: &str = "linkgrabber-capture-result";
+const EVENT_RESOLVE_PROGRESS: &str = "resolve-progress";
 
 type LoginSignal = Result<String, String>;
 type LoginSignalSlot = Arc<StdMutex<Option<oneshot::Sender<LoginSignal>>>>;
@@ -1732,6 +1733,179 @@ struct AudioRequestOptions {
     embed_thumbnail: Option<bool>,
 }
 
+/// Fase del ciclo de vida de una resolución de enlace.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum ResolvePhase {
+    Started,
+    Progress,
+    Finished,
+    Error,
+}
+
+/// Vista de destino asociada a una resolución de enlace.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum ResolveTargetView {
+    Grabber,
+    Downloads,
+}
+
+/// Evento "resolve-progress": estado en vivo de una resolución de URL.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+struct ResolveProgressEvent {
+    job_id: String,
+    phase: ResolvePhase,
+    target_view: ResolveTargetView,
+    message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    items_found: Option<usize>,
+}
+
+fn short_resolution_label(value: &str) -> String {
+    let clean = value.trim().trim_matches('/');
+    if clean.is_empty() {
+        return "URL".to_string();
+    }
+    let mut chars = clean.chars();
+    let prefix: String = chars.by_ref().take(28).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+/// Etiqueta corta y neutral para mostrar en el indicador de análisis.
+fn resolution_subject(url: &str) -> String {
+    let trimmed = url.trim();
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return short_resolution_label(trimmed);
+    };
+    let segments: Vec<&str> = parsed
+        .path_segments()
+        .map(|segments| segments.filter(|segment| !segment.is_empty()).collect())
+        .unwrap_or_default();
+    if let Some(handle) = segments.iter().find(|segment| segment.starts_with('@')) {
+        return short_resolution_label(handle);
+    }
+    if let Some(first) = segments
+        .iter()
+        .find(|segment| !segment.chars().all(|character| character.is_ascii_digit()))
+    {
+        return short_resolution_label(first);
+    }
+    if let Some(last) = segments.last() {
+        return short_resolution_label(last);
+    }
+    parsed
+        .host_str()
+        .map(|host| short_resolution_label(host.trim_start_matches("www.")))
+        .unwrap_or_else(|| short_resolution_label(trimmed))
+}
+
+fn emit_resolve_progress(
+    app: &AppHandle,
+    job_id: &str,
+    phase: ResolvePhase,
+    target_view: ResolveTargetView,
+    message: &str,
+    items_found: Option<usize>,
+) {
+    let _ = app.emit(
+        EVENT_RESOLVE_PROGRESS,
+        ResolveProgressEvent {
+            job_id: job_id.to_string(),
+            phase,
+            target_view,
+            message: message.to_string(),
+            items_found,
+        },
+    );
+}
+
+/// Garantiza que cada resolución emita finished o error incluso ante retornos
+/// tempranos, cancelaciones o pánicos (Drop emite error si quedó incompleta).
+struct ResolveProgressJob {
+    app: AppHandle,
+    job_id: String,
+    target_view: ResolveTargetView,
+    message: String,
+    completed: bool,
+}
+
+impl ResolveProgressJob {
+    fn start(app: &AppHandle, target_view: ResolveTargetView, url: &str) -> Self {
+        let job_id = uuid::Uuid::new_v4().to_string();
+        let message = resolution_subject(url);
+        emit_resolve_progress(
+            app,
+            &job_id,
+            ResolvePhase::Started,
+            target_view,
+            &message,
+            None,
+        );
+        Self {
+            app: app.clone(),
+            job_id,
+            target_view,
+            message,
+            completed: false,
+        }
+    }
+
+    fn progress(&self, items_found: usize) {
+        emit_resolve_progress(
+            &self.app,
+            &self.job_id,
+            ResolvePhase::Progress,
+            self.target_view,
+            &self.message,
+            Some(items_found),
+        );
+    }
+
+    fn finish(mut self, items_found: Option<usize>) {
+        emit_resolve_progress(
+            &self.app,
+            &self.job_id,
+            ResolvePhase::Finished,
+            self.target_view,
+            &self.message,
+            items_found,
+        );
+        self.completed = true;
+    }
+
+    fn fail(mut self) {
+        emit_resolve_progress(
+            &self.app,
+            &self.job_id,
+            ResolvePhase::Error,
+            self.target_view,
+            &self.message,
+            None,
+        );
+        self.completed = true;
+    }
+}
+
+impl Drop for ResolveProgressJob {
+    fn drop(&mut self) {
+        if !self.completed {
+            emit_resolve_progress(
+                &self.app,
+                &self.job_id,
+                ResolvePhase::Error,
+                self.target_view,
+                &self.message,
+                None,
+            );
+        }
+    }
+}
+
 async fn resolve_url_tasks(
     app: &AppHandle,
     state: &AppState,
@@ -1828,14 +2002,24 @@ async fn enqueue_url_internal(
     audio_options: AudioRequestOptions,
 ) -> Result<usize, String> {
     let url = url.trim().to_string();
+    let job = ResolveProgressJob::start(app, ResolveTargetView::Downloads, &url);
     if url.is_empty() {
+        job.fail();
         return Err(
             "Pega un enlace de Pixiv, X, YouTube o un archivo directo antes de agregar la descarga."
                 .to_string(),
         );
     }
     let (config_snapshot, _download_dir, tasks) =
-        resolve_url_tasks(app, state, &url, quality, audio_options).await?;
+        match resolve_url_tasks(app, state, &url, quality, audio_options).await {
+            Ok(value) => value,
+            Err(error) => {
+                job.fail();
+                return Err(error);
+            }
+        };
+    let total_items = tasks.len();
+    job.progress(total_items);
     let provider = tasks[0].provider.clone();
     let added = match state.queue.add_tasks(tasks).await {
         Ok(added) => added,
@@ -1847,6 +2031,7 @@ async fn enqueue_url_internal(
                 format!("No se pudo guardar la cola: {safe_error}"),
                 None,
             );
+            job.fail();
             return Err(safe_error);
         }
     };
@@ -1864,6 +2049,7 @@ async fn enqueue_url_internal(
         format!("{} {noun} a la cola ({provider}).", added.len()),
         None,
     );
+    job.finish(Some(total_items));
     Ok(added.len())
 }
 
@@ -1897,12 +2083,22 @@ async fn capture_url_to_linkgrabber(
     audio_options: AudioRequestOptions,
 ) -> Result<LinkPackage, String> {
     let trimmed = url.trim();
+    let job = ResolveProgressJob::start(app, ResolveTargetView::Grabber, trimmed);
     if trimmed.is_empty() {
+        job.fail();
         return Err("El enlace está vacío.".to_string());
     }
     let requested_quality = quality.clone();
     let (config_snapshot, download_dir, tasks) =
-        resolve_url_tasks(app, state, trimmed, quality, audio_options).await?;
+        match resolve_url_tasks(app, state, trimmed, quality, audio_options).await {
+            Ok(value) => value,
+            Err(error) => {
+                job.fail();
+                return Err(error);
+            }
+        };
+    let total_items = tasks.len();
+    job.progress(total_items);
     let platform = tasks[0].provider.clone();
     let quality_value = if is_ytdlp_platform(&platform) {
         let resolved_quality = tasks
@@ -1936,11 +2132,13 @@ async fn capture_url_to_linkgrabber(
         quality_value,
         tasks,
     );
-    let packages = state
-        .linkgrabber
-        .add_package(package.clone())
-        .await
-        .map_err(|error| redact_config_secrets(&error, &config_snapshot))?;
+    let packages = match state.linkgrabber.add_package(package.clone()).await {
+        Ok(packages) => packages,
+        Err(error) => {
+            job.fail();
+            return Err(redact_config_secrets(&error, &config_snapshot));
+        }
+    };
     emit_linkgrabber_updated(app, &packages);
     emit_log(
         app,
@@ -1948,6 +2146,7 @@ async fn capture_url_to_linkgrabber(
         format!("Enlace capturado en el Capturador ({platform}): {title}"),
         None,
     );
+    job.finish(Some(total_items));
     Ok(package)
 }
 
@@ -4510,5 +4709,61 @@ mod tests {
         assert!(validate_playable_media_task(&relative_task, &download_dir).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_progress_event_serializes_structured_snake_case_fields() {
+        let event = ResolveProgressEvent {
+            job_id: "job-123".to_string(),
+            phase: ResolvePhase::Progress,
+            target_view: ResolveTargetView::Grabber,
+            message: "@creador".to_string(),
+            items_found: Some(683),
+        };
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["job_id"], "job-123");
+        assert_eq!(value["phase"], "progress");
+        assert_eq!(value["target_view"], "grabber");
+        assert_eq!(value["message"], "@creador");
+        assert_eq!(value["items_found"], 683);
+
+        let finished = ResolveProgressEvent {
+            job_id: "job-456".to_string(),
+            phase: ResolvePhase::Finished,
+            target_view: ResolveTargetView::Downloads,
+            message: "archivo".to_string(),
+            items_found: None,
+        };
+        let value = serde_json::to_value(&finished).unwrap();
+        assert_eq!(value["phase"], "finished");
+        assert_eq!(value["target_view"], "downloads");
+        assert!(value.get("items_found").is_none());
+
+        let error = ResolveProgressEvent {
+            job_id: "job-789".to_string(),
+            phase: ResolvePhase::Error,
+            target_view: ResolveTargetView::Grabber,
+            message: "URL".to_string(),
+            items_found: None,
+        };
+        assert_eq!(serde_json::to_value(&error).unwrap()["phase"], "error");
+    }
+
+    #[test]
+    fn resolution_subject_prefers_handle_and_truncates_safely() {
+        assert_eq!(
+            resolution_subject("https://example.test/@creador/video/123"),
+            "@creador"
+        );
+        assert_eq!(
+            resolution_subject("https://example.test/galeria/archivo.png"),
+            "galeria"
+        );
+        assert_eq!(resolution_subject("https://example.test/12345"), "12345");
+        let long = format!("https://example.test/{}", "a".repeat(40));
+        let label = resolution_subject(&long);
+        assert!(label.ends_with('…'));
+        assert_eq!(label.chars().count(), 29);
+        assert_eq!(resolution_subject("   "), "URL");
     }
 }

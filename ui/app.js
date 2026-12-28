@@ -110,6 +110,7 @@
     selectedTaskIds: new Set(),
     searchQuery: "",
     downloadsSearchQuery: "",
+    resolveJobs: new Map(),
     deleteTarget: null,
     deleteBusy: false,
     batchBusy: false,
@@ -401,6 +402,12 @@
       "about-channel-beta",
       "about-channel-badge",
       "about-channel-note",
+      "resolve-pill",
+      "resolve-pill-text",
+      "resolve-banner-grabber",
+      "resolve-banner-grabber-text",
+      "resolve-banner-downloads",
+      "resolve-banner-downloads-text",
       "about-quit-btn",
       "about-update-panel",
       "about-update-text",
@@ -538,6 +545,9 @@
         type: "linkgrabber-capture-result",
         payload: event ? event.payload : null,
       });
+    });
+    await listen("resolve-progress", (event) => {
+      routeBackendEvent({ type: "resolve-progress", payload: event ? event.payload : null });
     });
     await listen("config-updated", (event) => {
       routeBackendEvent({ type: "config-updated", payload: event ? event.payload : null });
@@ -725,8 +735,123 @@
     updateDashboard();
   }
 
+  function normalizeResolveJobPayload(payload) {
+    if (!payload || typeof payload !== "object") {
+      return null;
+    }
+    const jobIdRaw = payload.job_id !== undefined ? payload.job_id : payload.jobId;
+    const jobId = typeof jobIdRaw === "string" ? jobIdRaw.trim() : "";
+    if (!jobId) {
+      return null;
+    }
+    const phaseRaw = typeof payload.phase === "string" ? payload.phase.trim().toLowerCase() : "";
+    if (!["started", "progress", "finished", "error"].includes(phaseRaw)) {
+      return null;
+    }
+    const targetRaw = payload.target_view !== undefined ? payload.target_view : payload.targetView;
+    const targetView =
+      String(targetRaw || "")
+        .trim()
+        .toLowerCase() === "grabber"
+        ? "grabber"
+        : "downloads";
+    const message = typeof payload.message === "string" ? payload.message.trim() : "";
+    const itemsRaw = payload.items_found !== undefined ? payload.items_found : payload.itemsFound;
+    const itemsFound =
+      typeof itemsRaw === "number" && Number.isFinite(itemsRaw) && itemsRaw >= 0
+        ? Math.round(itemsRaw)
+        : null;
+    return { jobId, phase: phaseRaw, targetView, message, itemsFound };
+  }
+
+  function formatResolveJobText(job, activeCount) {
+    if (activeCount > 1) {
+      return t("resolver.analyzingMany", { count: activeCount });
+    }
+    const label = job && job.message ? job.message : t("resolver.defaultLabel");
+    let text = t("resolver.analyzing", { label });
+    if (job && job.itemsFound !== null) {
+      const itemsText =
+        job.itemsFound === 1
+          ? t("resolver.itemOne")
+          : t("resolver.itemsMany", { count: job.itemsFound });
+      text += " · " + itemsText;
+    }
+    return text;
+  }
+
+  function renderResolveProgressUi() {
+    const jobs = Array.from(state.resolveJobs.values());
+    const activeCount = jobs.length;
+    if (els.resolvePill) {
+      setHidden(els.resolvePill, activeCount === 0);
+      if (activeCount > 0) {
+        const latest = jobs[jobs.length - 1];
+        const text = formatResolveJobText(latest, activeCount);
+        setText(els.resolvePillText, text);
+        setAttr(els.resolvePill, "aria-label", text);
+      } else {
+        setText(els.resolvePillText, "");
+      }
+    }
+    for (const [view, banner, textElement] of [
+      ["grabber", els.resolveBannerGrabber, els.resolveBannerGrabberText],
+      ["downloads", els.resolveBannerDownloads, els.resolveBannerDownloadsText],
+    ]) {
+      if (!banner) {
+        continue;
+      }
+      const viewJobs = jobs.filter((job) => job.targetView === view);
+      const show = viewJobs.length > 0;
+      setHidden(banner, !show);
+      if (show) {
+        const latest = viewJobs[viewJobs.length - 1];
+        setText(textElement, formatResolveJobText(latest, viewJobs.length));
+      } else {
+        setText(textElement, "");
+      }
+    }
+  }
+
+  function handleResolveProgressEvent(payload) {
+    const job = normalizeResolveJobPayload(payload);
+    if (!job) {
+      return;
+    }
+    if (job.phase === "finished" || job.phase === "error") {
+      state.resolveJobs.delete(job.jobId);
+    } else {
+      const previous = state.resolveJobs.get(job.jobId);
+      state.resolveJobs.set(job.jobId, {
+        jobId: job.jobId,
+        targetView: job.targetView,
+        message: job.message || (previous ? previous.message : ""),
+        itemsFound:
+          job.itemsFound !== null
+            ? job.itemsFound
+            : previous && previous.itemsFound !== undefined
+              ? previous.itemsFound
+              : null,
+      });
+    }
+    renderResolveProgressUi();
+  }
+
+  function handleResolvePillClick() {
+    const jobs = Array.from(state.resolveJobs.values());
+    if (jobs.length === 0) {
+      return;
+    }
+    const latest = jobs[jobs.length - 1];
+    showView(latest.targetView === "grabber" ? "linkgrabber" : "downloads");
+  }
+
   function handleBackendEvent(event) {
     if (!event) {
+      return;
+    }
+    if (event.type === "resolve-progress") {
+      handleResolveProgressEvent(event.payload);
       return;
     }
     if (event.type === "metrics-updated") {
@@ -1095,6 +1220,9 @@
     });
     document.addEventListener("keydown", handleGlobalKeydown);
     document.addEventListener("pointerdown", handleDocumentPointerDown);
+    if (els.resolvePill) {
+      els.resolvePill.addEventListener("click", handleResolvePillClick);
+    }
 
     if (els.themeToggle) {
       els.themeToggle.addEventListener("click", handleThemeToggle);
@@ -2664,6 +2792,9 @@
     try {
       const moved = await invoke("start_linkgrabber_package", { packageId });
       const count = Number(moved) || 0;
+      if (count > 0) {
+        showView("downloads");
+      }
       showToast(
         count === 1
           ? t("toast.grabberMovedOne")
@@ -2721,6 +2852,9 @@
     try {
       const moved = await invoke("start_all_linkgrabber");
       const count = Number(moved) || 0;
+      if (count > 0) {
+        showView("downloads");
+      }
       showToast(
         count > 0
           ? count === 1
@@ -3692,6 +3826,7 @@
     updateDashboard();
     updateDashboardRecent();
     updateLiveUpdateProgressUi();
+    renderResolveProgressUi();
     if (
       window.MediaGlassPlayer &&
       typeof window.MediaGlassPlayer.refreshTranslations === "function"

@@ -628,5 +628,15 @@
     "playbackError": "Could not play the media file.",
     "previewAria": "Media preview",
     "pause": "Pause"
+  },
+  "resolver": {
+    "analyzing": "Analyzing {label}",
+    "analyzingMany": "Analyzing {count} links",
+    "itemOne": "1 item",
+    "itemsMany": "{count} items",
+    "defaultLabel": "link",
+    "pillAria": "View target of active link analysis",
+    "pillTitle": "Go to target view",
+    "bannerAria": "Link analysis in progress"
   }
 }

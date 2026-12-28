@@ -324,6 +324,11 @@
 
           <!-- Vista: Capturador de enlaces -->
           <section id="view-linkgrabber" class="view view-linkgrabber" data-view-panel="linkgrabber" data-i18n-aria="nav.titleLinkgrabber" aria-label="Capturador de enlaces" hidden>
+            <div id="resolve-banner-grabber" class="resolve-banner glass" role="status" aria-live="polite" data-i18n-aria="resolver.bannerAria" aria-label="Análisis de enlaces en curso" hidden>
+              <span class="resolve-spinner" aria-hidden="true"></span>
+              <span id="resolve-banner-grabber-text" class="resolve-banner-text"></span>
+              <span class="resolve-banner-bar" aria-hidden="true"><span class="resolve-banner-bar-fill"></span></span>
+            </div>
             <div class="grabber-toolbar glass">
               <div class="grabber-toolbar-copy">
                 <h3 data-i18n="linkgrabber.heading">Paquetes en espera</h3>
@@ -350,6 +355,11 @@
 
           <!-- Vista: Descargas -->
           <section id="view-downloads" class="view view-downloads" data-view-panel="downloads" data-i18n-aria="nav.downloads" aria-label="Descargas" hidden>
+            <div id="resolve-banner-downloads" class="resolve-banner glass" role="status" aria-live="polite" data-i18n-aria="resolver.bannerAria" aria-label="Análisis de enlaces en curso" hidden>
+              <span class="resolve-spinner" aria-hidden="true"></span>
+              <span id="resolve-banner-downloads-text" class="resolve-banner-text"></span>
+              <span class="resolve-banner-bar" aria-hidden="true"><span class="resolve-banner-bar-fill"></span></span>
+            </div>
             <div class="queue-surface glass">
               <div class="downloads-toolbar">
                 <div class="downloads-toolbar-row">
@@ -880,6 +890,10 @@ https://www.gnu.org/licenses/gpl-3.0.html</pre>
           <strong id="status-progress">0% · 0 / 0</strong>
           <div class="status-mini-bar" aria-hidden="true"><div id="status-progress-fill"></div></div>
         </div>
+        <button id="resolve-pill" class="status-group resolve-pill" type="button" hidden data-i18n-aria="resolver.pillAria" aria-label="Ver análisis de enlaces en curso" data-i18n-title="resolver.pillTitle" title="Ir a la vista de destino">
+          <span class="resolve-spinner" aria-hidden="true"></span>
+          <span id="resolve-pill-text" class="resolve-pill-text" aria-live="polite"></span>
+        </button>
         <div class="status-global-controls" role="group" data-i18n-aria="common.engineControlsAria" aria-label="Controles globales del motor">
           <button id="pause-btn" class="status-btn" type="button" data-i18n-title="common.pauseQueueTitle" title="Pausar la cola">
             <svg id="pause-icon" class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true" focusable="false">
