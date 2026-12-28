@@ -28,6 +28,7 @@ use url::Url;
 use zip::ZipArchive;
 
 use crate::core::queue::{DownloadingProgress, GroupCompletion, QueueControl, QueueManager};
+use crate::core::task_delta::queue_task_delta;
 use crate::ffmpeg::ensure_ffmpeg;
 use crate::models::{
     part_path_for, validate_audio_format, validate_audio_quality, DownloadTask, LogEvent,
@@ -444,9 +445,10 @@ pub fn emit_queue(app: &AppHandle, tasks: &[DownloadTask]) {
     );
 }
 
-/// Emite task-progress a partir de una tarea.
+/// Emite task-progress a partir de una tarea y encola el delta coalescido.
 pub fn emit_progress(app: &AppHandle, task: &DownloadTask) {
     let _ = app.emit(EVENT_TASK_PROGRESS, TaskProgressEvent::from(task));
+    queue_task_delta(app, std::slice::from_ref(task));
 }
 
 /// Emite una entrada para el panel de registro.
@@ -559,6 +561,7 @@ fn emit_progress_with_speed(app: &AppHandle, task: &DownloadTask, speed_bps: u64
     let mut event = TaskProgressEvent::from(task);
     event.speed_bps = speed_bps;
     let _ = app.emit(EVENT_TASK_PROGRESS, event);
+    queue_task_delta(app, std::slice::from_ref(task));
 }
 
 /// Devuelve (tamaño, nombre) si el archivo final de la tarea ya existe con
@@ -702,7 +705,6 @@ async fn run_download_loop(
                     continue;
                 }
 
-                emit_queue_snapshot(&app, &queue).await;
                 emit_progress(&app, &task);
                 emit_log(
                     &app,
@@ -897,7 +899,6 @@ async fn run_task_with_retries(
                         Some(&task.id),
                     ),
                 }
-                emit_queue_snapshot(app, queue).await;
                 emit_log(
                     app,
                     "warn",
@@ -1851,7 +1852,6 @@ async fn pause_and_persist(
 ) -> Result<Outcome, DownloadError> {
     match queue.mark_paused(task_id).await {
         Ok(Some(updated)) => {
-            emit_queue_snapshot(app, queue).await;
             emit_progress(app, &updated);
             emit_log(
                 app,
@@ -1886,7 +1886,6 @@ async fn finish_completed(
     match queue.mark_completed(&task.id, downloaded).await {
         Ok(Some(updated)) => {
             marked_completed = true;
-            emit_queue_snapshot(app, queue).await;
             emit_progress(app, &updated);
             emit_log(
                 app,
@@ -1920,7 +1919,6 @@ async fn finish_completed(
 async fn finish_failed(queue: &QueueManager, task: &DownloadTask, reason: &str, app: &AppHandle) {
     match queue.mark_failed(&task.id, reason).await {
         Ok(Some(updated)) => {
-            emit_queue_snapshot(app, queue).await;
             emit_progress(app, &updated);
             emit_log(
                 app,

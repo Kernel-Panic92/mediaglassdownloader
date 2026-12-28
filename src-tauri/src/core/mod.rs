@@ -6,4 +6,5 @@ pub mod linkgrabber;
 pub mod queue;
 pub mod resolve_progress;
 pub mod secrets;
+pub mod task_delta;
 pub mod thumbnails;

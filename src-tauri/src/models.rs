@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 pub const EVENT_QUEUE_UPDATED: &str = "queue-updated";
 /// Evento emitido con el progreso de una descarga individual.
 pub const EVENT_TASK_PROGRESS: &str = "task-progress";
+/// Evento incremental con solo las tareas que cambiaron (delta de cola).
+pub const EVENT_TASK_DELTA: &str = "task-delta";
 /// Evento emitido para el panel de registro de la interfaz.
 pub const EVENT_LOG: &str = "log";
 /// Evento emitido cada 500 ms con la velocidad y ETA globales de la cola.
@@ -183,6 +185,12 @@ pub struct PlayableMediaInfo {
 /// Evento "queue-updated": la cola completa tal como queda persistida.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct QueueUpdatedEvent {
+    pub tasks: Vec<DownloadTask>,
+}
+
+/// Evento "task-delta": solo las tareas que cambiaron desde el último lote.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskDeltaEvent {
     pub tasks: Vec<DownloadTask>,
 }
 

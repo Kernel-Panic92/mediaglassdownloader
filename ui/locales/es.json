@@ -637,6 +637,8 @@
     "defaultLabel": "enlace",
     "pillAria": "Ver el destino de los análisis en curso",
     "pillTitle": "Ir a la vista de destino",
-    "bannerAria": "Análisis de enlaces en curso"
+    "bannerAria": "Análisis de enlaces en curso",
+    "cancel": "Cancelar",
+    "cancelAria": "Cancelar análisis de enlaces"
   }
 }

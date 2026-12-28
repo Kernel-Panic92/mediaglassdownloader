@@ -6,6 +6,7 @@ mod ffmpeg;
 mod models;
 mod providers;
 
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -26,13 +27,12 @@ use tokio::sync::{oneshot, watch, Mutex};
 use url::Url;
 
 use crate::core::clipboard::{is_supported_clipboard_link, ClipboardUrlDeduper};
-use crate::core::downloader::{
-    emit_log, emit_queue, run_download_worker, set_notifications_enabled,
-};
+use crate::core::downloader::{emit_log, run_download_worker, set_notifications_enabled};
 use crate::core::linkgrabber::{LinkGrabberManager, LinkGrabberStore, LinkPackage};
 use crate::core::queue::{ConfigStore, QueueControl, QueueManager, QueueStore};
 use crate::core::resolve_progress::{emit_resolve_progress, ResolvePhase, ResolveTargetView};
 use crate::core::secrets::default_secret_store;
+use crate::core::task_delta::{queue_queue_snapshot, queue_task_delta};
 use crate::core::thumbnails::ThumbnailCache;
 use crate::models::{
     default_audio_format, default_audio_quality, normalize_update_channel, normalize_window_size,
@@ -222,6 +222,7 @@ struct AppState {
     window_save_scheduled: AtomicBool,
     tray_menu_items: StdMutex<Option<TrayMenuItems>>,
     search_cancel: StdMutex<Option<oneshot::Sender<()>>>,
+    resolve_cancel: Arc<StdMutex<HashMap<String, Arc<AtomicBool>>>>,
 }
 
 impl Drop for AppState {
@@ -952,7 +953,11 @@ async fn toggle_queue_from_tray(app: AppHandle) {
     if running {
         state.control_tx.send_replace(QueueControl::Paused);
         match state.queue.pause_active().await {
-            Ok(tasks) => emit_queue(&app, &tasks),
+            Ok(mutation) => {
+                if !mutation.changed.is_empty() {
+                    queue_task_delta(&app, &mutation.changed);
+                }
+            }
             Err(error) => emit_log(
                 &app,
                 "error",
@@ -969,7 +974,11 @@ async fn toggle_queue_from_tray(app: AppHandle) {
         );
     } else {
         match state.queue.resume_paused().await {
-            Ok(tasks) => emit_queue(&app, &tasks),
+            Ok(mutation) => {
+                if !mutation.changed.is_empty() {
+                    queue_task_delta(&app, &mutation.changed);
+                }
+            }
             Err(error) => emit_log(
                 &app,
                 "error",
@@ -1778,6 +1787,31 @@ fn resolution_subject(url: &str) -> String {
         .path_segments()
         .map(|segments| segments.filter(|segment| !segment.is_empty()).collect())
         .unwrap_or_default();
+    let is_pixiv_host = parsed.host_str().is_some_and(|host| {
+        let host = host.to_ascii_lowercase();
+        host == "pixiv.net" || host.ends_with(".pixiv.net")
+    });
+    if is_pixiv_host {
+        let users_index = if segments
+            .first()
+            .is_some_and(|segment| segment.eq_ignore_ascii_case("en"))
+        {
+            1
+        } else {
+            0
+        };
+        if segments
+            .get(users_index)
+            .is_some_and(|segment| segment.eq_ignore_ascii_case("users"))
+        {
+            if let Some(profile_id) = segments
+                .get(users_index + 1)
+                .filter(|segment| segment.chars().all(|character| character.is_ascii_digit()))
+            {
+                return format!("Pixiv #{profile_id}");
+            }
+        }
+    }
     if let Some(handle) = segments.iter().find(|segment| segment.starts_with('@')) {
         return short_resolution_label(handle);
     }
@@ -1800,16 +1834,24 @@ fn resolution_subject(url: &str) -> String {
 /// tempranos, cancelaciones o pánicos (Drop emite error si quedó incompleta).
 struct ResolveProgressJob {
     app: AppHandle,
+    cancellations: Arc<StdMutex<HashMap<String, Arc<AtomicBool>>>>,
     job_id: String,
     target_view: ResolveTargetView,
     message: String,
+    cancel: Arc<AtomicBool>,
     completed: bool,
 }
 
 impl ResolveProgressJob {
-    fn start(app: &AppHandle, target_view: ResolveTargetView, url: &str) -> Self {
+    fn start(app: &AppHandle, state: &AppState, target_view: ResolveTargetView, url: &str) -> Self {
         let job_id = uuid::Uuid::new_v4().to_string();
         let message = resolution_subject(url);
+        let cancel = Arc::new(AtomicBool::new(false));
+        state
+            .resolve_cancel
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(job_id.clone(), Arc::clone(&cancel));
         emit_resolve_progress(
             app,
             &job_id,
@@ -1820,11 +1862,24 @@ impl ResolveProgressJob {
         );
         Self {
             app: app.clone(),
+            cancellations: Arc::clone(&state.resolve_cancel),
             job_id,
             target_view,
             message,
+            cancel,
             completed: false,
         }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    fn unregister(&self) {
+        self.cancellations
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&self.job_id);
     }
 
     fn progress(&self, items_found: usize) {
@@ -1839,6 +1894,7 @@ impl ResolveProgressJob {
     }
 
     fn finish(mut self, items_found: Option<usize>) {
+        self.unregister();
         emit_resolve_progress(
             &self.app,
             &self.job_id,
@@ -1851,6 +1907,7 @@ impl ResolveProgressJob {
     }
 
     fn fail(mut self) {
+        self.unregister();
         emit_resolve_progress(
             &self.app,
             &self.job_id,
@@ -1866,6 +1923,7 @@ impl ResolveProgressJob {
 impl Drop for ResolveProgressJob {
     fn drop(&mut self) {
         if !self.completed {
+            self.unregister();
             emit_resolve_progress(
                 &self.app,
                 &self.job_id,
@@ -1935,7 +1993,11 @@ async fn resolve_url_tasks(
         resolve_job_id: progress_job.map(|job| job.job_id.clone()),
         resolve_target_view: progress_job.map(|job| job.target_view),
         resolve_message: progress_job.map(|job| job.message.clone()),
+        cancel_flag: progress_job.map(|job| Arc::clone(&job.cancel)),
     };
+    if progress_job.is_some_and(ResolveProgressJob::is_cancelled) {
+        return Err("Resolución cancelada.".to_string());
+    }
     let mut tasks = match state
         .registry
         .resolve_with_context(
@@ -1959,6 +2021,9 @@ async fn resolve_url_tasks(
             return Err(safe_error);
         }
     };
+    if progress_job.is_some_and(ResolveProgressJob::is_cancelled) {
+        return Err("Resolución cancelada.".to_string());
+    }
     if tasks.is_empty() {
         return Err("El enlace no produjo ninguna descarga.".to_string());
     }
@@ -1978,7 +2043,7 @@ async fn enqueue_url_internal(
     audio_options: AudioRequestOptions,
 ) -> Result<usize, String> {
     let url = url.trim().to_string();
-    let job = ResolveProgressJob::start(app, ResolveTargetView::Downloads, &url);
+    let job = ResolveProgressJob::start(app, state, ResolveTargetView::Downloads, &url);
     if url.is_empty() {
         job.fail();
         return Err(
@@ -2013,7 +2078,7 @@ async fn enqueue_url_internal(
     };
 
     let snapshot = state.queue.snapshot().await;
-    emit_queue(app, &snapshot);
+    queue_queue_snapshot(app, snapshot);
     let noun = if added.len() == 1 {
         "tarea agregada"
     } else {
@@ -2059,7 +2124,7 @@ async fn capture_url_to_linkgrabber(
     audio_options: AudioRequestOptions,
 ) -> Result<LinkPackage, String> {
     let trimmed = url.trim();
-    let job = ResolveProgressJob::start(app, ResolveTargetView::Grabber, trimmed);
+    let job = ResolveProgressJob::start(app, state, ResolveTargetView::Grabber, trimmed);
     if trimmed.is_empty() {
         job.fail();
         return Err("El enlace está vacío.".to_string());
@@ -2284,7 +2349,7 @@ async fn start_linkgrabber_package(
         }
     };
     let queue_snapshot = state.queue.snapshot().await;
-    emit_queue(&app, &queue_snapshot);
+    queue_queue_snapshot(&app, queue_snapshot);
     let packages = state.linkgrabber.snapshot().await;
     emit_linkgrabber_updated(&app, &packages);
     emit_log(
@@ -2328,7 +2393,7 @@ async fn start_all_linkgrabber(
         }
     };
     let queue_snapshot = state.queue.snapshot().await;
-    emit_queue(&app, &queue_snapshot);
+    queue_queue_snapshot(&app, queue_snapshot);
     let remaining = state.linkgrabber.snapshot().await;
     emit_linkgrabber_updated(&app, &remaining);
     emit_log(
@@ -2423,7 +2488,7 @@ async fn pause_queue(
 ) -> Result<Vec<DownloadTask>, String> {
     // El watch se actualiza primero para que el motor deje de tomar tareas.
     state.control_tx.send_replace(QueueControl::Paused);
-    let tasks = state.queue.pause_active().await.map_err(|error| {
+    let mutation = state.queue.pause_active().await.map_err(|error| {
         emit_log(
             &app,
             "error",
@@ -2432,14 +2497,16 @@ async fn pause_queue(
         );
         error
     })?;
-    emit_queue(&app, &tasks);
+    if !mutation.changed.is_empty() {
+        queue_task_delta(&app, &mutation.changed);
+    }
     emit_log(
         &app,
         "info",
         "Cola pausada. Las descargas activas se detienen entre bloques.",
         None,
     );
-    Ok(tasks)
+    Ok(mutation.tasks)
 }
 
 #[tauri::command]
@@ -2447,7 +2514,7 @@ async fn resume_queue(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<DownloadTask>, String> {
-    let tasks = state.queue.resume_paused().await.map_err(|error| {
+    let mutation = state.queue.resume_paused().await.map_err(|error| {
         emit_log(
             &app,
             "error",
@@ -2456,10 +2523,12 @@ async fn resume_queue(
         );
         error
     })?;
-    emit_queue(&app, &tasks);
+    if !mutation.changed.is_empty() {
+        queue_task_delta(&app, &mutation.changed);
+    }
     state.control_tx.send_replace(QueueControl::Running);
     emit_log(&app, "info", "Cola reanudada.", None);
-    Ok(tasks)
+    Ok(mutation.tasks)
 }
 
 #[tauri::command]
@@ -2474,7 +2543,7 @@ async fn retry_failed(
         .iter()
         .filter(|task| task.status.is_failed())
         .count();
-    let tasks = state.queue.retry_failed().await.map_err(|error| {
+    let mutation = state.queue.retry_failed().await.map_err(|error| {
         emit_log(
             &app,
             "error",
@@ -2483,7 +2552,9 @@ async fn retry_failed(
         );
         error
     })?;
-    emit_queue(&app, &tasks);
+    if !mutation.changed.is_empty() {
+        queue_task_delta(&app, &mutation.changed);
+    }
     if failed_count > 0 {
         let noun = if failed_count == 1 {
             "tarea fallida devuelta"
@@ -2497,7 +2568,7 @@ async fn retry_failed(
             None,
         );
     }
-    Ok(tasks)
+    Ok(mutation.tasks)
 }
 
 #[tauri::command]
@@ -2521,7 +2592,7 @@ async fn clear_completed(
         );
         error
     })?;
-    emit_queue(&app, &tasks);
+    queue_queue_snapshot(&app, tasks.clone());
     if completed_count > 0 {
         let noun = if completed_count == 1 {
             "tarea completada eliminada"
@@ -2545,7 +2616,7 @@ async fn pause_tasks(
     state: State<'_, AppState>,
     ids: Vec<String>,
 ) -> Result<Vec<DownloadTask>, String> {
-    let tasks = state.queue.pause_tasks(&ids).await.map_err(|error| {
+    let mutation = state.queue.pause_tasks(&ids).await.map_err(|error| {
         emit_log(
             &app,
             "error",
@@ -2554,7 +2625,9 @@ async fn pause_tasks(
         );
         error
     })?;
-    emit_queue(&app, &tasks);
+    if !mutation.changed.is_empty() {
+        queue_task_delta(&app, &mutation.changed);
+    }
     if !ids.is_empty() {
         emit_log(
             &app,
@@ -2567,7 +2640,7 @@ async fn pause_tasks(
             None,
         );
     }
-    Ok(tasks)
+    Ok(mutation.tasks)
 }
 
 /// Reanuda las pausadas seleccionadas y reintenta las fallidas seleccionadas.
@@ -2577,7 +2650,7 @@ async fn resume_tasks(
     state: State<'_, AppState>,
     ids: Vec<String>,
 ) -> Result<Vec<DownloadTask>, String> {
-    let tasks = state.queue.resume_tasks(&ids).await.map_err(|error| {
+    let mutation = state.queue.resume_tasks(&ids).await.map_err(|error| {
         emit_log(
             &app,
             "error",
@@ -2586,9 +2659,11 @@ async fn resume_tasks(
         );
         error
     })?;
+    if !mutation.changed.is_empty() {
+        queue_task_delta(&app, &mutation.changed);
+    }
     state.control_tx.send_replace(QueueControl::Running);
     emit_control_event(&app, QueueControl::Running);
-    emit_queue(&app, &tasks);
     if !ids.is_empty() {
         emit_log(
             &app,
@@ -2601,7 +2676,7 @@ async fn resume_tasks(
             None,
         );
     }
-    Ok(tasks)
+    Ok(mutation.tasks)
 }
 
 /// Cancela las tareas seleccionadas activas o en cola y las deja pausadas.
@@ -2611,7 +2686,7 @@ async fn cancel_tasks(
     state: State<'_, AppState>,
     ids: Vec<String>,
 ) -> Result<Vec<DownloadTask>, String> {
-    let tasks = state.queue.cancel_tasks(&ids).await.map_err(|error| {
+    let mutation = state.queue.cancel_tasks(&ids).await.map_err(|error| {
         emit_log(
             &app,
             "error",
@@ -2620,7 +2695,9 @@ async fn cancel_tasks(
         );
         error
     })?;
-    emit_queue(&app, &tasks);
+    if !mutation.changed.is_empty() {
+        queue_task_delta(&app, &mutation.changed);
+    }
     if !ids.is_empty() {
         emit_log(
             &app,
@@ -2633,7 +2710,7 @@ async fn cancel_tasks(
             None,
         );
     }
-    Ok(tasks)
+    Ok(mutation.tasks)
 }
 
 /// Detiene todas las descargas activas y en cola, dejándolas pausadas.
@@ -2645,7 +2722,7 @@ async fn stop_queue(
     // Primero se pausa el motor para que no reclame tareas nuevas.
     state.control_tx.send_replace(QueueControl::Paused);
     emit_control_event(&app, QueueControl::Paused);
-    let tasks = state.queue.stop_all().await.map_err(|error| {
+    let mutation = state.queue.stop_all().await.map_err(|error| {
         emit_log(
             &app,
             "error",
@@ -2654,14 +2731,16 @@ async fn stop_queue(
         );
         error
     })?;
-    emit_queue(&app, &tasks);
+    if !mutation.changed.is_empty() {
+        queue_task_delta(&app, &mutation.changed);
+    }
     emit_log(
         &app,
         "info",
         "Descargas detenidas. Puedes reanudarlas cuando quieras.",
         None,
     );
-    Ok(tasks)
+    Ok(mutation.tasks)
 }
 
 /// Abre una carpeta existente en el Explorador de Windows.
@@ -2726,7 +2805,7 @@ async fn remove_tasks(
         })?;
 
     let snapshot = state.queue.snapshot().await;
-    emit_queue(&app, &snapshot);
+    queue_queue_snapshot(&app, snapshot);
     if removed > 0 {
         let noun = if removed == 1 {
             "tarea eliminada"
@@ -2776,7 +2855,7 @@ async fn remove_group(
         })?;
 
     let snapshot = state.queue.snapshot().await;
-    emit_queue(&app, &snapshot);
+    queue_queue_snapshot(&app, snapshot);
     if removed > 0 {
         let noun = if removed == 1 {
             "tarea eliminada"
@@ -2796,6 +2875,26 @@ async fn remove_group(
         );
     }
     Ok(())
+}
+
+#[tauri::command]
+fn cancel_resolve_job(state: State<'_, AppState>, job_id: String) -> Result<bool, String> {
+    let job_id = job_id.trim();
+    if job_id.is_empty() {
+        return Err("El identificador de análisis no es válido.".to_string());
+    }
+    let found = if let Some(flag) = state
+        .resolve_cancel
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(job_id)
+    {
+        flag.store(true, Ordering::Relaxed);
+        true
+    } else {
+        false
+    };
+    Ok(found)
 }
 
 #[tauri::command]
@@ -3933,6 +4032,7 @@ fn main() {
                 window_save_scheduled: AtomicBool::new(false),
                 tray_menu_items: StdMutex::new(None),
                 search_cancel: StdMutex::new(None),
+                resolve_cancel: Arc::new(StdMutex::new(HashMap::new())),
             });
 
             setup_system_tray(app, startup_clipboard, &config.language)?;
@@ -4044,7 +4144,8 @@ fn main() {
             quit_app,
             copy_diagnostic_info,
             open_file,
-            get_playable_media
+            get_playable_media,
+            cancel_resolve_job
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar MediaGlass");
@@ -4807,5 +4908,29 @@ mod tests {
         assert!(label.ends_with('…'));
         assert_eq!(label.chars().count(), 29);
         assert_eq!(resolution_subject("   "), "URL");
+    }
+
+    #[test]
+    fn resolution_subject_shows_pixiv_profile_id() {
+        assert_eq!(
+            resolution_subject("https://www.pixiv.net/users/12345678"),
+            "Pixiv #12345678"
+        );
+        assert_eq!(
+            resolution_subject("https://www.pixiv.net/en/users/987654"),
+            "Pixiv #987654"
+        );
+        assert_eq!(
+            resolution_subject("https://pixiv.net/en/users/555/illustrations?foo=1"),
+            "Pixiv #555"
+        );
+        assert_eq!(
+            resolution_subject("https://example.test/users/12345678"),
+            "users"
+        );
+        assert_eq!(
+            resolution_subject("https://www.pixiv.net/artworks/12345678"),
+            "artworks"
+        );
     }
 }
