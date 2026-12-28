@@ -34,6 +34,7 @@
   const GITHUB_ISSUES_URL = GITHUB_REPO_URL + "/issues";
   const GPL_LICENSE_URL = "https://www.gnu.org/licenses/gpl-3.0.html";
   const DOWNLOADS_FILTER_KEY = "mediaglass.downloads.filter";
+  const THEME_STORAGE_KEY = "mediaglass.theme";
   const AUTO_UPDATE_CHECK_DELAY_MS = 5000;
   const AUTO_UPDATE_CHECK_INTERVAL_MS = 12 * 60 * 60 * 1000;
   const LAST_UPDATE_CHECK_KEY = "mediaglass.lastUpdateCheck";
@@ -317,6 +318,7 @@
       "task-template",
       "log-template",
       "theme-label",
+      "theme-toggle",
       "status-engine",
       "status-engine-label",
       "status-speed",
@@ -939,17 +941,71 @@
     });
     document.addEventListener("keydown", handleGlobalKeydown);
 
+    if (els.themeToggle) {
+      els.themeToggle.addEventListener("click", handleThemeToggle);
+    }
+    initTheme();
+  }
+
+  function getSystemTheme() {
+    if (typeof window.matchMedia !== "function") {
+      return "light";
+    }
+    return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  }
+
+  function getStoredTheme() {
+    const raw = readStorageValue(THEME_STORAGE_KEY);
+    return raw === "light" || raw === "dark" ? raw : null;
+  }
+
+  function currentTheme() {
+    return document.documentElement.dataset.theme === "dark" ? "dark" : "light";
+  }
+
+  function applyTheme(theme) {
+    const normalized = theme === "dark" ? "dark" : "light";
+    document.documentElement.dataset.theme = normalized;
+    updateThemeLabel();
+    return normalized;
+  }
+
+  function handleThemeToggle() {
+    const next = currentTheme() === "dark" ? "light" : "dark";
+    writeStorageValue(THEME_STORAGE_KEY, next);
+    applyTheme(next);
+  }
+
+  function initTheme() {
+    applyTheme(getStoredTheme() || getSystemTheme());
+    if (typeof window.matchMedia !== "function") {
+      return;
+    }
     const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
+    const handleSystemChange = () => {
+      if (!getStoredTheme()) {
+        applyTheme(getSystemTheme());
+      }
+    };
     if (typeof darkQuery.addEventListener === "function") {
-      darkQuery.addEventListener("change", updateThemeLabel);
+      darkQuery.addEventListener("change", handleSystemChange);
     } else if (typeof darkQuery.addListener === "function") {
-      darkQuery.addListener(updateThemeLabel);
+      darkQuery.addListener(handleSystemChange);
     }
   }
 
   function updateThemeLabel() {
-    const dark = window.matchMedia("(prefers-color-scheme: dark)").matches;
-    els.themeLabel.textContent = dark ? t("common.dark") : t("common.light");
+    if (!els.themeLabel) {
+      return;
+    }
+    const dark = currentTheme() === "dark";
+    const label = dark ? t("common.dark") : t("common.light");
+    els.themeLabel.textContent = label;
+    if (els.themeToggle) {
+      els.themeToggle.setAttribute("aria-pressed", dark ? "true" : "false");
+      els.themeToggle.setAttribute("title", t("common.themeToggle"));
+      els.themeToggle.setAttribute("aria-label", t("common.themeToggleAria", { theme: label }));
+    }
   }
 
   function disableInterface() {
@@ -1942,7 +1998,8 @@
     if (!payload || typeof payload !== "object") {
       return;
     }
-    const message = typeof payload.message === "string" ? payload.message.trim() : "";
+    const raw = typeof payload.message === "string" ? payload.message.trim() : "";
+    const message = localizeErrorMessage(raw, "");
     if (message) {
       showToast(message, payload.success ? "success" : "info");
     }
@@ -3080,7 +3137,8 @@
     if (!payload || typeof payload !== "object") {
       return;
     }
-    const message = typeof payload.message === "string" ? payload.message.trim() : "";
+    const raw = typeof payload.message === "string" ? payload.message.trim() : "";
+    const message = localizeErrorMessage(raw, "");
     if (!message) {
       return;
     }
@@ -5230,17 +5288,28 @@
     }, 160);
   }
 
+  function localizeErrorMessage(raw, fallback) {
+    const message = typeof raw === "string" ? raw.trim() : "";
+    if (!message) {
+      return fallback;
+    }
+    if (message === "ERR_UNSUPPORTED_URL" || message.includes("ERR_UNSUPPORTED_URL")) {
+      return t("errors.unsupportedUrl");
+    }
+    return message;
+  }
+
   function normalizeError(error) {
     const fallback = t("common.unexpectedError");
     if (typeof error === "string") {
-      return error.trim() || fallback;
+      return localizeErrorMessage(error, fallback);
     }
     if (error && typeof error.message === "string") {
-      return error.message.trim() || fallback;
+      return localizeErrorMessage(error.message, fallback);
     }
     try {
       const text = JSON.stringify(error);
-      return text && text !== "{}" ? text : fallback;
+      return text && text !== "{}" ? localizeErrorMessage(text, fallback) : fallback;
     } catch (_error) {
       return fallback;
     }

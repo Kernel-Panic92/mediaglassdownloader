@@ -57,16 +57,26 @@ pub fn canonical_platform(value: &str) -> Option<&'static str> {
 pub fn is_ytdlp_platform(provider: &str) -> bool {
     canonical_platform(provider).is_some()
 }
+/// Código de error estable para URLs no soportadas por yt-dlp.
+pub const ERROR_CODE_UNSUPPORTED_URL: &str = "ERR_UNSUPPORTED_URL";
 pub(crate) const YT_DLP_PROGRESS_MARKER: &str = "MGPROG|";
 const YT_DLP_PROGRESS_TEMPLATE: &str = "download:MGPROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s";
 
-/// Traduce errores conocidos de yt-dlp a mensajes claros para el usuario.
+/// Detecta si yt-dlp rechazó el enlace por no tener un extractor compatible.
+pub(crate) fn is_unsupported_url_error(stderr: &str) -> bool {
+    stderr.to_ascii_lowercase().contains("unsupported url")
+}
+
+/// Traduce errores conocidos de yt-dlp a mensajes claros o códigos localizables.
 pub(crate) fn friendly_ytdlp_error(
     stderr: &str,
     platform: &str,
     source_url: &str,
 ) -> Option<String> {
     let normalized = stderr.to_ascii_lowercase().replace('’', "'");
+    if is_unsupported_url_error(stderr) {
+        return Some(ERROR_CODE_UNSUPPORTED_URL.to_string());
+    }
     if normalized.contains("isn't available to everyone")
         || normalized.contains("login required")
         || normalized.contains("requires authentication")
@@ -330,6 +340,48 @@ fn ytdlp_target(
         url: url.to_string(),
         is_playlist,
     })
+}
+
+/// Dominios multimedia con soporte nativo/prioritario de yt-dlp.
+const KNOWN_YTDLP_DOMAINS: &[&str] = &[
+    "youtube.com",
+    "youtu.be",
+    "tiktok.com",
+    "instagram.com",
+    "instagr.am",
+    "reddit.com",
+    "redd.it",
+    "twitch.tv",
+    "facebook.com",
+    "fb.watch",
+    "fb.com",
+    "vimeo.com",
+    "soundcloud.com",
+    "bandcamp.com",
+    "bilibili.com",
+    "b23.tv",
+    "kick.com",
+    "pinterest.com",
+    "pin.it",
+];
+
+/// Indica si la URL pertenece a una plataforma multimedia conocida de yt-dlp.
+/// Estas URLs se enrutan directamente a yt-dlp sin sondeo HEAD adicional.
+pub fn is_known_ytdlp_media_url(url: &str) -> bool {
+    if parse_ytdlp_url(url).is_some_and(|target| target.platform != "yt-dlp") {
+        return true;
+    }
+    let Ok(parsed) = Url::parse(url.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host_matches(&host, KNOWN_YTDLP_DOMAINS)
 }
 
 /// Detecta enlaces de YouTube, TikTok, Instagram, Reddit, Twitch, Facebook,
@@ -1308,9 +1360,6 @@ async fn fetch_yt_dlp_metadata_json(
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        if let Some(message) = friendly_ytdlp_error(&stderr, target.platform, &target.url) {
-            return Err(message);
-        }
         let detail = stderr
             .lines()
             .rev()
@@ -1318,6 +1367,18 @@ async fn fetch_yt_dlp_metadata_json(
             .find(|line| !line.is_empty())
             .unwrap_or("error desconocido");
         let detail: String = detail.chars().take(180).collect();
+        if let Some(message) = friendly_ytdlp_error(&stderr, target.platform, &target.url) {
+            if message == ERROR_CODE_UNSUPPORTED_URL {
+                // El detalle técnico queda solo en el registro/diagnóstico.
+                emit_log(
+                    app,
+                    "warn",
+                    format!("yt-dlp no soporta la URL: {detail}"),
+                    None,
+                );
+            }
+            return Err(message);
+        }
         return Err(format!("yt-dlp no pudo analizar el enlace: {detail}"));
     }
 
@@ -1648,6 +1709,19 @@ mod tests {
         assert!(file_name.is_ascii());
         assert!(file_name.ends_with(" [dQw4w9WgXcQ].mp4"));
         assert!(!file_name.contains('🏳'));
+    }
+
+    #[test]
+    fn test_ytdlp_unsupported_url_maps_to_friendly_error_code() {
+        let stderr = "ERROR: Unsupported URL: https://www.icloud.com/iclouddrive/abc";
+        assert_eq!(
+            friendly_ytdlp_error(stderr, "yt-dlp", "https://www.icloud.com/iclouddrive/abc")
+                .as_deref(),
+            Some(ERROR_CODE_UNSUPPORTED_URL)
+        );
+        assert!(is_unsupported_url_error(
+            "ERROR: Unsupported URL: https://example.com/share"
+        ));
     }
 
     #[test]

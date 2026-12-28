@@ -10,7 +10,9 @@ use async_trait::async_trait;
 use tauri::AppHandle;
 
 use crate::models::{DownloadTask, PostProcess, XSession};
-use crate::providers::direct::DirectHttpProvider;
+use crate::providers::direct::{
+    build_direct_tasks, parse_direct_url, probe_direct_download, DirectHttpProvider,
+};
 use crate::providers::hosters::{
     DropboxProvider, GDriveProvider, GofileProvider, MediaFireProvider, PixeldrainProvider,
 };
@@ -207,6 +209,117 @@ impl ProviderRegistry {
             .map(|provider| &**provider)
     }
 
+    /// Proveedores dedicados (Pixiv, X, hosters) sin los respaldos genéricos.
+    fn dedicated_provider_for(&self, url: &str) -> Option<&dyn PlatformProvider> {
+        self.providers
+            .iter()
+            .find(|provider| {
+                let name = provider.name();
+                name != "Directo" && name != "yt-dlp" && provider.can_handle(url)
+            })
+            .map(|provider| &**provider)
+    }
+
+    fn ytdlp_provider(&self) -> Option<&dyn PlatformProvider> {
+        self.providers
+            .iter()
+            .find(|provider| provider.name() == "yt-dlp")
+            .map(|provider| &**provider)
+    }
+
+    /// Indica si una URL debe capturarse automáticamente desde el portapapeles.
+    /// Solo acepta providers conocidos, plataformas multimedia soportadas o
+    /// archivos directos con extensión reconocida; las páginas SPA y hosts
+    /// genéricos se ignoran silenciosamente.
+    pub fn is_clipboard_capture_url(&self, url: &str) -> bool {
+        let trimmed = url.trim();
+        if trimmed.is_empty() || trimmed.split_whitespace().count() != 1 {
+            return false;
+        }
+        if self.dedicated_provider_for(trimmed).is_some() {
+            return true;
+        }
+        if ytdlp::is_known_ytdlp_media_url(trimmed) {
+            return true;
+        }
+        parse_direct_url(trimmed).is_some()
+    }
+
+    /// Enrutamiento inteligente: dedicados -> yt-dlp conocido -> directo por
+    /// extensión o sondeo HEAD seguro -> respaldo controlado de yt-dlp.
+    async fn resolve_routed(
+        &self,
+        url: &str,
+        dest_dir: &str,
+        auth_token: Option<&str>,
+        x_session: Option<&XSession>,
+        context: Option<&ResolveContext>,
+    ) -> Result<Vec<DownloadTask>, String> {
+        if let Some(provider) = self.dedicated_provider_for(url) {
+            return match context {
+                Some(context) => {
+                    provider
+                        .resolve_tasks_with_context(url, dest_dir, auth_token, x_session, context)
+                        .await
+                }
+                None => {
+                    provider
+                        .resolve_tasks_with_session(url, dest_dir, auth_token, x_session)
+                        .await
+                }
+            };
+        }
+
+        if ytdlp::is_known_ytdlp_media_url(url) {
+            if let Some(provider) = self.ytdlp_provider() {
+                return match context {
+                    Some(context) => {
+                        provider
+                            .resolve_tasks_with_context(
+                                url, dest_dir, auth_token, x_session, context,
+                            )
+                            .await
+                    }
+                    None => {
+                        provider
+                            .resolve_tasks_with_session(url, dest_dir, auth_token, x_session)
+                            .await
+                    }
+                };
+            }
+        }
+
+        if let Some(target) = parse_direct_url(url) {
+            return build_direct_tasks(&target, dest_dir);
+        }
+
+        if let Some(target) = probe_direct_download(url).await {
+            return build_direct_tasks(&target, dest_dir);
+        }
+
+        if let Some(provider) = self.ytdlp_provider() {
+            if provider.can_handle(url) {
+                return match context {
+                    Some(context) => {
+                        provider
+                            .resolve_tasks_with_context(
+                                url, dest_dir, auth_token, x_session, context,
+                            )
+                            .await
+                    }
+                    None => {
+                        provider
+                            .resolve_tasks_with_session(url, dest_dir, auth_token, x_session)
+                            .await
+                    }
+                };
+            }
+        }
+
+        Err("URL no soportada. Se admiten enlaces de Pixiv, X/Twitter, YouTube y archivos directos HTTP/HTTPS."
+            .to_string())
+    }
+
     /// Devuelve el nombre de la plataforma detectada para mostrar el badge.
     pub fn detect(&self, url: &str) -> Option<&'static str> {
         self.provider_for(url)
@@ -234,12 +347,7 @@ impl ProviderRegistry {
         auth_token: Option<&str>,
         x_session: Option<&XSession>,
     ) -> Result<Vec<DownloadTask>, String> {
-        let provider = self.provider_for(url).ok_or_else(|| {
-            "URL no soportada. Se admiten enlaces de Pixiv, X/Twitter, YouTube y archivos directos HTTP/HTTPS."
-                .to_string()
-        })?;
-        provider
-            .resolve_tasks_with_session(url, dest_dir, auth_token, x_session)
+        self.resolve_routed(url, dest_dir, auth_token, x_session, None)
             .await
     }
 
@@ -252,12 +360,7 @@ impl ProviderRegistry {
         x_session: Option<&XSession>,
         context: &ResolveContext,
     ) -> Result<Vec<DownloadTask>, String> {
-        let provider = self.provider_for(url).ok_or_else(|| {
-            "URL no soportada. Se admiten enlaces de Pixiv, X/Twitter, YouTube y archivos directos HTTP/HTTPS."
-                .to_string()
-        })?;
-        provider
-            .resolve_tasks_with_context(url, dest_dir, auth_token, x_session, context)
+        self.resolve_routed(url, dest_dir, auth_token, x_session, Some(context))
             .await
     }
 }

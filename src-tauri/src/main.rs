@@ -24,7 +24,7 @@ use tauri_plugin_updater::UpdaterExt;
 use tokio::sync::{oneshot, watch, Mutex};
 use url::Url;
 
-use crate::core::clipboard::ClipboardUrlDeduper;
+use crate::core::clipboard::{is_supported_clipboard_link, ClipboardUrlDeduper};
 use crate::core::downloader::{
     emit_log, emit_queue, run_download_worker, set_notifications_enabled,
 };
@@ -932,7 +932,9 @@ fn start_clipboard_monitor(app: AppHandle) {
             let detected = {
                 let state = app.state::<AppState>();
                 deduper.observe(&text, |candidate| {
-                    state.registry.provider_for(candidate).is_some()
+                    is_supported_clipboard_link(candidate, |url| {
+                        state.registry.is_clipboard_capture_url(url)
+                    })
                 })
             };
             let Some(url) = detected else {
