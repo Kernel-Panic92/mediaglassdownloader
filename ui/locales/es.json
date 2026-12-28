@@ -628,5 +628,15 @@
     "playbackError": "No se pudo reproducir el archivo multimedia.",
     "previewAria": "Vista previa multimedia",
     "pause": "Pausar"
+  },
+  "resolver": {
+    "analyzing": "Analizando {label}",
+    "analyzingMany": "Analizando {count} enlaces",
+    "itemOne": "1 medio",
+    "itemsMany": "{count} medios",
+    "defaultLabel": "enlace",
+    "pillAria": "Ver el destino de los análisis en curso",
+    "pillTitle": "Ir a la vista de destino",
+    "bannerAria": "Análisis de enlaces en curso"
   }
 }
