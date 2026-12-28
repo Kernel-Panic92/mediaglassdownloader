@@ -182,10 +182,11 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          if gh release view beta >/dev/null 2>&1; then
-            gh release upload beta dist/beta.json --clobber
+          if gh release view beta --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload beta dist/beta.json --clobber --repo "$GITHUB_REPOSITORY"
           else
-            gh release create beta --target "$GITHUB_SHA" --title "MediaGlass Beta" --notes "Canal beta de MediaGlass (pre-releases desde dev)." --prerelease --latest=false
-            gh release upload beta dist/beta.json --clobber
+            gh release create beta --target "$GITHUB_SHA" --title "MediaGlass Beta" --notes "Canal beta de MediaGlass (pre-releases desde dev)." --prerelease --latest=false --repo "$GITHUB_REPOSITORY"
+            gh release upload beta dist/beta.json --clobber --repo "$GITHUB_REPOSITORY"
           fi
