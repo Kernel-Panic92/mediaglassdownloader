@@ -6,7 +6,7 @@ mod ffmpeg;
 mod models;
 mod providers;
 
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -36,9 +36,10 @@ use crate::core::thumbnails::ThumbnailCache;
 use crate::models::{
     default_audio_format, default_audio_quality, normalize_update_channel, normalize_window_size,
     now_unix_secs, validate_audio_format, validate_audio_quality, validate_update_channel,
-    AppConfig, ClipboardAutoEnqueueEvent, ClipboardUrlEvent, DownloadTask, SearchResultItem,
-    TaskStatus, WindowVisibilityEvent, XSession, EVENT_CLIPBOARD_URL_DETECTED,
-    EVENT_CONFIG_UPDATED, EVENT_QUEUE_CONTROL_UPDATED, EVENT_WINDOW_VISIBILITY_CHANGED,
+    AppConfig, ClipboardAutoEnqueueEvent, ClipboardUrlEvent, DownloadTask, PlayableMediaInfo,
+    PostProcess, SearchResultItem, TaskStatus, WindowVisibilityEvent, XSession,
+    EVENT_CLIPBOARD_URL_DETECTED, EVENT_CONFIG_UPDATED, EVENT_QUEUE_CONTROL_UPDATED,
+    EVENT_WINDOW_VISIBILITY_CHANGED,
 };
 use crate::providers::pixiv::{
     build_login_url, exchange_code_for_refresh_token, extract_auth_code, generate_pkce_pair,
@@ -94,6 +95,96 @@ fn updater_for_channel(
         .build()
         .map_err(|error| format!("No se pudo inicializar el actualizador: {error}"))
 }
+/// Lista blanca estricta de extensiones reproducibles (audio, video e imagen).
+const PLAYABLE_MEDIA_WHITELIST: &[(&str, &str, &str)] = &[
+    ("mp3", "audio", "audio/mpeg"),
+    ("m4a", "audio", "audio/mp4"),
+    ("aac", "audio", "audio/aac"),
+    ("opus", "audio", "audio/ogg"),
+    ("ogg", "audio", "audio/ogg"),
+    ("flac", "audio", "audio/flac"),
+    ("wav", "audio", "audio/wav"),
+    ("mp4", "video", "video/mp4"),
+    ("webm", "video", "video/webm"),
+    ("png", "image", "image/png"),
+    ("jpg", "image", "image/jpeg"),
+    ("jpeg", "image", "image/jpeg"),
+    ("webp", "image", "image/webp"),
+    ("gif", "image", "image/gif"),
+];
+
+#[derive(Debug)]
+struct ValidatedPlayableMedia {
+    path: PathBuf,
+    media_kind: &'static str,
+    mime: &'static str,
+    size_bytes: u64,
+}
+
+fn playable_media_rule(path: &Path) -> Option<(&'static str, &'static str)> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    PLAYABLE_MEDIA_WHITELIST
+        .iter()
+        .find(|(candidate, _, _)| *candidate == extension)
+        .map(|(_, kind, mime)| (*kind, *mime))
+}
+
+fn playable_media_path(task: &DownloadTask) -> &str {
+    match &task.post_process {
+        Some(PostProcess::UgoiraToGif {
+            output_gif_path, ..
+        }) if !output_gif_path.trim().is_empty() => output_gif_path.trim(),
+        _ => task.dest_path.trim(),
+    }
+}
+
+/// Valida que una tarea completada apunte a un archivo multimedia permitido
+/// dentro del directorio de descargas configurado (sin traversal ni ejecutables).
+fn validate_playable_media_task(
+    task: &DownloadTask,
+    download_dir: &str,
+) -> Result<ValidatedPlayableMedia, String> {
+    if !matches!(task.status, TaskStatus::Completed) {
+        return Err("Solo se pueden reproducir tareas completadas.".to_string());
+    }
+    let base_raw = download_dir.trim();
+    if base_raw.is_empty() {
+        return Err("La carpeta de descargas no está configurada.".to_string());
+    }
+    let target_raw = playable_media_path(task);
+    if target_raw.is_empty() {
+        return Err("La tarea no tiene una ruta de archivo válida.".to_string());
+    }
+    let target_path = Path::new(target_raw);
+    if !target_path.is_absolute()
+        || target_path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err("La ruta del archivo no es válida.".to_string());
+    }
+    let base = std::fs::canonicalize(base_raw)
+        .map_err(|_| "La carpeta de descargas permitida no está disponible.".to_string())?;
+    let canonical = std::fs::canonicalize(target_path)
+        .map_err(|_| "El archivo multimedia ya no está disponible.".to_string())?;
+    if !canonical.starts_with(&base) {
+        return Err("El archivo está fuera de la carpeta de descargas permitida.".to_string());
+    }
+    let metadata = std::fs::metadata(&canonical)
+        .map_err(|_| "No se pudo leer el archivo multimedia.".to_string())?;
+    if !metadata.is_file() {
+        return Err("La ruta indicada no corresponde a un archivo.".to_string());
+    }
+    let (media_kind, mime) = playable_media_rule(&canonical)
+        .ok_or_else(|| "Formato multimedia no permitido.".to_string())?;
+    Ok(ValidatedPlayableMedia {
+        path: canonical,
+        media_kind,
+        mime,
+        size_bytes: metadata.len(),
+    })
+}
+
 const STARTUP_RUN_KEY: &str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const STARTUP_VALUE_NAME: &str = "MediaGlass";
 const EVENT_LINKGRABBER_UPDATED: &str = "linkgrabber-updated";
@@ -3487,6 +3578,58 @@ async fn copy_diagnostic_info(
 }
 
 #[tauri::command]
+async fn get_playable_media(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<PlayableMediaInfo, String> {
+    let task_id = task_id.trim();
+    if task_id.is_empty() {
+        return Err("La tarea multimedia no es válida.".to_string());
+    }
+    let tasks = state.queue.snapshot().await;
+    let task = tasks
+        .iter()
+        .find(|candidate| candidate.id == task_id)
+        .ok_or_else(|| "La tarea multimedia no existe en la cola.".to_string())?;
+    let download_dir = state.config.lock().await.download_dir.clone();
+    let validated = validate_playable_media_task(task, &download_dir)?;
+
+    app.asset_protocol_scope()
+        .allow_file(&validated.path)
+        .map_err(|error| {
+            format!("No se pudo habilitar el acceso seguro al archivo multimedia: {error}")
+        })?;
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "La ventana principal no está disponible.".to_string())?;
+    let url = window
+        .convert_file_src(&validated.path, None)
+        .map_err(|error| format!("No se pudo preparar el recurso multimedia: {error}"))?;
+
+    let file_name = validated
+        .path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| task.file_name.clone());
+    let title = if task.title.trim().is_empty() {
+        file_name.clone()
+    } else {
+        task.title.trim().to_string()
+    };
+    Ok(PlayableMediaInfo {
+        task_id: task.id.clone(),
+        title,
+        file_name,
+        media_kind: validated.media_kind.to_string(),
+        mime: validated.mime.to_string(),
+        size_bytes: validated.size_bytes,
+        url,
+    })
+}
+
+#[tauri::command]
 fn open_file(path: String) -> Result<(), String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
@@ -3715,7 +3858,8 @@ fn main() {
             open_external_link,
             quit_app,
             copy_diagnostic_info,
-            open_file
+            open_file,
+            get_playable_media
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar MediaGlass");
@@ -4211,5 +4355,160 @@ mod tests {
         assert!(is_allowed_external_url(KOFI_URL));
         assert!(!is_allowed_kofi_url("https://ko-fi.com/otro"));
         assert!(!is_allowed_kofi_url("https://evil.example/ko-fi"));
+    }
+
+    fn playable_test_task(id: &str, path: &Path, status: TaskStatus) -> DownloadTask {
+        DownloadTask {
+            id: id.to_string(),
+            provider: "Directo".to_string(),
+            url: "https://example.test/media".to_string(),
+            title: "Archivo de prueba".to_string(),
+            page: 1,
+            page_count: 1,
+            file_name: path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("archivo")
+                .to_string(),
+            dest_path: path.to_string_lossy().into_owned(),
+            headers: std::collections::HashMap::new(),
+            status,
+            downloaded_bytes: 4,
+            total_bytes: Some(4),
+            error: None,
+            attempts: 0,
+            courtesy_delay_ms: 0,
+            created_at: 0,
+            group_id: String::new(),
+            group_title: String::new(),
+            group_dir: String::new(),
+            post_process: None,
+            thumbnail_url: None,
+            thumbnail_cache_key: None,
+            audio_only: false,
+            audio_format: None,
+            audio_quality: None,
+            embed_metadata: true,
+            embed_thumbnail: true,
+            youtube_quality: None,
+            youtube_cookies_browser: None,
+        }
+    }
+
+    #[test]
+    fn test_playable_media_accepts_completed_whitelisted_extensions() {
+        let dir = std::env::temp_dir().join(format!(
+            "mediaglass-playable-accept-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let download_dir = dir.to_string_lossy().into_owned();
+
+        for (extension, expected_kind, expected_mime) in PLAYABLE_MEDIA_WHITELIST {
+            let file = dir.join(format!("muestra.{extension}"));
+            std::fs::write(&file, b"data").unwrap();
+            let task = playable_test_task("task-ext", &file, TaskStatus::Completed);
+            let validated = validate_playable_media_task(&task, &download_dir)
+                .unwrap_or_else(|error| panic!("extensión {extension} rechazada: {error}"));
+            assert_eq!(validated.path, std::fs::canonicalize(&file).unwrap());
+            assert_eq!(validated.media_kind, *expected_kind);
+            assert_eq!(validated.mime, *expected_mime);
+            assert_eq!(validated.size_bytes, 4);
+        }
+
+        // Ugoira completado: se valida el GIF final, no el ZIP temporal.
+        let zip = dir.join("ugoira.zip");
+        let gif = dir.join("animacion.gif");
+        std::fs::write(&zip, b"zip").unwrap();
+        std::fs::write(&gif, b"gif-data").unwrap();
+        let mut ugoira = playable_test_task("task-ugoira", &zip, TaskStatus::Completed);
+        ugoira.post_process = Some(PostProcess::UgoiraToGif {
+            frames: Vec::new(),
+            output_gif_path: gif.to_string_lossy().into_owned(),
+        });
+        let validated = validate_playable_media_task(&ugoira, &download_dir).unwrap();
+        assert_eq!(validated.media_kind, "image");
+        assert_eq!(validated.mime, "image/gif");
+        assert_eq!(validated.path, std::fs::canonicalize(&gif).unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_playable_media_rejects_executables_and_incomplete_tasks() {
+        let dir = std::env::temp_dir().join(format!(
+            "mediaglass-playable-reject-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let download_dir = dir.to_string_lossy().into_owned();
+
+        for extension in ["exe", "bat", "ps1", "msi", "cmd", "lnk", "zip"] {
+            let file = dir.join(format!("peligro.{extension}"));
+            std::fs::write(&file, b"data").unwrap();
+            let task = playable_test_task("task-blocked", &file, TaskStatus::Completed);
+            assert!(
+                validate_playable_media_task(&task, &download_dir).is_err(),
+                "la extensión {extension} debe rechazarse"
+            );
+        }
+
+        let mp3 = dir.join("cancion.mp3");
+        std::fs::write(&mp3, b"audio").unwrap();
+        assert!(validate_playable_media_task(
+            &playable_test_task("task-ok", &mp3, TaskStatus::Completed),
+            &download_dir
+        )
+        .is_ok());
+        for status in [
+            TaskStatus::Queued,
+            TaskStatus::Downloading,
+            TaskStatus::Paused,
+            TaskStatus::Failed("error".to_string()),
+        ] {
+            let task = playable_test_task("task-incomplete", &mp3, status);
+            assert!(validate_playable_media_task(&task, &download_dir).is_err());
+        }
+
+        let missing = dir.join("inexistente.mp3");
+        let task = playable_test_task("task-missing", &missing, TaskStatus::Completed);
+        assert!(validate_playable_media_task(&task, &download_dir).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_playable_media_rejects_path_traversal() {
+        let root = std::env::temp_dir().join(format!(
+            "mediaglass-playable-traversal-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let downloads = root.join("downloads");
+        let nested = downloads.join("lote");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let inside_file = nested.join("valido.png");
+        let outside_file = outside.join("secreto.png");
+        std::fs::write(&inside_file, b"png").unwrap();
+        std::fs::write(&outside_file, b"png").unwrap();
+        let download_dir = downloads.to_string_lossy().into_owned();
+
+        let valid = playable_test_task("task-inside", &inside_file, TaskStatus::Completed);
+        assert!(validate_playable_media_task(&valid, &download_dir).is_ok());
+
+        let outside_task = playable_test_task("task-outside", &outside_file, TaskStatus::Completed);
+        assert!(validate_playable_media_task(&outside_task, &download_dir).is_err());
+
+        let traversal = downloads.join("..").join("outside").join("secreto.png");
+        let traversal_task =
+            playable_test_task("task-traversal", &traversal, TaskStatus::Completed);
+        assert!(validate_playable_media_task(&traversal_task, &download_dir).is_err());
+
+        let relative = PathBuf::from("downloads").join("lote").join("valido.png");
+        let relative_task = playable_test_task("task-relative", &relative, TaskStatus::Completed);
+        assert!(validate_playable_media_task(&relative_task, &download_dir).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

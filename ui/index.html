@@ -8,6 +8,7 @@
     <title>MediaGlass</title>
     <link rel="stylesheet" href="styles.css" />
     <script src="i18n.js" defer></script>
+    <script src="player.js" defer></script>
     <script src="app.js" defer></script>
   </head>
   <body>
@@ -1092,6 +1093,77 @@ https://www.gnu.org/licenses/gpl-3.0.html</pre>
       </div>
     </div>
 
+    <aside id="mini-player" class="mini-player glass" hidden role="region" data-i18n-aria="player.barAria" aria-label="Mini-reproductor de audio">
+      <div class="mini-player-art" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" focusable="false">
+          <path d="M9 18V5l11-2v13" />
+          <circle cx="6" cy="18" r="3" />
+          <circle cx="17" cy="16" r="3" />
+        </svg>
+      </div>
+      <div class="mini-player-main">
+        <div class="mini-player-head">
+          <p id="mini-player-title" class="mini-player-title"></p>
+          <p id="mini-player-meta" class="mini-player-meta"></p>
+        </div>
+        <div class="mini-player-progress-row">
+          <button id="mini-player-prev" class="mini-player-btn" type="button" data-i18n-aria="player.prev" aria-label="Audio anterior" data-i18n-title="player.prevTitle" title="Audio anterior">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M6 5v14" />
+              <path d="m18 6-9 6 9 6V6Z" />
+            </svg>
+          </button>
+          <button id="mini-player-play" class="mini-player-btn mini-player-play" type="button" data-i18n-aria="player.playPause" aria-label="Reproducir o pausar">
+            <svg id="mini-player-play-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false">
+              <path d="M8 5v14l11-7z" />
+            </svg>
+            <svg id="mini-player-pause-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false" hidden>
+              <path d="M7 5h4v14H7zM13 5h4v14h-4z" />
+            </svg>
+          </button>
+          <button id="mini-player-next" class="mini-player-btn" type="button" data-i18n-aria="player.next" aria-label="Audio siguiente" data-i18n-title="player.nextTitle" title="Audio siguiente">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M18 5v14" />
+              <path d="m6 6 9 6-9 6V6Z" />
+            </svg>
+          </button>
+          <span id="mini-player-current" class="mini-player-time">0:00</span>
+          <input id="mini-player-seek" class="mini-player-range" type="range" min="0" max="1000" step="1" value="0" data-i18n-aria="player.seekAria" aria-label="Progreso de reproducción" />
+          <span id="mini-player-duration" class="mini-player-time">0:00</span>
+        </div>
+      </div>
+      <div class="mini-player-volume">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+          <path d="M11 5 6 9H3v6h3l5 4V5Z" />
+          <path d="M15.5 8.5a5 5 0 0 1 0 7" />
+          <path d="M18.5 5.5a9 9 0 0 1 0 13" />
+        </svg>
+        <input id="mini-player-volume" class="mini-player-range mini-player-volume-range" type="range" min="0" max="100" step="1" value="100" data-i18n-aria="player.volumeAria" aria-label="Volumen" />
+      </div>
+      <button id="mini-player-close" class="mini-player-close" type="button" data-i18n-aria="player.close" aria-label="Cerrar reproductor" data-i18n-title="player.close" title="Cerrar reproductor">×</button>
+      <audio id="mini-player-audio" preload="metadata"></audio>
+    </aside>
+
+    <div id="media-preview-modal" class="modal-backdrop media-preview-backdrop" hidden>
+      <div class="modal-dialog media-preview-dialog glass" role="dialog" aria-modal="true" aria-labelledby="media-preview-title">
+        <div class="modal-head media-preview-head">
+          <div class="media-preview-heading">
+            <p id="media-preview-kind" class="eyebrow"></p>
+            <h3 id="media-preview-title"></h3>
+            <p id="media-preview-file" class="media-preview-file"></p>
+          </div>
+          <button id="media-preview-close" class="icon-btn" type="button" data-i18n-aria="player.modalClose" aria-label="Cerrar vista previa" data-i18n-title="common.closeEsc" title="Cerrar (Esc)">×</button>
+        </div>
+        <div class="media-preview-stage">
+          <video id="media-preview-video" class="media-preview-video" controls playsinline preload="metadata" hidden></video>
+          <img id="media-preview-image" class="media-preview-image" alt="" hidden />
+        </div>
+        <div class="media-preview-actions">
+          <button id="media-preview-open" class="btn btn-glass btn-tiny" type="button" data-i18n="player.openExternal">Abrir en reproductor predeterminado</button>
+        </div>
+      </div>
+    </div>
+
     <div id="toast-stack" class="toast-stack" aria-live="polite" aria-atomic="false"></div>
 
     <template id="group-template">
@@ -1173,6 +1245,12 @@ https://www.gnu.org/licenses/gpl-3.0.html</pre>
           </span>
           <span class="task-percent">0%</span>
           <div class="task-action-row">
+            <button class="btn btn-ghost btn-tiny task-play-btn" type="button" hidden data-i18n-aria="player.play" aria-label="Reproducir" data-i18n-title="player.play" title="Reproducir">
+              <svg class="btn-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false">
+                <path d="M8 5v14l11-7z" />
+              </svg>
+              <span class="task-play-label" data-i18n="player.play">Reproducir</span>
+            </button>
             <button class="btn btn-ghost btn-tiny task-folder-btn" type="button" hidden data-i18n-aria="downloads.groupOpenLabel" aria-label="Abrir carpeta" data-i18n-title="downloads.groupOpenTitle" title="Abrir la carpeta del lote">
               <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
                 <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />

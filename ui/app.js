@@ -443,9 +443,25 @@
      Arranque
      --------------------------------------------------------------------- */
 
+  function initPlayer() {
+    const player = window.MediaGlassPlayer;
+    if (!player || typeof player.init !== "function") {
+      return;
+    }
+    player.init({
+      onError: (message) => {
+        showToast(message || t("player.playbackError"), "error");
+      },
+      openExternal: (taskId) => {
+        void handleOpenTaskFile(taskId);
+      },
+    });
+  }
+
   async function init() {
     cacheElements();
     bindStaticEvents();
+    initPlayer();
     state.dismissedUpdateVersion = readDismissedUpdateVersion();
     state.filter = readStoredFilter() || "all";
     syncFilterPills();
@@ -1808,7 +1824,16 @@
   }
 
   function handleGlobalKeydown(event) {
+    const player = window.MediaGlassPlayer || null;
     if (event.key === "Escape") {
+      if (
+        player &&
+        typeof player.closePreviewIfOpen === "function" &&
+        player.closePreviewIfOpen()
+      ) {
+        event.preventDefault();
+        return;
+      }
       if (els.deleteModal && !els.deleteModal.hidden) {
         event.preventDefault();
         closeDeleteModal();
@@ -1822,6 +1847,21 @@
       if (isModalOpen()) {
         event.preventDefault();
         closeNewDownloadModal();
+        return;
+      }
+      if (
+        player &&
+        typeof player.closeAudioIfOpen === "function" &&
+        player.closeAudioIfOpen()
+      ) {
+        event.preventDefault();
+        return;
+      }
+    }
+    if (player && typeof player.handleSpace === "function") {
+      const blockingLayer =
+        (els.deleteModal && !els.deleteModal.hidden) || state.searchOpen || isModalOpen();
+      if (!blockingLayer && player.handleSpace(event)) {
         return;
       }
     }
@@ -3652,6 +3692,12 @@
     updateDashboard();
     updateDashboardRecent();
     updateLiveUpdateProgressUi();
+    if (
+      window.MediaGlassPlayer &&
+      typeof window.MediaGlassPlayer.refreshTranslations === "function"
+    ) {
+      window.MediaGlassPlayer.refreshTranslations();
+    }
   }
 
   async function handleYoutubeBrowserChange() {
@@ -4679,6 +4725,66 @@
     return task && typeof task.dest_path === "string" ? task.dest_path : "";
   }
 
+  const PLAYABLE_MEDIA_RULES = {
+    mp3: { kind: "audio" },
+    m4a: { kind: "audio" },
+    aac: { kind: "audio" },
+    opus: { kind: "audio" },
+    ogg: { kind: "audio" },
+    flac: { kind: "audio" },
+    wav: { kind: "audio" },
+    mp4: { kind: "video" },
+    webm: { kind: "video" },
+    png: { kind: "image" },
+    jpg: { kind: "image" },
+    jpeg: { kind: "image" },
+    webp: { kind: "image" },
+    gif: { kind: "image" },
+  };
+
+  function playableMediaForTask(task) {
+    const pathValue = taskOpenablePath(task);
+    const match = /\.([a-z0-9]+)$/i.exec(pathValue);
+    if (!match) {
+      return null;
+    }
+    return PLAYABLE_MEDIA_RULES[match[1].toLowerCase()] || null;
+  }
+
+  function visiblePlayableTaskIds(kind) {
+    const terms = currentSearchTerms();
+    const ids = [];
+    for (const group of state.groups) {
+      for (const task of group.tasks) {
+        const media = playableMediaForTask(task);
+        if (!media || media.kind !== kind) {
+          continue;
+        }
+        if (statusInfo(task.status).key !== "completed") {
+          continue;
+        }
+        if (matchesCurrentView(task, group, terms)) {
+          ids.push(task.id);
+        }
+      }
+    }
+    return ids;
+  }
+
+  async function handlePlayTask(taskId) {
+    const task = state.taskIndex.get(taskId);
+    if (!task || statusInfo(task.status).key !== "completed") {
+      return;
+    }
+    const media = playableMediaForTask(task);
+    const player = window.MediaGlassPlayer;
+    if (!media || !player || typeof player.openTask !== "function") {
+      return;
+    }
+    const queueIds = media.kind === "audio" ? visiblePlayableTaskIds("audio") : undefined;
+    await player.openTask(taskId, queueIds);
+  }
+
   async function handleOpenTaskFile(taskId) {
     const task = state.taskIndex.get(taskId);
     if (!task || statusInfo(task.status).key !== "completed") {
@@ -4723,6 +4829,8 @@
       error: hit(".task-error"),
       statusLabel: hit(".task-status-label"),
       percent: hit(".task-percent"),
+      playBtn: hit(".task-play-btn"),
+      playLabel: hit(".task-play-label"),
       folderBtn: hit(".task-folder-btn"),
       openBtn: hit(".task-open-btn"),
       removeBtn: hit(".task-remove-btn"),
@@ -4730,6 +4838,12 @@
     if (refs.checkbox) {
       refs.checkbox.addEventListener("change", () => {
         setTaskSelection(task.id, refs.checkbox.checked);
+      });
+    }
+    if (refs.playBtn) {
+      refs.playBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        void handlePlayTask(task.id);
       });
     }
     if (refs.folderBtn) {
@@ -4897,6 +5011,27 @@
     }
 
     const completed = info.key === "completed";
+    const playableMedia = completed ? playableMediaForTask(task) : null;
+    setHidden(refs.playBtn, !playableMedia);
+    if (playableMedia) {
+      const isAudio = playableMedia.kind === "audio";
+      const label = t(isAudio ? "player.play" : "player.preview");
+      const displayName =
+        (typeof task.file_name === "string" && task.file_name) ||
+        (typeof task.title === "string" && task.title) ||
+        "";
+      const titleText = t(isAudio ? "player.playTitle" : "player.previewTitle", {
+        name: displayName,
+      });
+      setText(refs.playLabel, label);
+      setAttr(refs.playBtn, "title", titleText);
+      setAttr(refs.playBtn, "aria-label", titleText);
+      refs.playBtn.dataset.mediaKind = playableMedia.kind;
+    } else {
+      removeAttr(refs.playBtn, "title");
+      removeAttr(refs.playBtn, "aria-label");
+      delete refs.playBtn.dataset.mediaKind;
+    }
     const taskGroup = state.groupIndex.get(taskGroupId(task));
     const isSingleGroup = Boolean(taskGroup && taskGroup.tasks.length === 1);
     const showFolder = completed && isSingleGroup && Boolean(taskGroup && taskGroup.dir);
