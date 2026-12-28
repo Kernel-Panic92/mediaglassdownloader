@@ -69,7 +69,9 @@
     "logWarn": "AVISO",
     "unknownErrorPeriod": "Error desconocido.",
     "closeToast": "Cerrar aviso",
-    "unexpectedError": "Ocurrió un error inesperado."
+    "unexpectedError": "Ocurrió un error inesperado.",
+    "themeToggle": "Cambiar entre tema claro y oscuro",
+    "themeToggleAria": "Tema actual: {theme}. Cambiar tema"
   },
   "nav": {
     "primaryAria": "Navegación principal",
@@ -536,5 +538,8 @@
     "addedOne": "1 descarga agregada a la cola.",
     "addedMany": "{count} descargas agregadas a la cola.",
     "filterEmptySearchTitle": "Sin resultados para la búsqueda"
+  },
+  "errors": {
+    "unsupportedUrl": "Este sitio o carpeta compartida aún no está soportado. Comprueba que el enlace sea público o intenta con un archivo directo."
   }
 }

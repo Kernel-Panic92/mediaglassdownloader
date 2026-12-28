@@ -69,7 +69,9 @@
     "logWarn": "WARN",
     "unknownErrorPeriod": "Unknown error.",
     "closeToast": "Close notification",
-    "unexpectedError": "An unexpected error occurred."
+    "unexpectedError": "An unexpected error occurred.",
+    "themeToggle": "Switch between light and dark theme",
+    "themeToggleAria": "Current theme: {theme}. Switch theme"
   },
   "nav": {
     "primaryAria": "Main navigation",
@@ -536,5 +538,8 @@
     "addedOne": "1 download added to the queue.",
     "addedMany": "{count} downloads added to the queue.",
     "filterEmptySearchTitle": "No search results"
+  },
+  "errors": {
+    "unsupportedUrl": "This site or shared folder isn't supported yet. Check that the link is public or try a direct file link."
   }
 }
