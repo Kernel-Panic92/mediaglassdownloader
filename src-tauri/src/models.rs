@@ -338,6 +338,9 @@ pub struct AppConfig {
     /// Calidad predeterminada de YouTube: best, 1080, 720 o audio.
     #[serde(default = "default_youtube_quality")]
     pub default_youtube_quality: String,
+    /// Canal de actualizaciones: "stable" (predeterminado) o "beta".
+    #[serde(default = "default_update_channel")]
+    pub update_channel: String,
     /// Formato de audio predeterminado para Modo Audio: mp3, m4a, opus o flac.
     #[serde(default = "default_audio_format")]
     pub audio_format: String,
@@ -399,6 +402,28 @@ fn default_language() -> String {
 
 fn default_youtube_quality() -> String {
     "best".to_string()
+}
+
+pub fn default_update_channel() -> String {
+    "stable".to_string()
+}
+
+/// Normaliza el canal de actualizaciones: solo "beta" es beta; cualquier otro
+/// valor (incluidas URLs o texto arbitrario) cae en "stable".
+pub fn normalize_update_channel(value: &str) -> String {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "beta" => "beta".to_string(),
+        _ => "stable".to_string(),
+    }
+}
+
+/// Validación estricta para comandos que cambian el canal.
+pub fn validate_update_channel(value: &str) -> Result<String, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "stable" => Ok("stable".to_string()),
+        "beta" => Ok("beta".to_string()),
+        _ => Err("Canal de actualizaciones no válido. Usa stable o beta.".to_string()),
+    }
 }
 
 pub fn default_audio_format() -> String {
@@ -522,6 +547,7 @@ impl Default for AppConfig {
             clipboard_auto_enqueue: true,
             notifications_enabled: true,
             default_youtube_quality: default_youtube_quality(),
+            update_channel: default_update_channel(),
             audio_format: default_audio_format(),
             audio_quality: default_audio_quality(),
             embed_metadata: true,
@@ -581,6 +607,27 @@ mod tests {
         assert_eq!(value["totalCount"], 5);
         assert!(value.get("speed_bps").is_none());
         assert!(value.get("eta_seconds").is_none());
+    }
+
+    #[test]
+    fn test_update_channel_normalization_defaults_to_stable() {
+        assert_eq!(normalize_update_channel("beta"), "beta");
+        assert_eq!(normalize_update_channel(" BETA "), "beta");
+        assert_eq!(normalize_update_channel("stable"), "stable");
+        assert_eq!(normalize_update_channel("nightly"), "stable");
+        assert_eq!(
+            normalize_update_channel("https://evil.example/latest.json"),
+            "stable"
+        );
+        assert_eq!(normalize_update_channel(""), "stable");
+        assert!(validate_update_channel("stable").is_ok());
+        assert!(validate_update_channel("beta").is_ok());
+        assert!(validate_update_channel("nightly").is_err());
+        assert!(validate_update_channel("https://evil.example").is_err());
+        let config = AppConfig::default();
+        assert_eq!(config.update_channel, "stable");
+        let legacy: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.update_channel, "stable");
     }
 
     #[test]

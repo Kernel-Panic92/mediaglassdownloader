@@ -474,7 +474,15 @@
     "kofiTitleAttr": "Open the voluntary support page on Ko-fi",
     "kofiAria": "Support the project on Ko-fi (voluntary)",
     "diagnosticsToast": "Diagnostic information copied to clipboard.",
-    "versionBadge": "v1.1.1 · Stable"
+    "versionBadge": "v1.1.1 · Stable",
+    "channelEyebrow": "Updates",
+    "channelTitle": "Update channel",
+    "channelSelectorAria": "Select update channel",
+    "channelStable": "Stable",
+    "channelBeta": "Beta",
+    "channelBetaBadge": "Beta",
+    "channelStableNote": "You receive stable releases published from main.",
+    "channelBetaNote": "Preliminary test builds from dev; may contain bugs."
   },
   "updater": {
     "newVersionAvailable": "New version available: v{version} (current v{current}).",
@@ -568,7 +576,9 @@
     "addedOne": "1 download added to the queue.",
     "addedMany": "{count} downloads added to the queue.",
     "filterEmptySearchTitle": "No search results",
-    "thumbnailCacheCleared": "Thumbnail cache cleared ({count} files)."
+    "thumbnailCacheCleared": "Thumbnail cache cleared ({count} files).",
+    "updateChannelChanged": "Update channel changed to {channel}.",
+    "updateChannelError": "Could not change the update channel."
   },
   "errors": {
     "unsupportedUrl": "This site or shared folder isn't supported yet. Check that the link is public or try a direct file link.",

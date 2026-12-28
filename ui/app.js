@@ -26,6 +26,14 @@
     return LANGUAGE_SETTINGS.includes(raw) ? raw : "auto";
   }
 
+  function normalizeUpdateChannel(value) {
+    return String(value || "")
+      .trim()
+      .toLowerCase() === "beta"
+      ? "beta"
+      : "stable";
+  }
+
   const MAX_RETRIES = 3;
   const MAX_LOGS = 250;
   const DETECT_DELAY_MS = 150;
@@ -149,6 +157,7 @@
       youtubeCookiesBrowser: "",
       startWithWindows: false,
       autoCheckUpdates: true,
+      updateChannel: "stable",
       language: "auto",
     },
     savedDownloadDir: "",
@@ -187,6 +196,7 @@
     accountsXCookiesParams: null,
     accountsXCookiesError: false,
     updatingCheck: false,
+    updateChannelBusy: false,
     updateInfo: null,
     updateError: null,
     liveUpdate: null,
@@ -386,6 +396,10 @@
       "about-engine-label",
       "about-check-updates-btn",
       "about-whats-new-btn",
+      "about-channel-stable",
+      "about-channel-beta",
+      "about-channel-badge",
+      "about-channel-note",
       "about-quit-btn",
       "about-update-panel",
       "about-update-text",
@@ -842,6 +856,7 @@
       youtubeCookiesBrowser: browser,
       startWithWindows: Boolean(source.startWithWindows),
       autoCheckUpdates: source.autoCheckUpdates !== false,
+      updateChannel: normalizeUpdateChannel(source.updateChannel),
       language: normalizeLanguageSetting(source.language),
     };
   }
@@ -903,6 +918,16 @@
     els.grabberStartAllBtn.addEventListener("click", handleStartAllGrabber);
     els.grabberClearBtn.addEventListener("click", handleClearGrabber);
     els.aboutCheckUpdatesBtn.addEventListener("click", handleCheckUpdates);
+    if (els.aboutChannelStable) {
+      els.aboutChannelStable.addEventListener("click", () =>
+        handleUpdateChannelChange("stable")
+      );
+    }
+    if (els.aboutChannelBeta) {
+      els.aboutChannelBeta.addEventListener("click", () =>
+        handleUpdateChannelChange("beta")
+      );
+    }
     els.aboutWhatsNewBtn.addEventListener("click", () => openExternalUrl(GITHUB_RELEASES_URL));
     els.aboutQuitBtn.addEventListener("click", handleQuitApp);
     els.aboutOpenReleaseBtn.addEventListener("click", handleOpenUpdateRelease);
@@ -3581,6 +3606,7 @@
     showView(state.activeView);
     updateConfigUi();
     updateConfigControls();
+    updateAboutUi();
     updateAddButton();
     updateLinkGrabberUi();
     updateModalContext();
@@ -3717,6 +3743,24 @@
         state.updatingCheck ? t("about.checkingUpdates") : t("about.checkUpdates")
       );
     }
+    const updateChannel = normalizeUpdateChannel(state.config.updateChannel);
+    for (const [button, channel] of [
+      [els.aboutChannelStable, "stable"],
+      [els.aboutChannelBeta, "beta"],
+    ]) {
+      if (!button) {
+        continue;
+      }
+      const active = updateChannel === channel;
+      button.classList.toggle("is-active", active);
+      button.setAttribute("aria-pressed", active ? "true" : "false");
+      button.disabled = state.updateChannelBusy || state.liveUpdateInstalling;
+    }
+    setHidden(els.aboutChannelBadge, updateChannel !== "beta");
+    setText(
+      els.aboutChannelNote,
+      t(updateChannel === "beta" ? "about.channelBetaNote" : "about.channelStableNote")
+    );
     let showPanel = false;
     let text = "";
     let showRelease = false;
@@ -4009,6 +4053,39 @@
       markUpdateCheckNow();
       void performAutoUpdateCheck();
     }, AUTO_UPDATE_CHECK_DELAY_MS);
+  }
+
+  async function handleUpdateChannelChange(channel) {
+    const normalized = normalizeUpdateChannel(channel);
+    if (state.updateChannelBusy || state.liveUpdateInstalling) {
+      return;
+    }
+    if (normalizeUpdateChannel(state.config.updateChannel) === normalized) {
+      return;
+    }
+    state.updateChannelBusy = true;
+    updateAboutUi();
+    try {
+      const result = await invoke("set_update_channel", { channel: normalized });
+      state.config = normalizeConfig(result);
+      state.updateInfo = null;
+      state.liveUpdate = null;
+      state.updateError = null;
+      applyUpdateNotification(null);
+      showToast(
+        t("toast.updateChannelChanged", {
+          channel: t(
+            normalized === "beta" ? "about.channelBeta" : "about.channelStable"
+          ),
+        }),
+        "success"
+      );
+    } catch (error) {
+      showToast(normalizeError(error) || t("toast.updateChannelError"), "error");
+    } finally {
+      state.updateChannelBusy = false;
+      updateAboutUi();
+    }
   }
 
   async function handleCheckUpdates() {

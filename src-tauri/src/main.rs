@@ -34,11 +34,11 @@ use crate::core::queue::{ConfigStore, QueueControl, QueueManager, QueueStore};
 use crate::core::secrets::default_secret_store;
 use crate::core::thumbnails::ThumbnailCache;
 use crate::models::{
-    default_audio_format, default_audio_quality, normalize_window_size, now_unix_secs,
-    validate_audio_format, validate_audio_quality, AppConfig, ClipboardAutoEnqueueEvent,
-    ClipboardUrlEvent, DownloadTask, SearchResultItem, TaskStatus, WindowVisibilityEvent, XSession,
-    EVENT_CLIPBOARD_URL_DETECTED, EVENT_CONFIG_UPDATED, EVENT_QUEUE_CONTROL_UPDATED,
-    EVENT_WINDOW_VISIBILITY_CHANGED,
+    default_audio_format, default_audio_quality, normalize_update_channel, normalize_window_size,
+    now_unix_secs, validate_audio_format, validate_audio_quality, validate_update_channel,
+    AppConfig, ClipboardAutoEnqueueEvent, ClipboardUrlEvent, DownloadTask, SearchResultItem,
+    TaskStatus, WindowVisibilityEvent, XSession, EVENT_CLIPBOARD_URL_DETECTED,
+    EVENT_CONFIG_UPDATED, EVENT_QUEUE_CONTROL_UPDATED, EVENT_WINDOW_VISIBILITY_CHANGED,
 };
 use crate::providers::pixiv::{
     build_login_url, exchange_code_for_refresh_token, extract_auth_code, generate_pkce_pair,
@@ -59,8 +59,41 @@ const GITHUB_RELEASES_PREFIX: &str =
 /// Única URL de apoyo voluntario aceptada por el comando dedicado de Ko-fi.
 const KOFI_URL: &str = "https://ko-fi.com/MediaGlassDownloaderMGD";
 const SUPPORTED_LANGUAGES: &[&str] = &["auto", "es", "en"];
-const GITHUB_LATEST_RELEASE_API_URL: &str =
-    "https://api.github.com/repos/Kernel-Panic92/mediaglassdownloader/releases/latest";
+/// Endpoint fijo del canal estable (nunca proviene del frontend).
+const STABLE_UPDATE_ENDPOINT: &str =
+    "https://github.com/Kernel-Panic92/mediaglassdownloader/releases/latest/download/latest.json";
+/// Endpoint fijo del canal beta (release móvil "beta").
+const BETA_UPDATE_ENDPOINT: &str =
+    "https://github.com/Kernel-Panic92/mediaglassdownloader/releases/download/beta/beta.json";
+
+fn update_endpoint_for_channel(channel: &str) -> &'static str {
+    match normalize_update_channel(channel).as_str() {
+        "beta" => BETA_UPDATE_ENDPOINT,
+        _ => STABLE_UPDATE_ENDPOINT,
+    }
+}
+
+async fn active_update_channel(app: &AppHandle) -> String {
+    let Some(state) = app.try_state::<AppState>() else {
+        return "stable".to_string();
+    };
+    let config = state.config.lock().await;
+    normalize_update_channel(&config.update_channel)
+}
+
+fn updater_for_channel(
+    app: &AppHandle,
+    channel: &str,
+) -> Result<tauri_plugin_updater::Updater, String> {
+    let endpoint = update_endpoint_for_channel(channel);
+    let endpoint_url = Url::parse(endpoint)
+        .map_err(|error| format!("No se pudo preparar el endpoint de actualizaciones: {error}"))?;
+    app.updater_builder()
+        .endpoints(vec![endpoint_url])
+        .map_err(|error| format!("No se pudo configurar el endpoint de actualizaciones: {error}"))?
+        .build()
+        .map_err(|error| format!("No se pudo inicializar el actualizador: {error}"))
+}
 const STARTUP_RUN_KEY: &str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const STARTUP_VALUE_NAME: &str = "MediaGlass";
 const EVENT_LINKGRABBER_UPDATED: &str = "linkgrabber-updated";
@@ -272,6 +305,7 @@ fn normalize_loaded_config(config: &mut AppConfig) {
         normalize_cookie_browser(config.youtube_cookies_browser.as_deref()).unwrap_or_default();
     config.default_youtube_quality =
         normalize_default_youtube_quality(&config.default_youtube_quality);
+    config.update_channel = normalize_update_channel(&config.update_channel);
     config.audio_format =
         validate_audio_format(&config.audio_format).unwrap_or_else(|_| default_audio_format());
     config.audio_quality =
@@ -581,9 +615,61 @@ fn parse_semver(value: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SemverParts {
+    core: (u64, u64, u64),
+    prerelease: Vec<String>,
+}
+
+fn parse_semver_parts(value: &str) -> Option<SemverParts> {
+    let trimmed = value.trim().trim_start_matches(['v', 'V']);
+    let without_build = trimmed.split('+').next().unwrap_or(trimmed);
+    let (core_text, prerelease_text) = match without_build.split_once('-') {
+        Some((core, prerelease)) => (core, Some(prerelease)),
+        None => (without_build, None),
+    };
+    let core = parse_semver(core_text)?;
+    let prerelease = prerelease_text
+        .map(|text| text.split('.').map(str::to_string).collect())
+        .unwrap_or_default();
+    Some(SemverParts { core, prerelease })
+}
+
+fn compare_prerelease(left: &[String], right: &[String]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    if left.is_empty() && right.is_empty() {
+        return Ordering::Equal;
+    }
+    if left.is_empty() {
+        return Ordering::Greater;
+    }
+    if right.is_empty() {
+        return Ordering::Less;
+    }
+    for (left_part, right_part) in left.iter().zip(right.iter()) {
+        let left_numeric = left_part.parse::<u64>().ok();
+        let right_numeric = right_part.parse::<u64>().ok();
+        let ordering = match (left_numeric, right_numeric) {
+            (Some(left), Some(right)) => left.cmp(&right),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => left_part.cmp(right_part),
+        };
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+    left.len().cmp(&right.len())
+}
+
 fn is_update_available(current: &str, latest: &str) -> bool {
-    match (parse_semver(current), parse_semver(latest)) {
-        (Some(current), Some(latest)) => latest > current,
+    match (parse_semver_parts(current), parse_semver_parts(latest)) {
+        (Some(current), Some(latest)) => {
+            latest.core > current.core
+                || (latest.core == current.core
+                    && compare_prerelease(&latest.prerelease, &current.prerelease)
+                        == std::cmp::Ordering::Greater)
+        }
         _ => false,
     }
 }
@@ -1248,6 +1334,7 @@ struct PublicConfig {
     clipboard_auto_enqueue: bool,
     notifications_enabled: bool,
     default_youtube_quality: String,
+    update_channel: String,
     audio_format: String,
     audio_quality: String,
     embed_metadata: bool,
@@ -1277,6 +1364,7 @@ impl PublicConfig {
             default_youtube_quality: normalize_default_youtube_quality(
                 &config.default_youtube_quality,
             ),
+            update_channel: normalize_update_channel(&config.update_channel),
             audio_format: validate_audio_format(&config.audio_format)
                 .unwrap_or_else(|_| default_audio_format()),
             audio_quality: validate_audio_quality(&config.audio_quality)
@@ -3044,72 +3132,76 @@ struct UpdateInfo {
 }
 
 #[tauri::command]
+async fn set_update_channel(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    channel: String,
+) -> Result<PublicConfig, String> {
+    let normalized = validate_update_channel(&channel)?;
+    let mut config = state.config.lock().await;
+    let mut updated = config.clone();
+    updated.update_channel = normalized.clone();
+    state
+        .config_store
+        .save_settings(&updated)
+        .map_err(|error| {
+            let safe_error = redact_config_secrets(&error, &updated);
+            emit_log(
+                &app,
+                "error",
+                format!("No se pudo guardar el canal de actualizaciones: {safe_error}"),
+                None,
+            );
+            safe_error
+        })?;
+    *config = updated.clone();
+    let public_config = PublicConfig::from_config(&config);
+    drop(config);
+    emit_config_updated(&app, &updated);
+    emit_log(
+        &app,
+        "info",
+        format!("Canal de actualizaciones cambiado a {normalized}."),
+        None,
+    );
+    Ok(public_config)
+}
+
+#[tauri::command]
 async fn check_for_updates(
     app: AppHandle,
     dismissed_version: Option<String>,
 ) -> Result<UpdateInfo, String> {
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(25))
-        .build()
-        .map_err(|error| format!("No se pudo preparar la consulta de actualizaciones: {error}"))?;
-    let response = client
-        .get(GITHUB_LATEST_RELEASE_API_URL)
-        .header(reqwest::header::USER_AGENT, "MediaGlass")
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-        .send()
+    let channel = active_update_channel(&app).await;
+    let updater = updater_for_channel(&app, &channel)?;
+    let update = updater
+        .check()
         .await
-        .map_err(|error| {
-            format!(
-                "No se pudo consultar GitHub para buscar actualizaciones: {}",
-                error.without_url()
-            )
-        })?;
-    let status = response.status();
-    if status == reqwest::StatusCode::NOT_FOUND {
-        return Err("Todavía no hay versiones publicadas en GitHub.".to_string());
+        .map_err(|error| format!("No se pudo consultar la actualización en vivo: {error}"))?;
+    let Some(update) = update else {
+        return Ok(UpdateInfo {
+            current_version: APP_VERSION.to_string(),
+            latest_version: APP_VERSION.to_string(),
+            update_available: false,
+            release_url: GITHUB_RELEASES_URL.to_string(),
+            release_name: None,
+        });
+    };
+    let latest_version = update.version.trim_start_matches(['v', 'V']).to_string();
+    if parse_semver(&latest_version).is_none() {
+        return Err(format!(
+            "El actualizador devolvió una versión no válida: {}",
+            update.version
+        ));
     }
-    if !status.is_success() {
-        let message = if matches!(
-            status,
-            reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::TOO_MANY_REQUESTS
-        ) {
-            "GitHub limitó temporalmente las consultas. Inténtalo de nuevo en unos minutos."
-                .to_string()
-        } else {
-            format!("GitHub respondió HTTP {}.", status.as_u16())
-        };
-        emit_log(&app, "warn", message.clone(), None);
-        return Err(message);
-    }
-    let payload: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|error| format!("GitHub devolvió una respuesta inválida: {error}"))?;
-    let tag_name = payload
-        .get("tag_name")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|tag| !tag.is_empty())
-        .ok_or_else(|| "GitHub no devolvió una etiqueta de versión.".to_string())?;
-    if parse_semver(tag_name).is_none() {
-        return Err(format!("GitHub devolvió una versión no válida: {tag_name}"));
-    }
-    let release_url = payload
-        .get("html_url")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|url| is_allowed_release_url(url))
-        .unwrap_or(GITHUB_RELEASES_URL)
-        .to_string();
-    let release_name = payload
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(str::to_string);
-    let latest_version = tag_name.trim_start_matches(['v', 'V']).to_string();
-    let update_available = is_update_available(APP_VERSION, tag_name);
+    let candidate_url = format!("{GITHUB_RELEASES_URL}/tag/v{latest_version}");
+    let release_url = if is_allowed_release_url(&candidate_url) {
+        candidate_url
+    } else {
+        GITHUB_RELEASES_URL.to_string()
+    };
+    let release_name = Some(format!("MediaGlass v{latest_version}"));
+    let update_available = is_update_available(&update.current_version, &latest_version);
 
     let window_visible = app
         .get_webview_window("main")
@@ -3134,11 +3226,11 @@ async fn check_for_updates(
     emit_log(
         &app,
         "info",
-        format!("Comprobación de actualizaciones: última versión v{latest_version}."),
+        format!("Comprobación de actualizaciones ({channel}): última versión v{latest_version}."),
         None,
     );
     Ok(UpdateInfo {
-        current_version: APP_VERSION.to_string(),
+        current_version: update.current_version,
         latest_version,
         update_available,
         release_url,
@@ -3205,9 +3297,8 @@ fn emit_update_progress(
 #[tauri::command]
 async fn check_live_update(app: AppHandle) -> Result<LiveUpdateInfo, String> {
     let portable = detect_portable_mode();
-    let updater = app
-        .updater()
-        .map_err(|error| format!("No se pudo inicializar el actualizador: {error}"))?;
+    let channel = active_update_channel(&app).await;
+    let updater = updater_for_channel(&app, &channel)?;
     let update = updater
         .check()
         .await
@@ -3257,9 +3348,8 @@ async fn install_live_update(app: AppHandle, state: State<'_, AppState>) -> Resu
     }
 
     let result: Result<(), String> = async {
-        let updater = app
-            .updater()
-            .map_err(|error| format!("No se pudo inicializar el actualizador: {error}"))?;
+        let channel = active_update_channel(&app).await;
+        let updater = updater_for_channel(&app, &channel)?;
         let Some(update) = updater
             .check()
             .await
@@ -3617,6 +3707,7 @@ fn main() {
             get_thumbnail_data,
             clear_thumbnail_cache,
             open_pixiv_login_in_browser,
+            set_update_channel,
             check_for_updates,
             check_live_update,
             install_live_update,
@@ -3999,10 +4090,43 @@ mod tests {
         assert!(is_update_available("0.7.2", "v1.0.0"));
         assert!(is_update_available("0.7.1", "v0.7.2-beta.1"));
         assert!(!is_update_available("0.7.2", "v0.7.2-beta.1"));
+        assert!(is_update_available("1.2.0-beta.1", "v1.2.0"));
+        assert!(is_update_available("1.2.0-beta.1", "v1.2.0-beta.2"));
+        assert!(!is_update_available("1.2.0-beta.2", "v1.2.0-beta.1"));
+        assert!(!is_update_available("1.2.0", "v1.2.0-beta.9"));
         assert!(!is_update_available("0.7.2", "v0.7.2"));
         assert!(!is_update_available("0.7.2", "v0.7.1"));
         assert_eq!(parse_semver("2.10.3"), Some((2, 10, 3)));
         assert!(parse_semver("v0.7.2+meta").is_some());
+    }
+
+    #[test]
+    fn test_update_channel_endpoint_whitelist_for_stable_and_beta() {
+        assert_eq!(
+            update_endpoint_for_channel("stable"),
+            "https://github.com/Kernel-Panic92/mediaglassdownloader/releases/latest/download/latest.json"
+        );
+        assert_eq!(
+            update_endpoint_for_channel("beta"),
+            "https://github.com/Kernel-Panic92/mediaglassdownloader/releases/download/beta/beta.json"
+        );
+        for invalid in [
+            "nightly",
+            "",
+            "https://evil.example/latest.json",
+            "http://github.com/Kernel-Panic92/mediaglassdownloader/releases/latest/download/latest.json",
+        ] {
+            assert_eq!(update_endpoint_for_channel(invalid), STABLE_UPDATE_ENDPOINT);
+        }
+        assert!(STABLE_UPDATE_ENDPOINT.starts_with("https://"));
+        assert!(BETA_UPDATE_ENDPOINT.starts_with("https://"));
+        assert_ne!(STABLE_UPDATE_ENDPOINT, BETA_UPDATE_ENDPOINT);
+        let mut config = AppConfig {
+            update_channel: "https://evil.example/beta.json".to_string(),
+            ..AppConfig::default()
+        };
+        normalize_loaded_config(&mut config);
+        assert_eq!(config.update_channel, "stable");
     }
 
     #[test]
