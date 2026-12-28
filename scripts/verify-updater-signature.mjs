@@ -18,6 +18,7 @@ function argValue(flag, fallback) {
 
 const distDir = path.resolve(repoRoot, argValue("--dist", "dist"));
 const configPath = path.resolve(repoRoot, argValue("--config", "src-tauri/tauri.conf.json"));
+const manifestName = argValue("--manifest", "latest.json");
 
 function fail(message) {
   console.error("[verify-updater] ERROR: " + message);
@@ -57,27 +58,27 @@ if (pubAlg !== "Ed" && pubAlg !== "ED") {
 const pubKeyId = pubkeyBin.subarray(2, 10);
 const rawPublicKey = pubkeyBin.subarray(10, 42);
 
-const manifestPath = path.join(distDir, "latest.json");
+const manifestPath = path.join(distDir, manifestName);
 if (!existsSync(manifestPath)) {
   fail("no existe " + manifestPath);
 }
 const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
 const platform = manifest?.platforms?.["windows-x86_64"];
 if (!platform || typeof platform.signature !== "string" || typeof platform.url !== "string") {
-  fail("latest.json no contiene platforms['windows-x86_64'].signature y .url");
+  fail(manifestName + " no contiene platforms['windows-x86_64'].signature y .url");
 }
 if (String(manifest.version) !== String(config.version)) {
-  fail("latest.json.version=" + manifest.version + " no coincide con tauri.conf.json version=" + config.version);
+  fail(manifestName + ".version=" + manifest.version + " no coincide con tauri.conf.json version=" + config.version);
 }
 
 let installerName;
 try {
   installerName = decodeURIComponent(new URL(platform.url).pathname.split("/").pop() || "");
 } catch (_error) {
-  fail("la URL del instalador en latest.json no es válida: " + platform.url);
+  fail("la URL del instalador en " + manifestName + " no es válida: " + platform.url);
 }
 if (!installerName) {
-  fail("no se pudo obtener el nombre del instalador desde la URL de latest.json");
+  fail("no se pudo obtener el nombre del instalador desde la URL de " + manifestName);
 }
 const installerPath = path.join(distDir, installerName);
 if (!existsSync(installerPath)) {
@@ -90,10 +91,10 @@ if (!existsSync(sigPath)) {
 }
 const sigFileContent = readFileSync(sigPath, "utf8").trim();
 if (sigFileContent !== platform.signature.trim()) {
-  fail("la firma de latest.json no coincide con " + sigPath);
+  fail("la firma de " + manifestName + " no coincide con " + sigPath);
 }
 
-const signatureText = decodeBase64(platform.signature, "signature de latest.json").toString("utf8");
+const signatureText = decodeBase64(platform.signature, "signature de " + manifestName).toString("utf8");
 const signatureLines = signatureText.trim().split(/\r?\n/);
 if (signatureLines.length !== 4) {
   fail("la firma minisign debe tener 4 líneas, tiene " + signatureLines.length);
@@ -140,7 +141,9 @@ if (signedVersion.replace(/^v/i, "") !== String(manifest.version).replace(/^v/i,
   fail(
     "la versión firmada (" +
       signedVersion +
-      ") no coincide con latest.json.version (" +
+      ") no coincide con " +
+      manifestName +
+      ".version (" +
       manifest.version +
       ")"
   );

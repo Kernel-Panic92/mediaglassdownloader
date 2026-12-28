@@ -773,6 +773,19 @@
             </div>
 
             <div class="about-grid">
+              <section class="about-card glass about-channel-card" aria-labelledby="about-channel-title">
+                <p class="eyebrow" data-i18n="about.channelEyebrow">Actualizaciones</p>
+                <div class="about-channel-heading">
+                  <h3 id="about-channel-title" data-i18n="about.channelTitle">Canal de actualizaciones</h3>
+                  <span id="about-channel-badge" class="about-channel-badge" hidden data-i18n="about.channelBetaBadge">Beta</span>
+                </div>
+                <div id="about-channel-selector" class="about-channel-selector" role="group" data-i18n-aria="about.channelSelectorAria" aria-label="Seleccionar canal de actualizaciones">
+                  <button id="about-channel-stable" class="about-channel-btn is-active" type="button" data-update-channel="stable" aria-pressed="true" data-i18n="about.channelStable">Estable</button>
+                  <button id="about-channel-beta" class="about-channel-btn" type="button" data-update-channel="beta" aria-pressed="false" data-i18n="about.channelBeta">Beta</button>
+                </div>
+                <p id="about-channel-note" class="about-card-text" data-i18n="about.channelStableNote">Recibes versiones estables publicadas en main.</p>
+              </section>
+
               <section class="about-card glass" aria-labelledby="about-github-title">
                 <p class="eyebrow" data-i18n="about.githubEyebrow">Código abierto</p>
                 <h3 id="about-github-title" data-i18n="about.githubTitle">Repositorio GitHub</h3>
