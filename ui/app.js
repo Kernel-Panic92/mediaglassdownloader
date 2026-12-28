@@ -109,6 +109,7 @@
     removingGroups: new Set(),
     selectedTaskIds: new Set(),
     searchQuery: "",
+    downloadsSearchQuery: "",
     deleteTarget: null,
     deleteBusy: false,
     batchBusy: false,
@@ -1077,6 +1078,7 @@
       showView("log");
     });
     document.addEventListener("keydown", handleGlobalKeydown);
+    document.addEventListener("pointerdown", handleDocumentPointerDown);
 
     if (els.themeToggle) {
       els.themeToggle.addEventListener("click", handleThemeToggle);
@@ -1287,6 +1289,9 @@
   function showView(view) {
     if (!hasOwn(VIEW_META, view)) {
       return false;
+    }
+    if (state.searchOpen && state.activeView !== view) {
+      closeSearchPanel();
     }
     state.activeView = view;
     for (const panel of els.viewPanels) {
@@ -1659,6 +1664,23 @@
       els.searchPanel.hidden = true;
     }
     updateSearchSourceButtons();
+  }
+
+  function handleDocumentPointerDown(event) {
+    if (!state.searchOpen) {
+      return;
+    }
+    const target = event.target;
+    if (!(target instanceof Element)) {
+      return;
+    }
+    if (els.searchPanel && els.searchPanel.contains(target)) {
+      return;
+    }
+    if (els.omnibarForm && els.omnibarForm.contains(target)) {
+      return;
+    }
+    closeSearchPanel();
   }
 
   function handleOmnibarSubmit(event) {
@@ -4613,6 +4635,7 @@
       badge: hit(".provider-badge"),
       title: hit(".group-title"),
       sub: hit(".group-sub"),
+      fileCount: hit(".group-file-count"),
       counter: hit(".group-counter"),
       progress: hit(".group-progress"),
       fill: hit(".group-progress-fill"),
@@ -4700,12 +4723,19 @@
       error: hit(".task-error"),
       statusLabel: hit(".task-status-label"),
       percent: hit(".task-percent"),
+      folderBtn: hit(".task-folder-btn"),
       openBtn: hit(".task-open-btn"),
       removeBtn: hit(".task-remove-btn"),
     };
     if (refs.checkbox) {
       refs.checkbox.addEventListener("change", () => {
         setTaskSelection(task.id, refs.checkbox.checked);
+      });
+    }
+    if (refs.folderBtn) {
+      refs.folderBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        handleOpenGroup(taskGroupId(task));
       });
     }
     if (refs.openBtn) {
@@ -4867,6 +4897,21 @@
     }
 
     const completed = info.key === "completed";
+    const taskGroup = state.groupIndex.get(taskGroupId(task));
+    const isSingleGroup = Boolean(taskGroup && taskGroup.tasks.length === 1);
+    const showFolder = completed && isSingleGroup && Boolean(taskGroup && taskGroup.dir);
+    setHidden(refs.folderBtn, !showFolder);
+    if (showFolder) {
+      setAttr(
+        refs.folderBtn,
+        "title",
+        t("downloads.groupOpenTitleWithDir", { dir: taskGroup.dir })
+      );
+      setAttr(refs.folderBtn, "aria-label", t("downloads.groupOpenLabel"));
+    } else {
+      removeAttr(refs.folderBtn, "title");
+      removeAttr(refs.folderBtn, "aria-label");
+    }
     setHidden(refs.openBtn, !completed);
     if (completed) {
       setAttr(
@@ -4924,6 +4969,12 @@
       refs.badge.className = badgeClass;
     }
     setText(refs.badge, group.provider);
+    setText(
+      refs.fileCount,
+      t(stats.total === 1 ? "common.fileSingular" : "common.filePlural", {
+        count: stats.total,
+      })
+    );
     setText(refs.title, group.title);
     setAttr(refs.title, "title", group.dir ? group.title + " — " + group.dir : group.title);
     setText(refs.sub, groupSubText(stats));
@@ -5022,7 +5073,7 @@
   }
 
   function currentSearchTerms() {
-    return normalizeSearchText(state.searchQuery).split(/\s+/).filter(Boolean);
+    return normalizeSearchText(state.downloadsSearchQuery).split(/\s+/).filter(Boolean);
   }
 
   function taskMatchesSearch(task, group, terms) {
@@ -5262,7 +5313,7 @@
       }
     }
 
-    const searching = state.searchQuery.trim().length > 0;
+    const searching = state.downloadsSearchQuery.trim().length > 0;
     for (const { group, tasks } of pageGroups.values()) {
       if (!state.groupCollapsed.has(group.id)) {
         state.groupCollapsed.set(group.id, group.tasks.length > 3);
@@ -5271,6 +5322,7 @@
       if (!refs) {
         continue;
       }
+      setClass(refs.root, "is-single", group.tasks.length === 1);
 
       const nextTaskIds = tasks.map((task) => task.id);
       for (const task of tasks) {
@@ -5305,7 +5357,10 @@
         state.groupTaskOrder.set(group.id, nextTaskIds);
       }
 
-      const collapsed = searching ? false : Boolean(state.groupCollapsed.get(group.id));
+      const collapsed =
+        searching || group.tasks.length === 1
+          ? false
+          : Boolean(state.groupCollapsed.get(group.id));
       setHidden(refs.taskList, collapsed);
       setAttr(refs.toggleBtn, "aria-expanded", collapsed ? "false" : "true");
       setText(
@@ -5353,7 +5408,7 @@
     setHidden(els.groupList, showEmpty);
     if (showEmpty) {
       const hasTasks = state.tasks.length > 0;
-      const query = state.searchQuery.trim();
+      const query = state.downloadsSearchQuery.trim();
       if (hasTasks && query) {
         setText(els.emptyTitle, t("downloads.searchEmptyTitle"));
         setText(els.emptyText, t("downloads.searchEmptyText", { query }));
@@ -5428,10 +5483,10 @@
   }
 
   function handleSearchInput() {
-    state.searchQuery = els.queueSearchInput ? els.queueSearchInput.value : "";
+    state.downloadsSearchQuery = els.queueSearchInput ? els.queueSearchInput.value : "";
     state.downloadsPage = 0;
     if (els.queueSearchClear) {
-      els.queueSearchClear.hidden = state.searchQuery.length === 0;
+      els.queueSearchClear.hidden = state.downloadsSearchQuery.length === 0;
     }
     applyVisibility();
   }

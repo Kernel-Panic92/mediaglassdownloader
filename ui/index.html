@@ -1105,6 +1105,7 @@ https://www.gnu.org/licenses/gpl-3.0.html</pre>
             <h3 class="group-title"></h3>
             <p class="group-sub"></p>
           </div>
+          <span class="group-file-count"></span>
           <div class="group-actions">
             <button class="btn btn-glass btn-group" type="button" data-group-action="open" data-i18n-title="downloads.groupOpenTitle" title="Abrir la carpeta del lote">
               <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
@@ -1171,7 +1172,14 @@ https://www.gnu.org/licenses/gpl-3.0.html</pre>
             <span class="task-status-label"></span>
           </span>
           <span class="task-percent">0%</span>
-          <button class="btn btn-ghost btn-tiny task-open-btn" type="button" hidden data-i18n="downloads.taskOpenFile">Abrir archivo</button>
+          <div class="task-action-row">
+            <button class="btn btn-ghost btn-tiny task-folder-btn" type="button" hidden data-i18n-aria="downloads.groupOpenLabel" aria-label="Abrir carpeta" data-i18n-title="downloads.groupOpenTitle" title="Abrir la carpeta del lote">
+              <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
+              </svg>
+              <span class="task-folder-label" data-i18n="downloads.groupOpenLabel">Abrir carpeta</span>
+            </button>
+            <button class="btn btn-ghost btn-tiny task-open-btn" type="button" hidden data-i18n="downloads.taskOpenFile">Abrir archivo</button>
           <button class="btn btn-ghost btn-tiny task-remove-btn" type="button" data-i18n-aria="downloads.taskRemoveAria" aria-label="Eliminar tarea" data-i18n-title="downloads.taskRemoveTitle" title="Eliminar esta tarea de la cola">
             <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
               <path d="M4 7h16" />
@@ -1181,7 +1189,8 @@ https://www.gnu.org/licenses/gpl-3.0.html</pre>
               <path d="M9 7V4h6v3" />
             </svg>
             <span class="task-remove-label" data-i18n="common.delete">Eliminar</span>
-          </button>
+            </button>
+          </div>
         </div>
       </li>
     </template>
