@@ -2263,7 +2263,7 @@ dependencies = [
 
 [[package]]
 name = "media-glass"
-version = "1.1.1"
+version = "1.2.0-beta.1"
 dependencies = [
  "arboard",
  "async-trait",
