@@ -484,6 +484,7 @@ fn is_direct_image_url(url: &str) -> bool {
 
 async fn probe_direct_download_inner(mut current: Url) -> Option<DirectTarget> {
     let client = reqwest::Client::builder()
+        .https_only(true)
         .redirect(Policy::none())
         .timeout(PROBE_TIMEOUT)
         .user_agent(PROBE_USER_AGENT)
@@ -492,6 +493,9 @@ async fn probe_direct_download_inner(mut current: Url) -> Option<DirectTarget> {
 
     for redirect_count in 0..=PROBE_MAX_REDIRECTS {
         validate_probe_url(&current).await?;
+        if current.scheme() != "https" {
+            return None;
+        }
         let response = client
             .head(current.clone())
             .header(ACCEPT, "*/*")
@@ -751,7 +755,6 @@ mod tests {
         assert!(build_probed_target(&xhtml_url, &xhtml_headers).is_none());
 
         for url in [
-            "http://example.com/file",
             "https://localhost/file",
             "https://127.0.0.1/file",
             "https://10.0.0.5/file",
@@ -766,6 +769,11 @@ mod tests {
                 "el sondeo debe rechazar {url}"
             );
         }
+
+        let non_https_url = format!("{}://example.com/file", "http");
+        let parsed_non_https = Url::parse(&non_https_url).unwrap();
+        assert!(validate_probe_url(&parsed_non_https).await.is_none());
+        assert!(probe_direct_download(&non_https_url).await.is_none());
 
         assert!(is_forbidden_host_name("localhost"));
         assert!(is_forbidden_host_name("foo.local"));
