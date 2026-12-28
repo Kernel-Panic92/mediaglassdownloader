@@ -279,9 +279,9 @@
     "importTxt": "Importar .txt",
     "sendGrabber": "Enviar al Capturador",
     "qualityLabel": "Calidad de descarga",
-    "qualitySelectAria": "Calidad de descarga de YouTube",
+    "qualitySelectAria": "Calidad o modo de descarga de YouTube",
     "qualityBest": "Mejor calidad (MP4)",
-    "qualityAudio": "Solo audio (M4A/MP3)",
+    "qualityAudio": "Solo audio / Música",
     "modalFootnote": "Directo:",
     "modalConfig": "Configurar cuenta y carpeta",
     "modalAddFailed": "No se pudo agregar ningún enlace.",
@@ -289,7 +289,20 @@
     "addButtonBatch": "Agregar lote ({count})",
     "groupRemoving": "Quitando…",
     "groupToggleTitleShowOne": "Mostrar {count} archivo del lote",
-    "groupToggleTitleShowMany": "Mostrar {count} archivos del lote"
+    "groupToggleTitleShowMany": "Mostrar {count} archivos del lote",
+    "audioOptionsLabel": "Modo Audio",
+    "audioFormatLabel": "Formato",
+    "audioFormatMp3": "MP3",
+    "audioFormatM4a": "M4A / AAC",
+    "audioFormatOpus": "OPUS",
+    "audioFormatFlac": "FLAC (sin pérdida)",
+    "audioQualityLabel": "Calidad",
+    "audioQualityBest": "Mejor",
+    "audioQuality320": "320 kbps",
+    "audioQuality192": "192 kbps",
+    "audioQuality128": "128 kbps",
+    "embedMetadata": "Incrustar metadatos",
+    "embedThumbnail": "Incrustar carátula"
   },
   "linkgrabber": {
     "heading": "Paquetes en espera",
@@ -311,8 +324,10 @@
     "qualityBest": "Mejor MP4",
     "quality1080": "1080p",
     "quality720": "720p",
-    "qualityAudio": "Solo audio",
-    "tasksTruncated": "Mostrando {shown} de {total} archivos"
+    "qualityAudio": "Solo audio / Música",
+    "tasksTruncated": "Mostrando {shown} de {total} archivos",
+    "audioFormatAria": "Formato de audio del paquete",
+    "audioQualityAria": "Calidad de audio del paquete"
   },
   "accounts": {
     "pixivName": "Pixiv",
@@ -417,7 +432,17 @@
     "youtubeBrowserNone": "Ninguno",
     "youtubeBrowserNote": "Chrome y Edge bloquean sus cookies...",
     "appearanceSaved": "Idioma actualizado.",
-    "clearThumbnailCache": "Limpiar caché de miniaturas"
+    "clearThumbnailCache": "Limpiar caché de miniaturas",
+    "audioEyebrow": "Música",
+    "audioTitle": "Modo Audio",
+    "audioSub": "Formato, calidad, metadatos y carátula para plataformas abiertas sin DRM.",
+    "audioFormat": "Formato de audio predeterminado",
+    "audioQuality": "Bitrate / calidad de audio",
+    "embedMetadata": "Incrustar metadatos (título, artista, álbum, pista)",
+    "embedThumbnail": "Incrustar carátula cuando esté disponible",
+    "ffmpegNotInstalled": "Se descargará y verificará SHA-256 al usar Modo Audio",
+    "ffmpegVersion": "Versión instalada: {version}",
+    "audioDrmNote": "Solo fuentes abiertas sin DRM: YouTube Music, SoundCloud y Bandcamp."
   },
   "about": {
     "description": "Descargador de escritorio ultraliviano con interfaz Liquid Glass, proveedores múltiples y control total de tu cola.",
@@ -546,6 +571,8 @@
     "thumbnailCacheCleared": "Caché de miniaturas limpiada ({count} archivos)."
   },
   "errors": {
-    "unsupportedUrl": "Este sitio o carpeta compartida aún no está soportado. Comprueba que el enlace sea público o intenta con un archivo directo."
+    "unsupportedUrl": "Este sitio o carpeta compartida aún no está soportado. Comprueba que el enlace sea público o intenta con un archivo directo.",
+    "drmUnsupported": "Este servicio usa DRM y no está soportado. MediaGlass solo descarga desde plataformas abiertas sin DRM.",
+    "audioHttpsRequired": "El Modo Audio requiere un enlace HTTPS válido."
   }
 }

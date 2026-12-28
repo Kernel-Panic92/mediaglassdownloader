@@ -698,6 +698,11 @@ fn tasks_for_media(
             post_process: None,
             thumbnail_url,
             thumbnail_cache_key,
+            audio_only: false,
+            audio_format: None,
+            audio_quality: None,
+            embed_metadata: true,
+            embed_thumbnail: true,
             youtube_quality: None,
 
             youtube_cookies_browser: None,

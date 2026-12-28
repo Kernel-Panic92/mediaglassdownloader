@@ -50,6 +50,7 @@
   };
   const YTDLP_PLATFORMS = [
     "YouTube",
+    "YouTube Music",
     "TikTok",
     "Instagram",
     "Reddit",
@@ -63,6 +64,9 @@
     "Pinterest",
     "yt-dlp",
   ];
+  const AUTO_AUDIO_PLATFORMS = ["YouTube Music", "SoundCloud", "Bandcamp"];
+  const AUDIO_FORMATS = ["mp3", "m4a", "opus", "flac"];
+  const AUDIO_QUALITIES = ["best", "320", "192", "128"];
   const SPEED_HISTORY_LIMIT = 120;
   const SPEED_CHART_WIDTH = 640;
   const SPEED_CHART_BASELINE = 128;
@@ -138,6 +142,10 @@
       clipboardAutoEnqueue: true,
       notificationsEnabled: true,
       defaultYoutubeQuality: "best",
+      audioFormat: "mp3",
+      audioQuality: "best",
+      embedMetadata: true,
+      embedThumbnail: true,
       youtubeCookiesBrowser: "",
       startWithWindows: false,
       autoCheckUpdates: true,
@@ -152,6 +160,10 @@
     updatingYtDlp: false,
     ytDlpVersion: null,
     ytDlpVersionLoaded: false,
+    ffmpegVersion: null,
+    ffmpegVersionLoaded: false,
+    qualityUserOverride: false,
+    lastDetectedPlatform: null,
     dismissedUpdateVersion: "",
     autoUpdateTimer: null,
     pixivBrowserOpening: false,
@@ -297,6 +309,11 @@
       "pref-max-concurrent",
       "pref-speed-limit",
       "pref-youtube-quality",
+      "pref-audio-format",
+      "pref-audio-quality",
+      "pref-embed-metadata",
+      "pref-embed-thumbnail",
+      "config-ffmpeg-status",
       "pref-organize",
       "pref-minimize-tray",
       "pref-notifications",
@@ -332,6 +349,11 @@
       "platform-badge",
       "youtube-quality-row",
       "youtube-quality",
+      "audio-options-row",
+      "youtube-audio-format",
+      "youtube-audio-quality",
+      "youtube-embed-metadata",
+      "youtube-embed-thumbnail",
       "add-btn",
       "add-label",
       "toast-stack",
@@ -438,6 +460,7 @@
     flushPendingEvents();
     updateAllUi();
     refreshYtDlpVersion();
+    refreshFfmpegStatus();
     scheduleStartupUpdateCheck();
   }
 
@@ -781,6 +804,12 @@
     const defaultYoutubeQuality = ["best", "1080", "720", "audio"].includes(qualityRaw)
       ? qualityRaw
       : "best";
+    const audioFormatRaw =
+      typeof source.audioFormat === "string" ? source.audioFormat.trim().toLowerCase() : "mp3";
+    const audioFormat = AUDIO_FORMATS.includes(audioFormatRaw) ? audioFormatRaw : "mp3";
+    const audioQualityRaw =
+      typeof source.audioQuality === "string" ? source.audioQuality.trim().toLowerCase() : "best";
+    const audioQuality = AUDIO_QUALITIES.includes(audioQualityRaw) ? audioQualityRaw : "best";
     return {
       downloadDir: typeof source.downloadDir === "string" ? source.downloadDir : "",
       hasPixivToken: Boolean(source.hasPixivToken),
@@ -793,6 +822,10 @@
       clipboardAutoEnqueue: source.clipboardAutoEnqueue !== false,
       notificationsEnabled: source.notificationsEnabled !== false,
       defaultYoutubeQuality,
+      audioFormat,
+      audioQuality,
+      embedMetadata: source.embedMetadata !== false,
+      embedThumbnail: source.embedThumbnail !== false,
       youtubeCookiesBrowser: browser,
       startWithWindows: Boolean(source.startWithWindows),
       autoCheckUpdates: source.autoCheckUpdates !== false,
@@ -822,6 +855,10 @@
       els.prefMaxConcurrent,
       els.prefSpeedLimit,
       els.prefYoutubeQuality,
+      els.prefAudioFormat,
+      els.prefAudioQuality,
+      els.prefEmbedMetadata,
+      els.prefEmbedThumbnail,
       els.prefOrganize,
       els.prefMinimizeTray,
       els.prefNotifications,
@@ -899,6 +936,12 @@
     els.accountsXCookiesFile.addEventListener("change", handleAccountsXImportCookies);
     els.accountsYoutubeBrowser.addEventListener("change", handleYoutubeBrowserChange);
     els.updateYtdlpBtn.addEventListener("click", handleUpdateYtDlp);
+    if (els.youtubeQuality) {
+      els.youtubeQuality.addEventListener("change", () => {
+        state.qualityUserOverride = true;
+        updateAudioOptionsRow();
+      });
+    }
 
     els.pauseBtn.addEventListener("click", handlePauseResume);
     els.retryBtn.addEventListener("click", handleRetryFailed);
@@ -1298,6 +1341,10 @@
           const result = await invoke("capture_urls", {
             text: urls.join("\n"),
             quality: null,
+            audioFormat: null,
+            audioQuality: null,
+            embedMetadata: null,
+            embedThumbnail: null,
           });
           const packages = Number(result && result.packages) || 0;
           const failed = Number(result && result.failed) || 0;
@@ -1322,6 +1369,10 @@
           const result = await invoke("enqueue_urls", {
             text: urls.join("\n"),
             quality: null,
+            audioFormat: null,
+            audioQuality: null,
+            embedMetadata: null,
+            embedThumbnail: null,
           });
           const added = Number(result && result.added) || 0;
           const failed = Number(result && result.failed) || 0;
@@ -1347,6 +1398,10 @@
           const added = await invoke("enqueue_url", {
             url: urls[0],
             quality: null,
+            audioFormat: null,
+            audioQuality: null,
+            embedMetadata: null,
+            embedThumbnail: null,
           });
           const count = typeof added === "number" ? added : Number(added) || 0;
           showToast(
@@ -1499,6 +1554,43 @@
     }
   }
 
+  function platformClassKey(value) {
+    const normalized = String(value || "").trim().toLowerCase();
+    if (normalized === "youtube music") {
+      return "youtube";
+    }
+    return normalized.replace(/[^a-z0-9]+/g, "-");
+  }
+
+  function updateAudioOptionsRow() {
+    const isYtdlp = Boolean(
+      state.detectedPlatform && YTDLP_PLATFORMS.includes(state.detectedPlatform)
+    );
+    const isAudio = Boolean(
+      isYtdlp && els.youtubeQuality && els.youtubeQuality.value === "audio"
+    );
+    if (els.audioOptionsRow) {
+      els.audioOptionsRow.hidden = !isAudio;
+    }
+  }
+
+  function selectedAudioOptions() {
+    return {
+      audioFormat: els.youtubeAudioFormat
+        ? els.youtubeAudioFormat.value
+        : state.config.audioFormat || "mp3",
+      audioQuality: els.youtubeAudioQuality
+        ? els.youtubeAudioQuality.value
+        : state.config.audioQuality || "best",
+      embedMetadata: els.youtubeEmbedMetadata
+        ? Boolean(els.youtubeEmbedMetadata.checked)
+        : state.config.embedMetadata !== false,
+      embedThumbnail: els.youtubeEmbedThumbnail
+        ? Boolean(els.youtubeEmbedThumbnail.checked)
+        : state.config.embedThumbnail !== false,
+    };
+  }
+
   function setPlatformBadge(platform, mode) {
     els.platformBadge.classList.remove(
       "is-empty",
@@ -1511,7 +1603,7 @@
       "is-direct"
     );
     for (const ytdlpPlatform of YTDLP_PLATFORMS) {
-      els.platformBadge.classList.remove("is-" + ytdlpPlatform.toLowerCase());
+      els.platformBadge.classList.remove("is-" + platformClassKey(ytdlpPlatform));
     }
     for (const hosterClass of ["is-mediafire", "is-pixeldrain", "is-gofile", "is-gdrive", "is-dropbox"]) {
       els.platformBadge.classList.remove(hosterClass);
@@ -1519,6 +1611,10 @@
     els.platformBadge.classList.add(`is-${mode}`);
 
     const detectedName = mode === "detected" && platform ? platform : null;
+    if (mode !== "pending" && state.lastDetectedPlatform !== detectedName) {
+      state.lastDetectedPlatform = detectedName;
+      state.qualityUserOverride = false;
+    }
     state.detectedPlatform = detectedName;
     const isYtDlpPlatform = Boolean(detectedName && YTDLP_PLATFORMS.includes(detectedName));
     if (els.youtubeQualityRow) {
@@ -1535,9 +1631,13 @@
       } else if (detectedName === "Directo") {
         els.platformBadge.classList.add("is-direct");
       } else if (isYtDlpPlatform) {
-        els.platformBadge.classList.add("is-" + detectedName.toLowerCase());
+        els.platformBadge.classList.add("is-" + platformClassKey(detectedName));
         if (els.youtubeQuality) {
-          els.youtubeQuality.value = state.config.defaultYoutubeQuality || "best";
+          if (AUTO_AUDIO_PLATFORMS.includes(detectedName) && !state.qualityUserOverride) {
+            els.youtubeQuality.value = "audio";
+          } else if (!state.qualityUserOverride) {
+            els.youtubeQuality.value = state.config.defaultYoutubeQuality || "best";
+          }
         }
       } else {
         const hosterClass = HOSTER_CLASS_MAP[detectedName.toLowerCase()];
@@ -1553,6 +1653,7 @@
       els.platformBadge.textContent = t("downloads.platformEmpty");
     }
 
+    updateAudioOptionsRow();
     const unsupported = mode === "unsupported";
     els.urlInput.classList.toggle("is-invalid", unsupported);
     els.urlInput.setAttribute("aria-invalid", unsupported ? "true" : "false");
@@ -1592,6 +1693,8 @@
     if (els.urlLinesHint) {
       setText(els.urlLinesHint, "");
     }
+    state.qualityUserOverride = false;
+    state.lastDetectedPlatform = null;
     setPlatformBadge(null, "empty");
   }
 
@@ -1613,6 +1716,7 @@
       YTDLP_PLATFORMS.includes(state.detectedPlatform) && els.youtubeQuality
         ? els.youtubeQuality.value
         : null;
+    const audioOptions = selectedAudioOptions();
 
     // El modal se cierra de inmediato: la resolución ocurre en segundo plano.
     resetDownloadModalComposer();
@@ -1631,7 +1735,11 @@
 
         let message = "";
         if (urls.length > 1) {
-          const result = await invoke("enqueue_urls", { text: rawText, quality });
+          const result = await invoke("enqueue_urls", {
+            text: rawText,
+            quality,
+            ...audioOptions,
+          });
           const added = Number(result && result.added) || 0;
           const failed = Number(result && result.failed) || 0;
           const urlsAdded = Number(result && result.urlsAdded) || 0;
@@ -1651,7 +1759,11 @@
               ? t("omnibar.bulkAddedSingle", { urls: urlsAdded, skipped }) + "."
               : t("omnibar.bulkAddedMany", { added, urls: urlsAdded, skipped }) + ".";
         } else {
-          const added = await invoke("enqueue_url", { url: urls[0], quality });
+          const added = await invoke("enqueue_url", {
+            url: urls[0],
+            quality,
+            ...audioOptions,
+          });
           const count = typeof added === "number" ? added : Number(added) || 0;
           message =
             count === 1
@@ -1694,6 +1806,10 @@
     const defaultYoutubeQuality = ["best", "1080", "720", "audio"].includes(qualityRaw)
       ? qualityRaw
       : "best";
+    const audioFormatRaw = els.prefAudioFormat ? els.prefAudioFormat.value : "mp3";
+    const audioFormat = AUDIO_FORMATS.includes(audioFormatRaw) ? audioFormatRaw : "mp3";
+    const audioQualityRaw = els.prefAudioQuality ? els.prefAudioQuality.value : "best";
+    const audioQuality = AUDIO_QUALITIES.includes(audioQualityRaw) ? audioQualityRaw : "best";
     return {
       maxConcurrentDownloads,
       speedLimitKbps,
@@ -1703,6 +1819,10 @@
       clipboardMonitor: Boolean(els.prefClipboard.checked),
       clipboardAutoEnqueue: els.prefClipboardMode.value === "auto",
       defaultYoutubeQuality,
+      audioFormat,
+      audioQuality,
+      embedMetadata: Boolean(els.prefEmbedMetadata && els.prefEmbedMetadata.checked),
+      embedThumbnail: Boolean(els.prefEmbedThumbnail && els.prefEmbedThumbnail.checked),
       startWithWindows: Boolean(els.prefStartWindows && els.prefStartWindows.checked),
       autoCheckUpdates: Boolean(els.prefAutoUpdates && els.prefAutoUpdates.checked),
       language: normalizeLanguageSetting(els.prefLanguage ? els.prefLanguage.value : "auto"),
@@ -1723,6 +1843,10 @@
       prefs.clipboardMonitor !== Boolean(state.config.clipboardMonitor) ||
       prefs.clipboardAutoEnqueue !== Boolean(state.config.clipboardAutoEnqueue) ||
       prefs.defaultYoutubeQuality !== state.config.defaultYoutubeQuality ||
+      prefs.audioFormat !== (state.config.audioFormat || "mp3") ||
+      prefs.audioQuality !== (state.config.audioQuality || "best") ||
+      prefs.embedMetadata !== (state.config.embedMetadata !== false) ||
+      prefs.embedThumbnail !== (state.config.embedThumbnail !== false) ||
       prefs.startWithWindows !== Boolean(state.config.startWithWindows) ||
       prefs.autoCheckUpdates !== (state.config.autoCheckUpdates !== false) ||
       prefs.language !== normalizeLanguageSetting(state.config.language)
@@ -1896,6 +2020,10 @@
         clipboardAutoEnqueue: prefs.clipboardAutoEnqueue,
         notificationsEnabled: prefs.notificationsEnabled,
         defaultYoutubeQuality: prefs.defaultYoutubeQuality,
+        audioFormat: prefs.audioFormat,
+        audioQuality: prefs.audioQuality,
+        embedMetadata: prefs.embedMetadata,
+        embedThumbnail: prefs.embedThumbnail,
         startWithWindows: prefs.startWithWindows,
         autoCheckUpdates: prefs.autoCheckUpdates,
         language: prefs.language,
@@ -2204,6 +2332,7 @@
       YTDLP_PLATFORMS.includes(state.detectedPlatform) && els.youtubeQuality
         ? els.youtubeQuality.value
         : null;
+    const audioOptions = selectedAudioOptions();
 
     // Cerrar el modal de inmediato y resolver el lote en segundo plano.
     resetDownloadModalComposer();
@@ -2219,7 +2348,11 @@
             return;
           }
         }
-        const result = await invoke("capture_urls", { text: rawText, quality });
+        const result = await invoke("capture_urls", {
+          text: rawText,
+          quality,
+          ...audioOptions,
+        });
         const packages = Number(result && result.packages) || 0;
         const failed = Number(result && result.failed) || 0;
         if (packages <= 0) {
@@ -2343,10 +2476,14 @@
       qualitySelect.value = pkg.quality;
       qualitySelect.addEventListener("change", async () => {
         try {
-          const result = await invoke("update_linkgrabber_package", {
-            packageId: pkg.id,
-            quality: qualitySelect.value,
-          });
+          const payload = { packageId: pkg.id, quality: qualitySelect.value };
+          if (qualitySelect.value === "audio") {
+            payload.audioFormat =
+              pkg.audioFormat || pkg.audio_format || state.config.audioFormat || "mp3";
+            payload.audioQuality =
+              pkg.audioQuality || pkg.audio_quality || state.config.audioQuality || "best";
+          }
+          const result = await invoke("update_linkgrabber_package", payload);
           if (Array.isArray(result)) {
             applyLinkGrabberPackages(result);
           }
@@ -2356,6 +2493,79 @@
         }
       });
       controls.appendChild(qualitySelect);
+
+      const isAudioPackage =
+        pkg.quality === "audio" || Boolean(pkg.audioOnly) || Boolean(pkg.audio_only);
+      if (isAudioPackage) {
+        const formatValue = pkg.audioFormat || pkg.audio_format || state.config.audioFormat || "mp3";
+        const formatSelect = makeElement(
+          "select",
+          "youtube-quality-select grabber-package-audio-format"
+        );
+        formatSelect.setAttribute("aria-label", t("linkgrabber.audioFormatAria"));
+        for (const [value, label] of [
+          ["mp3", t("downloads.audioFormatMp3")],
+          ["m4a", t("downloads.audioFormatM4a")],
+          ["opus", t("downloads.audioFormatOpus")],
+          ["flac", t("downloads.audioFormatFlac")],
+        ]) {
+          const option = makeElement("option", null, label);
+          option.value = value;
+          formatSelect.appendChild(option);
+        }
+        formatSelect.value = AUDIO_FORMATS.includes(formatValue) ? formatValue : "mp3";
+        formatSelect.addEventListener("change", async () => {
+          try {
+            const result = await invoke("update_linkgrabber_package", {
+              packageId: pkg.id,
+              audioFormat: formatSelect.value,
+            });
+            if (Array.isArray(result)) {
+              applyLinkGrabberPackages(result);
+            }
+            showToast(t("toast.packageQualityUpdated"), "success");
+          } catch (error) {
+            showToast(normalizeError(error), "error");
+          }
+        });
+        controls.appendChild(formatSelect);
+
+        const bitrateValue =
+          pkg.audioQuality || pkg.audio_quality || state.config.audioQuality || "best";
+        const qualityAudioSelect = makeElement(
+          "select",
+          "youtube-quality-select grabber-package-audio-quality"
+        );
+        qualityAudioSelect.setAttribute("aria-label", t("linkgrabber.audioQualityAria"));
+        for (const [value, label] of [
+          ["best", t("downloads.audioQualityBest")],
+          ["320", t("downloads.audioQuality320")],
+          ["192", t("downloads.audioQuality192")],
+          ["128", t("downloads.audioQuality128")],
+        ]) {
+          const option = makeElement("option", null, label);
+          option.value = value;
+          qualityAudioSelect.appendChild(option);
+        }
+        qualityAudioSelect.value = AUDIO_QUALITIES.includes(bitrateValue)
+          ? bitrateValue
+          : "best";
+        qualityAudioSelect.addEventListener("change", async () => {
+          try {
+            const result = await invoke("update_linkgrabber_package", {
+              packageId: pkg.id,
+              audioQuality: qualityAudioSelect.value,
+            });
+            if (Array.isArray(result)) {
+              applyLinkGrabberPackages(result);
+            }
+            showToast(t("toast.packageQualityUpdated"), "success");
+          } catch (error) {
+            showToast(normalizeError(error), "error");
+          }
+        });
+        controls.appendChild(qualityAudioSelect);
+      }
     }
 
     const startBtn = makeElement("button", "btn btn-primary btn-tiny", t("linkgrabber.startPackage"));
@@ -2532,6 +2742,7 @@
     updatePixivLoginUi();
     updateXLoginUi();
     updateAccountsUi();
+    updateFfmpegUi();
     updateModalContext();
     updateNavConfigIndicator();
   }
@@ -2865,6 +3076,30 @@
     }
   }
 
+  function updateFfmpegUi() {
+    if (!els.configFfmpegStatus) {
+      return;
+    }
+    const text = !state.ffmpegVersionLoaded
+      ? t("accounts.checkingYtDlp")
+      : state.ffmpegVersion
+        ? t("settings.ffmpegVersion", { version: state.ffmpegVersion })
+        : t("settings.ffmpegNotInstalled");
+    setText(els.configFfmpegStatus, text);
+  }
+
+  async function refreshFfmpegStatus() {
+    try {
+      const version = await invoke("get_ffmpeg_status");
+      state.ffmpegVersion =
+        typeof version === "string" && version.trim() ? version.trim() : null;
+    } catch (_error) {
+      state.ffmpegVersion = null;
+    }
+    state.ffmpegVersionLoaded = true;
+    updateFfmpegUi();
+  }
+
   async function refreshYtDlpVersion() {
     try {
       const version = await invoke("get_yt_dlp_version");
@@ -2912,6 +3147,18 @@
     els.prefMaxConcurrent.value = String(state.config.maxConcurrentDownloads);
     els.prefSpeedLimit.value = String(state.config.speedLimitKbps || 0);
     els.prefYoutubeQuality.value = state.config.defaultYoutubeQuality || "best";
+    if (els.prefAudioFormat) {
+      els.prefAudioFormat.value = state.config.audioFormat || "mp3";
+    }
+    if (els.prefAudioQuality) {
+      els.prefAudioQuality.value = state.config.audioQuality || "best";
+    }
+    if (els.prefEmbedMetadata) {
+      els.prefEmbedMetadata.checked = state.config.embedMetadata !== false;
+    }
+    if (els.prefEmbedThumbnail) {
+      els.prefEmbedThumbnail.checked = state.config.embedThumbnail !== false;
+    }
     els.prefOrganize.checked = Boolean(state.config.organizeByPlatform);
     els.prefMinimizeTray.checked = Boolean(state.config.minimizeToTray);
     els.prefNotifications.checked = Boolean(state.config.notificationsEnabled);
@@ -2929,6 +3176,19 @@
     if (els.youtubeQuality) {
       els.youtubeQuality.value = state.config.defaultYoutubeQuality || "best";
     }
+    if (els.youtubeAudioFormat) {
+      els.youtubeAudioFormat.value = state.config.audioFormat || "mp3";
+    }
+    if (els.youtubeAudioQuality) {
+      els.youtubeAudioQuality.value = state.config.audioQuality || "best";
+    }
+    if (els.youtubeEmbedMetadata) {
+      els.youtubeEmbedMetadata.checked = state.config.embedMetadata !== false;
+    }
+    if (els.youtubeEmbedThumbnail) {
+      els.youtubeEmbedThumbnail.checked = state.config.embedThumbnail !== false;
+    }
+    updateAudioOptionsRow();
   }
 
   async function applyLanguageSetting(setting, persistRemote) {
@@ -3517,6 +3777,10 @@
       els.prefMaxConcurrent,
       els.prefSpeedLimit,
       els.prefYoutubeQuality,
+      els.prefAudioFormat,
+      els.prefAudioQuality,
+      els.prefEmbedMetadata,
+      els.prefEmbedThumbnail,
       els.prefOrganize,
       els.prefMinimizeTray,
       els.prefNotifications,
@@ -3713,7 +3977,7 @@
     if (normalized === "x" || normalized === "twitter") {
       return "provider-x";
     }
-    if (normalized === "youtube") {
+    if (normalized === "youtube" || normalized === "youtube music") {
       return "provider-youtube";
     }
     if (normalized === "directo" || normalized === "direct") {
@@ -5752,6 +6016,12 @@
     const message = typeof raw === "string" ? raw.trim() : "";
     if (!message) {
       return fallback;
+    }
+    if (message.includes("ERR_DRM_UNSUPPORTED")) {
+      return t("errors.drmUnsupported");
+    }
+    if (message.includes("ERR_AUDIO_HTTPS_REQUIRED")) {
+      return t("errors.audioHttpsRequired");
     }
     if (message === "ERR_UNSUPPORTED_URL" || message.includes("ERR_UNSUPPORTED_URL")) {
       return t("errors.unsupportedUrl");

@@ -595,6 +595,53 @@
                   </div>
                 </section>
 
+                <section class="config-card glass config-card-audio" aria-labelledby="config-audio-title">
+                  <div class="config-card-head">
+                    <p class="eyebrow" data-i18n="settings.audioEyebrow">Música</p>
+                    <h3 id="config-audio-title" data-i18n="settings.audioTitle">Modo Audio</h3>
+                    <p class="config-card-sub" data-i18n="settings.audioSub">Formato, calidad, metadatos y carátula para plataformas abiertas sin DRM.</p>
+                  </div>
+                  <div class="config-fields">
+                    <div class="pref-grid">
+                      <label class="pref-field" for="pref-audio-format">
+                        <span data-i18n="settings.audioFormat">Formato de audio predeterminado</span>
+                        <select id="pref-audio-format" class="youtube-quality-select">
+                          <option value="mp3" data-i18n="downloads.audioFormatMp3">MP3</option>
+                          <option value="m4a" data-i18n="downloads.audioFormatM4a">M4A / AAC</option>
+                          <option value="opus" data-i18n="downloads.audioFormatOpus">OPUS</option>
+                          <option value="flac" data-i18n="downloads.audioFormatFlac">FLAC (sin pérdida)</option>
+                        </select>
+                      </label>
+                      <label class="pref-field" for="pref-audio-quality">
+                        <span data-i18n="settings.audioQuality">Bitrate / calidad de audio</span>
+                        <select id="pref-audio-quality" class="youtube-quality-select">
+                          <option value="best" data-i18n="downloads.audioQualityBest">Mejor</option>
+                          <option value="320" data-i18n="downloads.audioQuality320">320 kbps</option>
+                          <option value="192" data-i18n="downloads.audioQuality192">192 kbps</option>
+                          <option value="128" data-i18n="downloads.audioQuality128">128 kbps</option>
+                        </select>
+                      </label>
+                    </div>
+                    <div class="config-checks">
+                      <label class="pref-check" for="pref-embed-metadata">
+                        <input id="pref-embed-metadata" type="checkbox" checked />
+                        <span data-i18n="settings.embedMetadata">Incrustar metadatos (título, artista, álbum, pista)</span>
+                      </label>
+                      <label class="pref-check" for="pref-embed-thumbnail">
+                        <input id="pref-embed-thumbnail" type="checkbox" checked />
+                        <span data-i18n="settings.embedThumbnail">Incrustar carátula cuando esté disponible</span>
+                      </label>
+                    </div>
+                    <div class="ytdlp-update-row audio-ffmpeg-row">
+                      <div class="ytdlp-update-info">
+                        <strong>ffmpeg</strong>
+                        <span id="config-ffmpeg-status" class="field-help" data-i18n="settings.ffmpegNotInstalled">Se descargará y verificará SHA-256 al usar Modo Audio</span>
+                      </div>
+                    </div>
+                    <p class="field-help" data-i18n="settings.audioDrmNote">Solo fuentes abiertas sin DRM: YouTube Music, SoundCloud y Bandcamp.</p>
+                  </div>
+                </section>
+
                 <section class="config-card glass config-card-system" aria-labelledby="config-system-title">
                   <div class="config-card-head">
                     <p class="eyebrow" data-i18n="settings.systemEyebrow">Sistema</p>
@@ -966,8 +1013,47 @@ https://www.gnu.org/licenses/gpl-3.0.html</pre>
             <option value="best" data-i18n="downloads.qualityBest">Mejor calidad (MP4)</option>
             <option value="1080">1080p</option>
             <option value="720">720p</option>
-            <option value="audio" data-i18n="downloads.qualityAudio">Solo audio (M4A/MP3)</option>
+            <option value="audio" data-i18n="downloads.qualityAudio">Solo audio / Música</option>
           </select>
+        </div>
+
+        <div id="audio-options-row" class="audio-options-row" hidden>
+          <label class="youtube-quality-label" for="youtube-audio-format">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M9 18V5l10-2v13" />
+              <circle cx="6.5" cy="18" r="2.5" />
+              <circle cx="16.5" cy="16" r="2.5" />
+            </svg>
+            <span data-i18n="downloads.audioOptionsLabel">Modo Audio</span>
+          </label>
+          <div class="audio-option-controls">
+            <label class="audio-mini-field" for="youtube-audio-format">
+              <span data-i18n="downloads.audioFormatLabel">Formato</span>
+              <select id="youtube-audio-format" class="youtube-quality-select" data-i18n-aria="downloads.audioFormatLabel" aria-label="Formato de audio">
+                <option value="mp3" data-i18n="downloads.audioFormatMp3">MP3</option>
+                <option value="m4a" data-i18n="downloads.audioFormatM4a">M4A / AAC</option>
+                <option value="opus" data-i18n="downloads.audioFormatOpus">OPUS</option>
+                <option value="flac" data-i18n="downloads.audioFormatFlac">FLAC (sin pérdida)</option>
+              </select>
+            </label>
+            <label class="audio-mini-field" for="youtube-audio-quality">
+              <span data-i18n="downloads.audioQualityLabel">Calidad</span>
+              <select id="youtube-audio-quality" class="youtube-quality-select" data-i18n-aria="downloads.audioQualityLabel" aria-label="Calidad de audio">
+                <option value="best" data-i18n="downloads.audioQualityBest">Mejor</option>
+                <option value="320" data-i18n="downloads.audioQuality320">320 kbps</option>
+                <option value="192" data-i18n="downloads.audioQuality192">192 kbps</option>
+                <option value="128" data-i18n="downloads.audioQuality128">128 kbps</option>
+              </select>
+            </label>
+            <label class="pref-check audio-check" for="youtube-embed-metadata">
+              <input id="youtube-embed-metadata" type="checkbox" checked />
+              <span data-i18n="downloads.embedMetadata">Incrustar metadatos</span>
+            </label>
+            <label class="pref-check audio-check" for="youtube-embed-thumbnail">
+              <input id="youtube-embed-thumbnail" type="checkbox" checked />
+              <span data-i18n="downloads.embedThumbnail">Incrustar carátula</span>
+            </label>
+          </div>
         </div>
 
         <p id="url-help" class="composer-footnote">
