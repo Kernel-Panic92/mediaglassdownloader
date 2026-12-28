@@ -605,5 +605,28 @@
     "addedVideo": "Video added to queue: {title}",
     "addedGrabber": "Link sent to Grabber: {title}",
     "actionError": "Could not process the result."
+  },
+  "player": {
+    "play": "Play",
+    "preview": "Preview",
+    "playTitle": "Play audio: {name}",
+    "previewTitle": "Preview: {name}",
+    "barAria": "Audio mini-player",
+    "prev": "Previous audio",
+    "next": "Next audio",
+    "playPause": "Play or pause",
+    "seekAria": "Playback progress",
+    "volumeAria": "Volume",
+    "close": "Close player",
+    "modalClose": "Close preview",
+    "openExternal": "Open in default player",
+    "kindAudio": "Audio",
+    "kindVideo": "Video",
+    "kindImage": "Image",
+    "audioPosition": "Audio {current} of {total}",
+    "loadError": "Could not load the media file.",
+    "playbackError": "Could not play the media file.",
+    "previewAria": "Media preview",
+    "pause": "Pause"
   }
 }

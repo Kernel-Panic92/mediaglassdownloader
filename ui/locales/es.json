@@ -605,5 +605,28 @@
     "addedVideo": "Video agregado a la cola: {title}",
     "addedGrabber": "Enlace enviado al Capturador: {title}",
     "actionError": "No se pudo procesar el resultado."
+  },
+  "player": {
+    "play": "Reproducir",
+    "preview": "Vista previa",
+    "playTitle": "Reproducir audio: {name}",
+    "previewTitle": "Vista previa: {name}",
+    "barAria": "Mini-reproductor de audio",
+    "prev": "Audio anterior",
+    "next": "Audio siguiente",
+    "playPause": "Reproducir o pausar",
+    "seekAria": "Progreso de reproducción",
+    "volumeAria": "Volumen",
+    "close": "Cerrar reproductor",
+    "modalClose": "Cerrar vista previa",
+    "openExternal": "Abrir en reproductor predeterminado",
+    "kindAudio": "Audio",
+    "kindVideo": "Video",
+    "kindImage": "Imagen",
+    "audioPosition": "Audio {current} de {total}",
+    "loadError": "No se pudo cargar el archivo multimedia.",
+    "playbackError": "No se pudo reproducir el archivo multimedia.",
+    "previewAria": "Vista previa multimedia",
+    "pause": "Pausar"
   }
 }

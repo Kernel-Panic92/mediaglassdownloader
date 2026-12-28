@@ -165,6 +165,21 @@ pub struct SearchResultItem {
     pub source: String,
 }
 
+/// Información validada de un archivo multimedia listo para el mini-reproductor.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PlayableMediaInfo {
+    pub task_id: String,
+    pub title: String,
+    pub file_name: String,
+    /// Tipo lógico del recurso: audio, video o image.
+    pub media_kind: String,
+    pub mime: String,
+    pub size_bytes: u64,
+    /// URL del protocolo asset de Tauri, habilitada solo para este archivo validado.
+    pub url: String,
+}
+
 /// Evento "queue-updated": la cola completa tal como queda persistida.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct QueueUpdatedEvent {
