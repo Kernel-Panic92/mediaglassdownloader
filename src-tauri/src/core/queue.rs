@@ -6,13 +6,14 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::hash::{Hash, Hasher};
-use std::io::ErrorKind;
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Mutex, Notify};
 use uuid::Uuid;
 
@@ -55,19 +56,102 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Persistencia en disco de la cola (queue.json).
+/// Nombre del Write-Ahead Log append-only ubicado junto a queue.json.
+pub const QUEUE_WAL_FILE_NAME: &str = "queue.wal.jsonl";
+/// Número de entradas WAL que dispara una compactación automática.
+pub const WAL_COMPACT_THRESHOLD_OPS: usize = 500;
+/// Tiempo máximo que un WAL con actividad puede permanecer sin compactarse.
+pub const WAL_COMPACT_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Entrada incremental del WAL de la cola.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum WalEntry {
+    Upsert { task: DownloadTask },
+    UpsertMany { tasks: Vec<DownloadTask> },
+    Remove { id: String },
+    RemoveMany { ids: Vec<String> },
+    ClearCompleted,
+    ClearAll,
+}
+
+fn upsert_task(tasks: &mut Vec<DownloadTask>, task: DownloadTask) {
+    if let Some(existing) = tasks.iter_mut().find(|existing| existing.id == task.id) {
+        *existing = task;
+    } else {
+        tasks.push(task);
+    }
+}
+
+fn apply_wal_entry(tasks: &mut Vec<DownloadTask>, entry: WalEntry) {
+    match entry {
+        WalEntry::Upsert { task } => upsert_task(tasks, task),
+        WalEntry::UpsertMany { tasks: incoming } => {
+            for task in incoming {
+                upsert_task(tasks, task);
+            }
+        }
+        WalEntry::Remove { id } => tasks.retain(|task| task.id != id),
+        WalEntry::RemoveMany { ids } => {
+            let targets: HashSet<&str> = ids.iter().map(String::as_str).collect();
+            tasks.retain(|task| !targets.contains(task.id.as_str()));
+        }
+        WalEntry::ClearCompleted => {
+            tasks.retain(|task| !matches!(task.status, TaskStatus::Completed));
+        }
+        WalEntry::ClearAll => tasks.clear(),
+    }
+}
+
+/// Escribe el snapshot completo mediante queue.json.tmp + sync + rename.
+fn write_snapshot_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|error| {
+                format!(
+                    "No se pudo crear la carpeta '{}': {error}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+    let mut temp_name = path.as_os_str().to_os_string();
+    temp_name.push(".tmp");
+    let temp_path = PathBuf::from(temp_name);
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&temp_path)
+        .map_err(|error| format!("No se pudo escribir '{}': {error}", temp_path.display()))?;
+    file.write_all(bytes)
+        .map_err(|error| format!("No se pudo escribir '{}': {error}", temp_path.display()))?;
+    file.sync_all()
+        .map_err(|error| format!("No se pudo sincronizar '{}': {error}", temp_path.display()))?;
+    drop(file);
+    if let Err(error) = fs::rename(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(format!("No se pudo guardar '{}': {error}", path.display()));
+    }
+    Ok(())
+}
+
+/// Persistencia en disco de la cola (queue.json + queue.wal.jsonl).
 #[derive(Debug, Clone)]
 pub struct QueueStore {
     path: PathBuf,
+    wal_path: PathBuf,
 }
 
 impl QueueStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        let path = path.into();
+        let wal_path = path.with_file_name(QUEUE_WAL_FILE_NAME);
+        Self { path, wal_path }
     }
 
-    /// Carga la cola. Un archivo inexistente o vacío produce una cola vacía.
-    pub fn load(&self) -> Result<Vec<DownloadTask>, String> {
+    fn load_snapshot(&self) -> Result<Vec<DownloadTask>, String> {
         match fs::read_to_string(&self.path) {
             Ok(raw) if raw.trim().is_empty() => Ok(Vec::new()),
             Ok(raw) => serde_json::from_str(&raw).map_err(|error| {
@@ -84,11 +168,121 @@ impl QueueStore {
         }
     }
 
-    /// Guarda la cola de forma atómica.
+    /// Carga el snapshot base y reproduce el WAL línea por línea. Devuelve
+    /// también si el WAL tenía contenido (para compactarlo al inicializar).
+    pub(crate) fn load_with_wal(&self) -> Result<(Vec<DownloadTask>, bool), String> {
+        let mut tasks = self.load_snapshot()?;
+        let mut had_wal_content = false;
+        match fs::File::open(&self.wal_path) {
+            Ok(file) => {
+                for (index, line_result) in BufReader::new(file).lines().enumerate() {
+                    let line = match line_result {
+                        Ok(line) => line,
+                        Err(error) => {
+                            had_wal_content = true;
+                            eprintln!(
+                                "[MediaGlass] Advertencia: no se pudo leer la línea {} del WAL '{}': {error}",
+                                index + 1,
+                                self.wal_path.display()
+                            );
+                            continue;
+                        }
+                    };
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    had_wal_content = true;
+                    match serde_json::from_str::<WalEntry>(trimmed) {
+                        Ok(entry) => apply_wal_entry(&mut tasks, entry),
+                        Err(error) => eprintln!(
+                            "[MediaGlass] Advertencia: línea {} truncada o corrupta en '{}'; se omite: {error}",
+                            index + 1,
+                            self.wal_path.display()
+                        ),
+                    }
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "No se pudo leer '{}': {error}",
+                    self.wal_path.display()
+                ));
+            }
+        }
+        Ok((tasks, had_wal_content))
+    }
+
+    /// Carga la cola lógica: snapshot base + entradas válidas del WAL.
+    /// Un archivo inexistente o vacío produce una cola vacía.
+    #[allow(dead_code)]
+    pub fn load(&self) -> Result<Vec<DownloadTask>, String> {
+        self.load_with_wal().map(|(tasks, _)| tasks)
+    }
+
+    /// Guarda un snapshot completo atómico y elimina el WAL pendiente.
+    #[allow(dead_code)]
     pub fn save(&self, tasks: &[DownloadTask]) -> Result<(), String> {
-        let json = serde_json::to_vec_pretty(tasks)
+        self.compact_snapshot(tasks)
+    }
+
+    /// Escribe queue.json en formato compacto (tmp + sync + rename) y limpia
+    /// el WAL; el llamador debe serializar el acceso con el mutex de I/O.
+    pub(crate) fn compact_snapshot(&self, tasks: &[DownloadTask]) -> Result<(), String> {
+        let json = serde_json::to_vec(tasks)
             .map_err(|error| format!("No se pudo serializar la cola: {error}"))?;
-        write_atomic(&self.path, &json)
+        write_snapshot_atomic(&self.path, &json)?;
+        self.clear_wal()
+    }
+
+    pub(crate) fn clear_wal(&self) -> Result<(), String> {
+        match fs::remove_file(&self.wal_path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!(
+                "No se pudo limpiar '{}': {error}",
+                self.wal_path.display()
+            )),
+        }
+    }
+
+    /// Añade las entradas serializadas como JSONL en una única escritura append.
+    pub(crate) fn append_raw(&self, entries: &[WalEntry]) -> Result<usize, String> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let mut buffer = String::new();
+        for entry in entries {
+            let line = serde_json::to_string(entry)
+                .map_err(|error| format!("No se pudo serializar la entrada WAL: {error}"))?;
+            buffer.push_str(&line);
+            buffer.push('\n');
+        }
+        if let Some(parent) = self.wal_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|error| {
+                    format!(
+                        "No se pudo crear la carpeta '{}': {error}",
+                        parent.display()
+                    )
+                })?;
+            }
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.wal_path)
+            .map_err(|error| {
+                format!(
+                    "No se pudo abrir '{}' para escritura: {error}",
+                    self.wal_path.display()
+                )
+            })?;
+        file.write_all(buffer.as_bytes()).map_err(|error| {
+            format!("No se pudo escribir '{}': {error}", self.wal_path.display())
+        })?;
+        Ok(entries.len())
     }
 }
 
@@ -262,10 +456,29 @@ pub struct QueueMutation {
     pub changed: Vec<DownloadTask>,
 }
 
-/// Cola en memoria respaldada por queue.json.
+#[derive(Debug)]
+struct WalIoState {
+    wal_ops: usize,
+    /// Marca el inicio de la ventana actual de WAL o la última compactación.
+    last_compact: Instant,
+}
+
+fn upsert_entry(changed: &[DownloadTask]) -> Option<WalEntry> {
+    match changed {
+        [] => None,
+        [task] => Some(WalEntry::Upsert { task: task.clone() }),
+        tasks => Some(WalEntry::UpsertMany {
+            tasks: tasks.to_vec(),
+        }),
+    }
+}
+
+/// Cola en memoria respaldada por queue.json + queue.wal.jsonl.
 pub struct QueueManager {
     store: QueueStore,
     tasks: Mutex<Vec<DownloadTask>>,
+    /// Mutex dedicado de I/O para serializar append_wal y compact_snapshot.
+    io_state: Mutex<WalIoState>,
     notify: Notify,
     /// Canales de cancelación por tarea activa (para quitar lotes en caliente).
     cancel_senders: Mutex<HashMap<String, watch::Sender<bool>>>,
@@ -281,6 +494,10 @@ impl QueueManager {
         Self {
             store,
             tasks: Mutex::new(Vec::new()),
+            io_state: Mutex::new(WalIoState {
+                wal_ops: 0,
+                last_compact: Instant::now(),
+            }),
             notify: Notify::new(),
             cancel_senders: Mutex::new(HashMap::new()),
             cancelled_pending: Mutex::new(HashSet::new()),
@@ -294,13 +511,19 @@ impl QueueManager {
     /// - Las tareas no completadas sincronizan downloaded_bytes con el tamaño
     ///   real de su archivo .part para reanudar con HTTP Range.
     pub fn load(store: QueueStore) -> Result<Self, String> {
-        let mut tasks = store.load()?;
-        if normalize_loaded_tasks(&mut tasks) {
-            store.save(&tasks)?;
+        let (mut tasks, had_wal) = store.load_with_wal()?;
+        let normalized = normalize_loaded_tasks(&mut tasks);
+        if normalized || had_wal {
+            // Compacta el WAL reproducido (o la normalización) al arrancar.
+            store.compact_snapshot(&tasks)?;
         }
         Ok(Self {
             store,
             tasks: Mutex::new(tasks),
+            io_state: Mutex::new(WalIoState {
+                wal_ops: 0,
+                last_compact: Instant::now(),
+            }),
             notify: Notify::new(),
             cancel_senders: Mutex::new(HashMap::new()),
             cancelled_pending: Mutex::new(HashSet::new()),
@@ -311,6 +534,95 @@ impl QueueManager {
     /// Devuelve una copia de la cola completa.
     pub async fn snapshot(&self) -> Vec<DownloadTask> {
         self.tasks.lock().await.clone()
+    }
+
+    fn should_compact(io: &WalIoState) -> bool {
+        io.wal_ops >= WAL_COMPACT_THRESHOLD_OPS
+            || (io.wal_ops > 0 && io.last_compact.elapsed() >= WAL_COMPACT_INTERVAL)
+    }
+
+    async fn append_wal_and_measure(&self, entries: &[WalEntry]) -> Result<bool, String> {
+        if entries.is_empty() {
+            return Ok(false);
+        }
+        let mut io = self.io_state.lock().await;
+        if io.wal_ops == 0 {
+            io.last_compact = Instant::now();
+        }
+        let count = self.store.append_raw(entries)?;
+        io.wal_ops = io.wal_ops.saturating_add(count);
+        Ok(Self::should_compact(&io))
+    }
+
+    async fn compact_snapshot_locked(&self, tasks: &[DownloadTask]) -> Result<(), String> {
+        let mut io = self.io_state.lock().await;
+        self.store.compact_snapshot(tasks)?;
+        io.wal_ops = 0;
+        io.last_compact = Instant::now();
+        Ok(())
+    }
+
+    /// Añade entradas al WAL append-only (una sola escritura) y compacta si
+    /// se alcanzó el umbral de entradas o el intervalo máximo.
+    #[allow(dead_code)]
+    pub async fn append_wal(&self, entries: &[WalEntry]) -> Result<(), String> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let should_compact = self.append_wal_and_measure(entries).await?;
+        if should_compact {
+            self.compact_snapshot().await?;
+        }
+        Ok(())
+    }
+
+    /// Variante interna usada con el lock de tareas ya tomado: el orden de
+    /// locks es siempre tasks -> io_state para evitar interbloqueos.
+    async fn append_wal_for_tasks(
+        &self,
+        entries: &[WalEntry],
+        tasks: &[DownloadTask],
+    ) -> Result<(), String> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let should_compact = self.append_wal_and_measure(entries).await?;
+        if should_compact {
+            if let Err(error) = self.compact_snapshot_locked(tasks).await {
+                // El WAL sigue siendo válido; se reintentará en la próxima operación.
+                eprintln!(
+                    "[MediaGlass] Advertencia: no se pudo compactar el WAL de la cola: {error}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn persist_wal_change(
+        &self,
+        entries: Vec<WalEntry>,
+        tasks: &mut Vec<DownloadTask>,
+        original: Vec<DownloadTask>,
+    ) -> Result<(), String> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        if let Err(error) = self.append_wal_for_tasks(&entries, tasks).await {
+            *tasks = original;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Compacta atómicamente el snapshot completo en queue.json y limpia el WAL.
+    pub async fn compact_snapshot(&self) -> Result<(), String> {
+        let tasks = self.tasks.lock().await;
+        self.compact_snapshot_locked(&tasks).await
+    }
+
+    /// Fuerza la compactación del WAL pendiente antes de cerrar la aplicación.
+    pub async fn flush(&self) -> Result<(), String> {
+        self.compact_snapshot().await
     }
 
     /// Devuelve los datos del lote si todas sus tareas están completadas.
@@ -407,12 +719,14 @@ impl QueueManager {
             tasks.push(task);
         }
 
-        if let Err(error) = self.store.save(&tasks) {
+        let added = tasks[start..].to_vec();
+        let entries = vec![WalEntry::UpsertMany {
+            tasks: added.clone(),
+        }];
+        if let Err(error) = self.append_wal_for_tasks(&entries, &tasks).await {
             tasks.truncate(start);
             return Err(error);
         }
-
-        let added = tasks[start..].to_vec();
         drop(tasks);
         self.notify.notify_one();
         Ok(added)
@@ -428,7 +742,19 @@ impl QueueManager {
         task.status = TaskStatus::Downloading;
         task.error = None;
         task.attempts = 0;
-        Some(task.clone())
+        let updated = task.clone();
+        if let Err(error) = self
+            .append_wal_for_tasks(
+                &[WalEntry::Upsert {
+                    task: updated.clone(),
+                }],
+                &tasks,
+            )
+            .await
+        {
+            eprintln!("[MediaGlass] Advertencia: no se pudo persistir el claim en el WAL: {error}");
+        }
+        Some(updated)
     }
 
     /// Actualiza el progreso en memoria (sin escribir en disco en cada chunk).
@@ -459,7 +785,14 @@ impl QueueManager {
         task.status = TaskStatus::Paused;
         task.error = None;
         let updated = task.clone();
-        persist_change(&self.store, &mut tasks, original)?;
+        self.persist_wal_change(
+            vec![WalEntry::Upsert {
+                task: updated.clone(),
+            }],
+            &mut tasks,
+            original,
+        )
+        .await?;
         Ok(Some(updated))
     }
 
@@ -480,7 +813,14 @@ impl QueueManager {
         task.attempts = attempts;
         task.error = Some(reason);
         let updated = task.clone();
-        persist_change(&self.store, &mut tasks, original)?;
+        self.persist_wal_change(
+            vec![WalEntry::Upsert {
+                task: updated.clone(),
+            }],
+            &mut tasks,
+            original,
+        )
+        .await?;
         Ok(Some(updated))
     }
 
@@ -502,7 +842,14 @@ impl QueueManager {
         task.error = None;
         task.attempts = 0;
         let updated = task.clone();
-        persist_change(&self.store, &mut tasks, original)?;
+        self.persist_wal_change(
+            vec![WalEntry::Upsert {
+                task: updated.clone(),
+            }],
+            &mut tasks,
+            original,
+        )
+        .await?;
         Ok(Some(updated))
     }
 
@@ -522,7 +869,14 @@ impl QueueManager {
         task.status = TaskStatus::Failed(reason.clone());
         task.error = Some(reason);
         let updated = task.clone();
-        persist_change(&self.store, &mut tasks, original)?;
+        self.persist_wal_change(
+            vec![WalEntry::Upsert {
+                task: updated.clone(),
+            }],
+            &mut tasks,
+            original,
+        )
+        .await?;
         Ok(Some(updated))
     }
 
@@ -539,7 +893,10 @@ impl QueueManager {
             }
         }
         if !changed.is_empty() {
-            persist_change(&self.store, &mut tasks, original)?;
+            if let Some(entry) = upsert_entry(&changed) {
+                self.persist_wal_change(vec![entry], &mut tasks, original)
+                    .await?;
+            }
         }
         Ok(QueueMutation {
             tasks: tasks.clone(),
@@ -558,17 +915,17 @@ impl QueueManager {
                 changed.push(task.clone());
             }
         }
-        let result = if !changed.is_empty() {
-            persist_change(&self.store, &mut tasks, original)
-        } else {
-            Ok(())
-        };
+        if !changed.is_empty() {
+            if let Some(entry) = upsert_entry(&changed) {
+                self.persist_wal_change(vec![entry], &mut tasks, original)
+                    .await?;
+            }
+        }
         let snapshot = tasks.clone();
         drop(tasks);
-        if !changed.is_empty() && result.is_ok() {
+        if !changed.is_empty() {
             self.notify.notify_one();
         }
-        result?;
         Ok(QueueMutation {
             tasks: snapshot,
             changed,
@@ -609,7 +966,10 @@ impl QueueManager {
             }
         }
         if !changed.is_empty() {
-            persist_change(&self.store, &mut tasks, original)?;
+            if let Some(entry) = upsert_entry(&changed) {
+                self.persist_wal_change(vec![entry], &mut tasks, original)
+                    .await?;
+            }
         }
         let snapshot = tasks.clone();
         drop(tasks);
@@ -660,14 +1020,15 @@ impl QueueManager {
                 _ => {}
             }
         }
-        let result = if !changed.is_empty() {
-            persist_change(&self.store, &mut tasks, original)
-        } else {
-            Ok(())
-        };
+        if !changed.is_empty() {
+            if let Some(entry) = upsert_entry(&changed) {
+                self.persist_wal_change(vec![entry], &mut tasks, original)
+                    .await?;
+            }
+        }
         let snapshot = tasks.clone();
         drop(tasks);
-        if !changed.is_empty() && result.is_ok() {
+        if !changed.is_empty() {
             // Una tarea reanudada no debe heredar una cancelación pendiente.
             let mut pending = self.cancelled_pending.lock().await;
             for id in &resumed_ids {
@@ -676,7 +1037,6 @@ impl QueueManager {
             drop(pending);
             self.notify.notify_one();
         }
-        result?;
         Ok(QueueMutation {
             tasks: snapshot,
             changed,
@@ -720,7 +1080,10 @@ impl QueueManager {
             }
         }
         if !changed.is_empty() {
-            persist_change(&self.store, &mut tasks, original)?;
+            if let Some(entry) = upsert_entry(&changed) {
+                self.persist_wal_change(vec![entry], &mut tasks, original)
+                    .await?;
+            }
         }
         let snapshot = tasks.clone();
         drop(tasks);
@@ -750,7 +1113,10 @@ impl QueueManager {
             }
         }
         if !changed.is_empty() {
-            persist_change(&self.store, &mut tasks, original)?;
+            if let Some(entry) = upsert_entry(&changed) {
+                self.persist_wal_change(vec![entry], &mut tasks, original)
+                    .await?;
+            }
         }
         let snapshot = tasks.clone();
         drop(tasks);
@@ -776,17 +1142,17 @@ impl QueueManager {
                 changed.push(task.clone());
             }
         }
-        let result = if !changed.is_empty() {
-            persist_change(&self.store, &mut tasks, original)
-        } else {
-            Ok(())
-        };
+        if !changed.is_empty() {
+            if let Some(entry) = upsert_entry(&changed) {
+                self.persist_wal_change(vec![entry], &mut tasks, original)
+                    .await?;
+            }
+        }
         let snapshot = tasks.clone();
         drop(tasks);
-        if !changed.is_empty() && result.is_ok() {
+        if !changed.is_empty() {
             self.notify.notify_one();
         }
-        result?;
         Ok(QueueMutation {
             tasks: snapshot,
             changed,
@@ -800,7 +1166,13 @@ impl QueueManager {
         let original = tasks.clone();
         tasks.retain(|task| !matches!(task.status, TaskStatus::Completed));
         if tasks.len() != before {
-            persist_change(&self.store, &mut tasks, original)?;
+            if let Err(error) = self
+                .append_wal_for_tasks(&[WalEntry::ClearCompleted], &tasks)
+                .await
+            {
+                *tasks = original;
+                return Err(error);
+            }
         }
         Ok(tasks.clone())
     }
@@ -829,9 +1201,11 @@ impl QueueManager {
         let before = tasks.len();
         let mut active_ids = Vec::new();
         let mut disk_tasks = Vec::new();
+        let mut removed_ids = Vec::new();
 
         tasks.retain(|task| {
             if targets.contains(task.id.as_str()) {
+                removed_ids.push(task.id.clone());
                 if matches!(task.status, TaskStatus::Downloading) {
                     active_ids.push(task.id.clone());
                 }
@@ -849,7 +1223,17 @@ impl QueueManager {
             return Ok(0);
         }
 
-        persist_change(&self.store, &mut tasks, original)?;
+        let entry = if removed_ids.len() == 1 {
+            WalEntry::Remove {
+                id: removed_ids[0].clone(),
+            }
+        } else {
+            WalEntry::RemoveMany { ids: removed_ids }
+        };
+        if let Err(error) = self.append_wal_for_tasks(&[entry], &tasks).await {
+            *tasks = original;
+            return Err(error);
+        }
         drop(tasks);
 
         for id in active_ids {
@@ -875,9 +1259,11 @@ impl QueueManager {
         let before = tasks.len();
         let mut active_ids = Vec::new();
         let mut disk_tasks = Vec::new();
+        let mut removed_ids = Vec::new();
 
         tasks.retain(|task| {
             if task.group_id == group_id {
+                removed_ids.push(task.id.clone());
                 if matches!(task.status, TaskStatus::Downloading) {
                     active_ids.push(task.id.clone());
                 }
@@ -895,7 +1281,17 @@ impl QueueManager {
             return Ok(0);
         }
 
-        persist_change(&self.store, &mut tasks, original)?;
+        let entry = if removed_ids.len() == 1 {
+            WalEntry::Remove {
+                id: removed_ids[0].clone(),
+            }
+        } else {
+            WalEntry::RemoveMany { ids: removed_ids }
+        };
+        if let Err(error) = self.append_wal_for_tasks(&[entry], &tasks).await {
+            *tasks = original;
+            return Err(error);
+        }
         drop(tasks);
 
         for id in active_ids {
@@ -964,20 +1360,6 @@ fn remove_downloaded_files(tasks: &[DownloadTask]) {
             }
         }
     }
-}
-
-/// Guarda los cambios; si falla la escritura, restaura la memoria para que
-/// coincida con lo que sigue en disco.
-fn persist_change(
-    store: &QueueStore,
-    tasks: &mut Vec<DownloadTask>,
-    original: Vec<DownloadTask>,
-) -> Result<(), String> {
-    if let Err(error) = store.save(tasks) {
-        *tasks = original;
-        return Err(error);
-    }
-    Ok(())
 }
 
 /// Normaliza la cola cargada desde disco. Devuelve true si hubo cambios.
@@ -1497,8 +1879,7 @@ mod tests {
             .unwrap();
         assert_eq!(added.len(), 2);
 
-        let raw: Vec<DownloadTask> =
-            serde_json::from_str(&fs::read_to_string(&queue_path).unwrap()).unwrap();
+        let raw = QueueStore::new(&queue_path).load().unwrap();
         assert_eq!(raw, manager.snapshot().await);
 
         let reloaded = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
@@ -1529,8 +1910,7 @@ mod tests {
         assert_eq!(completed.status, TaskStatus::Completed);
         assert_eq!(completed.downloaded_bytes, 10);
 
-        let raw: Vec<DownloadTask> =
-            serde_json::from_str(&fs::read_to_string(&queue_path).unwrap()).unwrap();
+        let raw = QueueStore::new(&queue_path).load().unwrap();
         assert_eq!(raw[0].status, TaskStatus::Completed);
 
         // Fallo de t2 tras un corte, con .part parcial.
@@ -1582,8 +1962,7 @@ mod tests {
         assert_eq!(resumed_all.tasks[0].status, TaskStatus::Queued);
         assert_eq!(resumed_all.changed.len(), 1);
 
-        let raw: Vec<DownloadTask> =
-            serde_json::from_str(&fs::read_to_string(&queue_path).unwrap()).unwrap();
+        let raw = QueueStore::new(&queue_path).load().unwrap();
         assert_eq!(raw.len(), 1);
         assert_eq!(raw[0].id, "t2");
         assert_eq!(raw[0].status, TaskStatus::Queued);
@@ -2002,5 +2381,231 @@ mod tests {
             .all(|task| matches!(task.status, TaskStatus::Paused)));
         assert_eq!(stopped.changed.len(), 1);
         assert_eq!(stopped.changed[0].id, "c");
+    }
+
+    #[tokio::test]
+    async fn test_queue_wal_appends_without_rewriting_snapshot() {
+        let dir = TempDir::new();
+        let queue_path = dir.join("queue.json");
+        let wal_path = dir.join("queue.wal.jsonl");
+        let store = QueueStore::new(&queue_path);
+        let base = make_task("base", dir.join("base.jpg"));
+        store.save(&[base]).unwrap();
+        let snapshot_before = fs::read(&queue_path).unwrap();
+
+        let manager = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+        let added = manager
+            .add_tasks(vec![make_task("t1", dir.join("t1.jpg"))])
+            .await
+            .unwrap();
+        assert_eq!(added.len(), 1);
+        assert_eq!(fs::read(&queue_path).unwrap(), snapshot_before);
+        assert!(wal_path.is_file());
+
+        let completed = manager.mark_completed("t1", 123).await.unwrap().unwrap();
+        assert_eq!(completed.status, TaskStatus::Completed);
+        assert_eq!(fs::read(&queue_path).unwrap(), snapshot_before);
+        let wal_raw = fs::read_to_string(&wal_path).unwrap();
+        let entries: Vec<WalEntry> = wal_raw
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(entries.len() >= 2);
+        assert!(entries.iter().any(|entry| matches!(
+            entry,
+            WalEntry::Upsert { task } if task.id == "t1" && task.status == TaskStatus::Completed
+        )));
+
+        manager.flush().await.unwrap();
+        assert!(!wal_path.exists());
+        let persisted = store.load().unwrap();
+        assert_eq!(persisted.len(), 2);
+        assert!(persisted
+            .iter()
+            .any(|task| task.id == "t1" && task.status == TaskStatus::Completed));
+        assert_eq!(manager.snapshot().await, persisted);
+        assert_ne!(fs::read(&queue_path).unwrap(), snapshot_before);
+    }
+
+    #[tokio::test]
+    async fn test_queue_wal_replays_after_restart_without_data_loss() {
+        let dir = TempDir::new();
+        let queue_path = dir.join("queue.json");
+        let wal_path = dir.join("queue.wal.jsonl");
+        let t2_path = dir.join("t2.jpg");
+        let manager = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+        manager
+            .add_tasks(vec![
+                make_task("t1", dir.join("t1.jpg")),
+                make_task("t2", t2_path.clone()),
+                make_task("t3", dir.join("t3.jpg")),
+            ])
+            .await
+            .unwrap();
+
+        let claimed = manager.claim_next().await.unwrap();
+        assert_eq!(claimed.id, "t1");
+        manager.update_progress("t1", 4, Some(10)).await;
+        let paused = manager.mark_paused("t1").await.unwrap().unwrap();
+        assert_eq!(paused.status, TaskStatus::Paused);
+        assert_eq!(paused.downloaded_bytes, 4);
+
+        let resumed = manager.claim_next().await.unwrap();
+        assert_eq!(resumed.id, "t1");
+        manager.update_progress("t1", 10, Some(10)).await;
+        manager.mark_completed("t1", 10).await.unwrap().unwrap();
+
+        let second = manager.claim_next().await.unwrap();
+        assert_eq!(second.id, "t2");
+        manager.update_progress("t2", 3, Some(10)).await;
+        fs::write(part_path_for(&t2_path), b"xyz").unwrap();
+        let failed = manager
+            .mark_failed("t2", "corte de red")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            failed.status,
+            TaskStatus::Failed("corte de red".to_string())
+        );
+
+        assert_eq!(
+            manager
+                .remove_tasks(&["t3".to_string()], false)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(wal_path.exists());
+        assert!(!queue_path.exists());
+
+        let reloaded = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+        let snapshot = reloaded.snapshot().await;
+        assert_eq!(snapshot.len(), 2);
+        assert_eq!(snapshot[0].id, "t1");
+        assert_eq!(snapshot[0].status, TaskStatus::Completed);
+        assert_eq!(snapshot[0].downloaded_bytes, 10);
+        assert_eq!(snapshot[0].total_bytes, Some(10));
+        assert_eq!(snapshot[1].id, "t2");
+        assert_eq!(
+            snapshot[1].status,
+            TaskStatus::Failed("corte de red".to_string())
+        );
+        assert_eq!(snapshot[1].downloaded_bytes, 3);
+        assert!(!snapshot.iter().any(|task| task.id == "t3"));
+        assert!(!wal_path.exists());
+        assert_eq!(QueueStore::new(&queue_path).load().unwrap(), snapshot);
+    }
+
+    #[tokio::test]
+    async fn test_queue_wal_ignores_truncated_last_line_safely() {
+        let dir = TempDir::new();
+        let queue_path = dir.join("queue.json");
+        let wal_path = dir.join("queue.wal.jsonl");
+        let manager = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+        manager
+            .add_tasks(vec![
+                make_task("t1", dir.join("t1.jpg")),
+                make_task("t2", dir.join("t2.jpg")),
+            ])
+            .await
+            .unwrap();
+        let claimed = manager.claim_next().await.unwrap();
+        assert_eq!(claimed.id, "t1");
+        manager.mark_completed("t1", 10).await.unwrap().unwrap();
+
+        let mut raw = fs::read_to_string(&wal_path).unwrap();
+        raw.push_str("{\"op\":\"upsert\",\"task\":{\"id\":\"truncado\"");
+        fs::write(&wal_path, raw).unwrap();
+
+        let reloaded = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+        let snapshot = reloaded.snapshot().await;
+        assert_eq!(snapshot.len(), 2);
+        assert_eq!(snapshot[0].id, "t1");
+        assert_eq!(snapshot[0].status, TaskStatus::Completed);
+        assert_eq!(snapshot[1].id, "t2");
+        assert_eq!(snapshot[1].status, TaskStatus::Queued);
+        assert!(!snapshot.iter().any(|task| task.id == "truncado"));
+        assert!(!wal_path.exists());
+        assert_eq!(QueueStore::new(&queue_path).load().unwrap(), snapshot);
+    }
+
+    #[tokio::test]
+    async fn test_queue_flush_compacts_snapshot_and_clears_wal() {
+        let dir = TempDir::new();
+        let queue_path = dir.join("queue.json");
+        let wal_path = dir.join("queue.wal.jsonl");
+        let manager = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+        manager
+            .add_tasks(vec![
+                make_task("t1", dir.join("t1.jpg")),
+                make_task("t2", dir.join("t2.jpg")),
+            ])
+            .await
+            .unwrap();
+        let claimed = manager.claim_next().await.unwrap();
+        assert_eq!(claimed.id, "t1");
+        manager.mark_completed("t1", 50).await.unwrap().unwrap();
+        assert!(!queue_path.exists());
+        assert!(wal_path.exists());
+
+        manager.flush().await.unwrap();
+        assert!(queue_path.exists());
+        assert!(!wal_path.exists());
+        let compact_snapshot = fs::read(&queue_path).unwrap();
+        assert!(!compact_snapshot.contains(&b'\n'));
+        let persisted = QueueStore::new(&queue_path).load().unwrap();
+        assert_eq!(persisted, manager.snapshot().await);
+        assert_eq!(persisted.len(), 2);
+        assert_eq!(persisted[0].status, TaskStatus::Completed);
+        assert_eq!(persisted[0].downloaded_bytes, 50);
+    }
+
+    #[tokio::test]
+    async fn test_queue_migrates_legacy_queue_json_without_wal() {
+        let dir = TempDir::new();
+        let queue_path = dir.join("queue.json");
+        let wal_path = dir.join("queue.wal.jsonl");
+        let mut task = make_task("legacy-v120", dir.join("legacy.jpg"));
+        task.status = TaskStatus::Completed;
+        task.downloaded_bytes = 512;
+        task.total_bytes = Some(512);
+        let legacy = serde_json::to_vec_pretty(&vec![task.clone()]).unwrap();
+        fs::write(&queue_path, &legacy).unwrap();
+        assert!(!wal_path.exists());
+
+        let manager = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+        assert_eq!(manager.snapshot().await, vec![task]);
+        assert!(!wal_path.exists());
+        assert_eq!(fs::read(&queue_path).unwrap(), legacy);
+        assert_eq!(
+            QueueStore::new(&queue_path).load().unwrap(),
+            manager.snapshot().await
+        );
+    }
+
+    #[tokio::test]
+    async fn test_queue_wal_auto_compacts_at_threshold() {
+        let dir = TempDir::new();
+        let queue_path = dir.join("queue.json");
+        let wal_path = dir.join("queue.wal.jsonl");
+        let manager = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+        let task = make_task("t1", dir.join("t1.jpg"));
+        manager.add_tasks(vec![task.clone()]).await.unwrap();
+        for index in 0..(WAL_COMPACT_THRESHOLD_OPS - 1) {
+            manager
+                .mark_retrying("t1", index as u32 + 1, "reintento")
+                .await
+                .unwrap();
+        }
+        assert!(!wal_path.exists());
+        assert!(queue_path.exists());
+        let persisted = QueueStore::new(&queue_path).load().unwrap();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].id, "t1");
+        assert_eq!(
+            persisted[0].attempts,
+            (WAL_COMPACT_THRESHOLD_OPS - 1) as u32
+        );
     }
 }
