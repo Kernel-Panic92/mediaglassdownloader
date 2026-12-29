@@ -18,9 +18,11 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Mutex, Notify};
 use uuid::Uuid;
 
+use crate::core::downloader::MultipartMeta;
 use crate::core::secrets::{SecretStore, PIXIV_REFRESH_TOKEN_KEY, X_AUTH_TOKEN_KEY, X_CT0_KEY};
 use crate::models::{
-    part_path_for, AppConfig, DownloadTask, PostProcess, TaskPriority, TaskStatus,
+    part_meta_path_for, part_path_for, AppConfig, DownloadTask, PostProcess, TaskPriority,
+    TaskStatus,
 };
 
 /// Estado reactivo del motor, compartido con tokio::sync::watch.
@@ -1755,6 +1757,11 @@ fn remove_downloaded_files(tasks: &[DownloadTask]) {
         if !dest_path.is_empty() {
             let dest = Path::new(dest_path);
             let _ = remove_regular_file_if_exists(&part_path_for(dest));
+            let meta_path = part_meta_path_for(dest);
+            let _ = remove_regular_file_if_exists(&meta_path);
+            let mut meta_tmp = meta_path.as_os_str().to_os_string();
+            meta_tmp.push(".tmp");
+            let _ = remove_regular_file_if_exists(Path::new(&meta_tmp));
             let _ = remove_regular_file_if_exists(dest);
         }
         if let Some(PostProcess::UgoiraToGif {
@@ -1780,8 +1787,20 @@ fn normalize_loaded_tasks(tasks: &mut [DownloadTask]) -> bool {
     let mut changed = false;
 
     for task in tasks.iter_mut() {
+        let multipart_progress = if matches!(task.status, TaskStatus::Completed) {
+            None
+        } else {
+            let meta_path = part_meta_path_for(Path::new(&task.dest_path));
+            fs::read_to_string(&meta_path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<MultipartMeta>(&raw).ok())
+                .filter(MultipartMeta::is_valid)
+                .map(|meta| meta.downloaded_bytes_sum())
+        };
         let part_len = if matches!(task.status, TaskStatus::Completed) {
             None
+        } else if let Some(progress) = multipart_progress {
+            Some(progress)
         } else {
             Some(
                 fs::metadata(part_path_for(Path::new(&task.dest_path)))
