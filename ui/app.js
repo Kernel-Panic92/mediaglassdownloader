@@ -182,6 +182,11 @@
     libraryPageCount: 1,
     libraryAudioIds: [],
     libraryRenderedKey: "",
+    libraryItems: [],
+    libraryLoaded: false,
+    libraryScanning: false,
+    libraryDirty: true,
+    libraryScanRequestId: 0,
     libraryRevision: 0,
     thumbnailDataCache: new Map(),
     thumbnailPending: new Map(),
@@ -337,6 +342,8 @@
       "downloads-sort-select",
       "library-search-input",
       "library-search-clear",
+      "library-refresh-btn",
+      "library-refresh-label",
       "library-audio-header",
       "library-audio-title",
       "library-play-all-btn",
@@ -586,7 +593,11 @@
         showToast(message || t("player.playbackError"), "error");
       },
       openExternal: (taskId) => {
-        void handleOpenTaskFile(taskId);
+        if (typeof taskId === "string" && taskId.startsWith("library:")) {
+          void handleOpenLibraryFile(taskId.slice("library:".length));
+        } else {
+          void handleOpenTaskFile(taskId);
+        }
       },
     });
   }
@@ -1269,6 +1280,9 @@
     if (els.librarySearchClear) {
       els.librarySearchClear.addEventListener("click", handleLibrarySearchClear);
     }
+    if (els.libraryRefreshBtn) {
+      els.libraryRefreshBtn.addEventListener("click", handleLibraryRefresh);
+    }
     if (els.libraryPrevPage) {
       els.libraryPrevPage.addEventListener("click", () => changeLibraryPage(-1));
     }
@@ -1846,7 +1860,7 @@
     els.mainBody.classList.toggle("is-console", view === "log");
     els.mainBody.scrollTop = 0;
     if (view === "library") {
-      renderLibrary();
+      ensureLibraryLoaded();
     } else if (previousView === "library") {
       teardownLibraryView();
     }
@@ -3567,7 +3581,7 @@
       const wasLibraryCompleted = isCompletedLibraryTask(existing);
       Object.assign(existing, raw);
       if (isCompletedLibraryTask(existing) !== wasLibraryCompleted) {
-        markLibraryDataChanged();
+        handleLibraryCompletionChanged();
       }
       state.taskStatusKeys.set(existing.id, statusInfo(existing.status).key);
       if (statusInfo(existing.status).key !== "downloading") {
@@ -3586,7 +3600,7 @@
       const wasLibraryCompleted = isCompletedLibraryTask(existing);
       applyQueueTaskPatch(existing, patch);
       if (isCompletedLibraryTask(existing) !== wasLibraryCompleted) {
-        markLibraryDataChanged();
+        handleLibraryCompletionChanged();
       }
       state.taskStatusKeys.set(existing.id, statusInfo(existing.status).key);
       if (statusInfo(existing.status).key !== "downloading") {
@@ -4205,6 +4219,7 @@
     }
     const prefs = readPreferenceControls();
     const previousAutoCheckUpdates = state.config.autoCheckUpdates !== false;
+    const previousDownloadDir = state.config.downloadDir;
 
     state.savingConfig = true;
     updateConfigControls();
@@ -4238,6 +4253,9 @@
 
       state.config = normalizeConfig(result);
       state.savedDownloadDir = state.config.downloadDir;
+      if (state.config.downloadDir !== previousDownloadDir) {
+        invalidateLibraryForDownloadDirChange();
+      }
       state.pixivLoginError = null;
       els.folderInput.value = state.config.downloadDir;
       syncPreferencesInputs();
@@ -4455,14 +4473,30 @@
     const controller = new AbortController();
     job.controller = controller;
     try {
-      const dataUri = await invoke("get_local_task_thumbnail", { taskId: job.taskId });
-      if (localThumbnailJobs.get(thumbEl) !== job || controller.signal.aborted) {
-        return;
-      }
+      const cacheKey =
+        job.kind === "library" ? "library-thumb:" + job.key : "local-thumb:" + job.key;
+      let dataUri = state.thumbnailDataCache.get(cacheKey);
       if (!isValidThumbnailDataUri(dataUri)) {
-        job.loading = false;
-        thumbEl.dataset.thumbState = "failed";
-        return;
+        dataUri =
+          job.kind === "library"
+            ? await invoke("get_library_item_thumbnail", { relativePath: job.key })
+            : await invoke("get_local_task_thumbnail", { taskId: job.key });
+        if (localThumbnailJobs.get(thumbEl) !== job || controller.signal.aborted) {
+          return;
+        }
+        if (!isValidThumbnailDataUri(dataUri)) {
+          job.loading = false;
+          thumbEl.dataset.thumbState = "failed";
+          return;
+        }
+        dataUri = dataUri.trim();
+        state.thumbnailDataCache.set(cacheKey, dataUri);
+        if (state.thumbnailDataCache.size > 400) {
+          const oldest = state.thumbnailDataCache.keys().next().value;
+          if (oldest !== undefined) {
+            state.thumbnailDataCache.delete(oldest);
+          }
+        }
       }
       let source = dataUri.trim();
       const blob = localThumbnailDataUriToBlob(source);
@@ -4494,16 +4528,18 @@
   }
 
   function scheduleLocalThumbnailLoad(thumbEl) {
-    if (!thumbEl || !thumbEl.dataset || !thumbEl.dataset.localTaskId) {
+    const libraryPath = thumbEl && thumbEl.dataset ? thumbEl.dataset.localLibraryPath : "";
+    const taskId = thumbEl && thumbEl.dataset ? thumbEl.dataset.localTaskId : "";
+    if (!thumbEl || !thumbEl.dataset || (!libraryPath && !taskId)) {
       return;
     }
     const existing = localThumbnailJobs.get(thumbEl);
     if (existing && (existing.observer || existing.loading || existing.loaded)) {
       return;
     }
-    const taskId = thumbEl.dataset.localTaskId;
     const job = {
-      taskId,
+      kind: libraryPath ? "library" : "task",
+      key: libraryPath || taskId,
       observer: null,
       controller: null,
       blobUrl: null,
@@ -5963,9 +5999,13 @@
       return;
     }
     const previousLanguage = normalizeLanguageSetting(state.config.language);
+    const previousDownloadDir = state.config.downloadDir;
     state.config = normalizeConfig(payload);
     if (state.config.language !== previousLanguage) {
       void applyLanguageSetting(state.config.language, false);
+    }
+    if (state.config.downloadDir !== previousDownloadDir) {
+      invalidateLibraryForDownloadDirChange();
     }
     state.savedDownloadDir = state.config.downloadDir;
     if (els.folderInput) {
@@ -6426,32 +6466,64 @@
   }
 
   /* ---------------------------------------------------------------------
-     Issue #24: Biblioteca de archivos descargados
+     Issue #24 + #55: Biblioteca persistente escaneada desde download_dir
      --------------------------------------------------------------------- */
+
+  function normalizeLibraryItem(raw) {
+    if (!raw || typeof raw !== "object") {
+      return null;
+    }
+    const type = String(raw.mediaType || raw.media_type || "").toLowerCase();
+    if (type !== "audio" && type !== "video" && type !== "image") {
+      return null;
+    }
+    const relativePath = String(raw.relativePath || raw.relative_path || "")
+      .replace(/\\/g, "/")
+      .trim();
+    if (
+      !relativePath ||
+      relativePath.startsWith("/") ||
+      relativePath.split("/").some((part) => part === ".." || part === "")
+    ) {
+      return null;
+    }
+    const fileName = String(
+      raw.fileName || raw.file_name || relativePath.split("/").pop() || ""
+    );
+    const title = String(raw.title || fileName.replace(/\.[^.]+$/, "") || fileName || relativePath);
+    const folderName = String(raw.folderName || raw.folder_name || "");
+    const extension = String(raw.extension || "").toLowerCase();
+    const sizeBytes = Number(raw.sizeBytes ?? raw.size_bytes) || 0;
+    const modifiedAt = Number(raw.modifiedAt ?? raw.modified_at) || 0;
+    return {
+      id: String(raw.id || relativePath),
+      title,
+      fileName,
+      relativePath,
+      folderName,
+      extension,
+      type,
+      sizeBytes,
+      modifiedAt,
+    };
+  }
 
   function librarySearchTerms() {
     const query = normalizeSearchText(state.librarySearchQuery);
     return query ? query.split(/\s+/).filter(Boolean) : [];
   }
 
-  function taskMatchesLibrarySearch(task, terms) {
-    if (!terms || terms.length === 0) {
-      return true;
-    }
-    const parts = [
-      task.title,
-      task.file_name,
-      task.provider,
-      task.group_title,
-      task.group_id,
-      task.dest_path,
-    ].filter((value) => typeof value === "string" && value);
-    const haystack = normalizeSearchText(parts.join(" "));
-    return terms.every((term) => haystack.includes(term));
+  function libraryQueueKey(item) {
+    return "library:" + item.relativePath;
   }
 
-  function libraryMediaEntries() {
-    const entries = [];
+  function buildLibraryTaskMaps() {
+    const byRelative = new Map();
+    const byFileName = new Map();
+    const baseDir = String(state.config.downloadDir || "")
+      .replace(/\\/g, "/")
+      .replace(/\/+$/, "")
+      .toLowerCase();
     for (const task of state.tasks) {
       if (statusInfo(task.status).key !== "completed") {
         continue;
@@ -6460,33 +6532,81 @@
       if (type !== "audio" && type !== "video" && type !== "image") {
         continue;
       }
+      const rawPath = String(taskOpenablePath(task) || task.dest_path || "").replace(/\\/g, "/");
+      if (baseDir && rawPath.toLowerCase().startsWith(baseDir + "/")) {
+        byRelative.set(rawPath.slice(baseDir.length + 1).toLowerCase(), task);
+      }
+      const fileName = String(task.file_name || rawPath.split("/").pop() || "").toLowerCase();
+      if (fileName && !byFileName.has(fileName)) {
+        byFileName.set(fileName, task);
+      }
+    }
+    return { byRelative, byFileName };
+  }
+
+  function libraryMediaEntries() {
+    const taskMaps = buildLibraryTaskMaps();
+    const entries = [];
+    for (const item of state.libraryItems) {
+      if (item.type !== "audio" && item.type !== "video" && item.type !== "image") {
+        continue;
+      }
+      const task =
+        taskMaps.byRelative.get(item.relativePath.toLowerCase()) ||
+        taskMaps.byFileName.get(item.fileName.toLowerCase()) ||
+        null;
+      const remoteThumbnail =
+        task &&
+        typeof task.thumbnail_url === "string" &&
+        /^https:\/\//i.test(task.thumbnail_url.trim())
+          ? task.thumbnail_url.trim()
+          : "";
       entries.push({
+        item,
+        type: item.type,
         task,
-        type,
-        groupId: taskGroupId(task),
-        groupTitle: taskGroupTitle(task),
+        provider:
+          task && typeof task.provider === "string" && task.provider.trim()
+            ? task.provider.trim()
+            : "",
+        thumbnailUrl: remoteThumbnail,
       });
     }
     return entries;
   }
 
+  function libraryEntryMatchesSearch(entry, terms) {
+    if (!terms || terms.length === 0) {
+      return true;
+    }
+    const item = entry.item;
+    const haystack = normalizeSearchText(
+      [item.title, item.fileName, item.relativePath, item.folderName, entry.provider]
+        .filter((value) => typeof value === "string" && value)
+        .join(" ")
+    );
+    return terms.every((term) => haystack.includes(term));
+  }
+
   function buildLibraryPlaylists(audioEntries) {
     const groups = new Map();
     for (const entry of audioEntries) {
-      let bucket = groups.get(entry.groupId);
+      const folderKey = entry.item.folderName || "__root__";
+      let bucket = groups.get(folderKey);
       if (!bucket) {
         bucket = {
-          groupId: entry.groupId,
-          title: entry.groupTitle || t("library.playlistFallbackTitle"),
-          tasks: [],
+          groupId: "folder:" + folderKey,
+          folderName: entry.item.folderName || "",
+          title: entry.item.folderName || t("library.playlistFallbackTitle"),
+          items: [],
         };
-        groups.set(entry.groupId, bucket);
+        groups.set(folderKey, bucket);
       }
-      bucket.tasks.push(entry.task);
+      bucket.items.push(entry);
     }
     const playlists = [];
     for (const bucket of groups.values()) {
-      if (bucket.tasks.length >= 2) {
+      if (bucket.items.length >= 2) {
         playlists.push(bucket);
       }
     }
@@ -6501,7 +6621,7 @@
     if (terms.every((term) => title.includes(term))) {
       return true;
     }
-    return playlist.tasks.some((task) => taskMatchesLibrarySearch(task, terms));
+    return playlist.items.some((entry) => libraryEntryMatchesSearch(entry, terms));
   }
 
   function libraryTypeLabel(type) {
@@ -6517,7 +6637,7 @@
     return t("library.typeOther");
   }
 
-  function makeLibraryThumb(coverTask, fallbackGlyph) {
+  function makeLibraryThumb(entry, fallbackGlyph) {
     const wrapper = makeElement("div", "library-thumb");
     const image = makeElement("img", "item-thumb library-thumb-img");
     image.alt = "";
@@ -6528,17 +6648,19 @@
     fallback.setAttribute("aria-hidden", "true");
     wrapper.appendChild(image);
     wrapper.appendChild(fallback);
-    const isLocalImageTask = Boolean(coverTask) && classifyTaskMediaType(coverTask) === "image";
-    if (isLocalImageTask) {
-      image.dataset.localTaskId = coverTask.id;
+    const type = entry.type;
+    const item = entry.item;
+    const isLocalImage = type === "image" && item && item.relativePath;
+    if (isLocalImage) {
+      image.dataset.localLibraryPath = item.relativePath;
     }
-    const hasRemoteThumbnail =
-      Boolean(coverTask) &&
-      typeof coverTask.thumbnail_url === "string" &&
-      /^https:\/\//i.test(coverTask.thumbnail_url.trim());
-    if (hasRemoteThumbnail) {
-      applyThumbnail(image, coverTask.thumbnail_url);
-    } else if (isLocalImageTask) {
+    const remoteUrl =
+      typeof entry.thumbnailUrl === "string" && /^https:\/\//i.test(entry.thumbnailUrl.trim())
+        ? entry.thumbnailUrl.trim()
+        : "";
+    if (remoteUrl) {
+      applyThumbnail(image, remoteUrl);
+    } else if (isLocalImage) {
       Promise.resolve().then(() => {
         if (image.isConnected) {
           scheduleLocalThumbnailLoad(image);
@@ -6556,81 +6678,104 @@
     return player;
   }
 
-  function openLibraryAudioTask(task) {
+  function openLibraryAudioTask(item) {
     const player = libraryPlayer();
     if (!player) {
       return;
     }
-    const queueIds = libraryMediaEntries()
+    const queueKeys = libraryMediaEntries()
       .filter((entry) => entry.type === "audio")
-      .map((entry) => entry.task.id);
-    if (!queueIds.includes(task.id)) {
-      queueIds.unshift(task.id);
+      .map((entry) => libraryQueueKey(entry.item));
+    const key = libraryQueueKey(item);
+    if (!queueKeys.includes(key)) {
+      queueKeys.unshift(key);
     }
-    player.openTask(task.id, { queue: queueIds, shuffle: false });
+    player.openTask(key, { queue: queueKeys, shuffle: false });
   }
 
-  function openLibraryMediaTask(task, type) {
+  function openLibraryMediaTask(item, type) {
     const player = libraryPlayer();
     if (!player) {
       return;
     }
     if (type === "audio") {
-      openLibraryAudioTask(task);
+      openLibraryAudioTask(item);
     } else {
-      player.openTask(task.id);
+      player.openTask(libraryQueueKey(item));
     }
   }
 
-  function openLibraryAudioQueue(ids, shuffle) {
+  function openLibraryAudioQueue(keys, shuffle) {
     const player = libraryPlayer();
-    const queueIds = Array.isArray(ids) ? ids.filter((id) => typeof id === "string" && id) : [];
-    if (!player || queueIds.length === 0) {
+    const queueKeys = Array.isArray(keys)
+      ? keys.filter((key) => typeof key === "string" && key)
+      : [];
+    if (!player || queueKeys.length === 0) {
       return;
     }
-    const firstId = shuffle
-      ? queueIds[Math.floor(Math.random() * queueIds.length)]
-      : queueIds[0];
-    player.openTask(firstId, { queue: queueIds, shuffle: Boolean(shuffle) });
+    const firstKey = shuffle
+      ? queueKeys[Math.floor(Math.random() * queueKeys.length)]
+      : queueKeys[0];
+    player.openTask(firstKey, { queue: queueKeys, shuffle: Boolean(shuffle) });
   }
 
   function playLibraryAudioQueue(shuffle) {
-    const ids = libraryMediaEntries()
-      .filter(
-        (entry) =>
-          entry.type === "audio" &&
-          taskMatchesLibrarySearch(entry.task, librarySearchTerms())
-      )
-      .map((entry) => entry.task.id);
-    openLibraryAudioQueue(ids, shuffle);
+    const terms = librarySearchTerms();
+    const keys = libraryMediaEntries()
+      .filter((entry) => entry.type === "audio" && libraryEntryMatchesSearch(entry, terms))
+      .map((entry) => libraryQueueKey(entry.item));
+    openLibraryAudioQueue(keys, shuffle);
+  }
+
+  async function handleOpenLibraryFile(relativePath) {
+    if (!relativePath) {
+      return;
+    }
+    try {
+      await invoke("open_library_item_file", { relativePath });
+    } catch (error) {
+      showToast(normalizeError(error), "error");
+    }
+  }
+
+  async function openLibraryItemFolder(item) {
+    if (!item || !item.relativePath) {
+      return;
+    }
+    try {
+      await invoke("open_library_item_folder", { relativePath: item.relativePath });
+    } catch (error) {
+      showToast(normalizeError(error), "error");
+    }
   }
 
   function createLibraryMediaCard(entry) {
-    const { task, type } = entry;
+    const { item, type } = entry;
     const card = makeElement(
       "article",
       "library-card library-media-card library-media-" + type
     );
     card.dataset.libraryCard = "media";
-    card.dataset.taskId = task.id;
+    card.dataset.libraryId = item.id;
+    card.dataset.relativePath = item.relativePath;
     card.dataset.mediaType = type;
+    if (entry.task && entry.task.id) {
+      card.dataset.taskId = entry.task.id;
+    }
     const glyph = type === "audio" ? "♪" : type === "video" ? "▶" : "▣";
-    card.appendChild(makeLibraryThumb(task, glyph));
+    card.appendChild(makeLibraryThumb(entry, glyph));
     const body = makeElement("div", "library-card-body");
-    const titleText =
-      (typeof task.title === "string" && task.title.trim()) ||
-      (typeof task.file_name === "string" && task.file_name) ||
-      task.id;
+    const titleText = item.title || item.fileName || item.relativePath;
     const title = makeElement("p", "library-card-title", titleText);
     title.title = titleText;
     body.appendChild(title);
     const metaParts = [];
-    if (typeof task.provider === "string" && task.provider.trim()) {
-      metaParts.push(task.provider.trim());
+    if (entry.provider) {
+      metaParts.push(entry.provider);
     }
     metaParts.push(libraryTypeLabel(type));
-    if (typeof task.file_name === "string" && task.file_name && task.file_name !== titleText) {
-      metaParts.push(task.file_name);
+    if (item.fileName && item.fileName !== titleText) {
+      metaParts.push(item.fileName);
     }
     const dedupedMeta = [];
     for (const part of metaParts) {
@@ -6655,23 +6800,38 @@
     );
     actionButton.addEventListener("click", (event) => {
       event.stopPropagation();
-      openLibraryMediaTask(task, type);
+      openLibraryMediaTask(item, type);
     });
     actions.appendChild(actionButton);
+    const folderButton = makeElement(
+      "button",
+      "btn btn-ghost btn-tiny library-card-folder-btn",
+      t("library.openFolder")
+    );
+    folderButton.type = "button";
+    folderButton.dataset.libraryAction = "open-folder";
+    folderButton.setAttribute(
+      "aria-label",
+      t("library.openFolderAria", { name: titleText })
+    );
+    folderButton.addEventListener("click", (event) => {
+      event.stopPropagation();
+      void openLibraryItemFolder(item);
+    });
+    actions.appendChild(folderButton);
     body.appendChild(actions);
     card.appendChild(body);
     return card;
   }
 
   function createLibraryPlaylistCard(playlist) {
-    const tasks = playlist.tasks;
-    const ids = tasks.map((task) => task.id);
-    const cover =
-      tasks.find((task) => typeof task.thumbnail_url === "string" && task.thumbnail_url) ||
-      tasks[0];
+    const entries = playlist.items;
+    const keys = entries.map((entry) => libraryQueueKey(entry.item));
+    const cover = entries.find((entry) => entry.thumbnailUrl) || entries[0];
     const card = makeElement("article", "library-card library-playlist-card");
     card.dataset.libraryCard = "playlist";
     card.dataset.groupId = playlist.groupId;
+    card.dataset.folderName = playlist.folderName || "";
     card.appendChild(makeLibraryThumb(cover, "♫"));
     const body = makeElement("div", "library-card-body");
     const title = makeElement(
@@ -6685,7 +6845,7 @@
       makeElement(
         "p",
         "library-card-meta",
-        t("library.playlistTrackCount", { count: tasks.length })
+        t("library.playlistTrackCount", { count: entries.length })
       )
     );
     const actions = makeElement("div", "library-card-actions");
@@ -6699,7 +6859,7 @@
     playAll.setAttribute("aria-label", t("library.playAllAria", { title: playlist.title }));
     playAll.addEventListener("click", (event) => {
       event.stopPropagation();
-      openLibraryAudioQueue(ids, false);
+      openLibraryAudioQueue(keys, false);
     });
     const shuffle = makeElement(
       "button",
@@ -6711,10 +6871,28 @@
     shuffle.setAttribute("aria-label", t("library.shuffleAria", { title: playlist.title }));
     shuffle.addEventListener("click", (event) => {
       event.stopPropagation();
-      openLibraryAudioQueue(ids, true);
+      openLibraryAudioQueue(keys, true);
     });
     actions.appendChild(playAll);
     actions.appendChild(shuffle);
+    const folderButton = makeElement(
+      "button",
+      "btn btn-ghost btn-tiny library-playlist-folder-btn",
+      t("library.openFolder")
+    );
+    folderButton.type = "button";
+    folderButton.dataset.libraryAction = "playlist-open-folder";
+    folderButton.setAttribute(
+      "aria-label",
+      t("library.openFolderAria", { name: playlist.title })
+    );
+    folderButton.addEventListener("click", (event) => {
+      event.stopPropagation();
+      if (entries[0]) {
+        void openLibraryItemFolder(entries[0].item);
+      }
+    });
+    actions.appendChild(folderButton);
     body.appendChild(actions);
     card.appendChild(body);
     return card;
@@ -6742,7 +6920,23 @@
       state.libraryRevision || 0,
       state.librarySearchQuery,
       state.libraryPage,
+      state.libraryLoaded ? "1" : "0",
     ].join("|");
+  }
+
+  function updateLibraryRefreshUi() {
+    if (!els.libraryRefreshBtn) {
+      return;
+    }
+    const busy = Boolean(state.libraryScanning);
+    els.libraryRefreshBtn.disabled = busy;
+    els.libraryRefreshBtn.classList.toggle("is-busy", busy);
+    setText(
+      els.libraryRefreshLabel || els.libraryRefreshBtn,
+      busy ? t("library.refreshing") : t("library.refresh")
+    );
+    els.libraryRefreshBtn.setAttribute("title", t("library.refreshTitle"));
+    els.libraryRefreshBtn.setAttribute("aria-label", t("library.refreshAria"));
   }
 
   function refreshLibraryIfChanged() {
@@ -6753,6 +6947,110 @@
       return;
     }
     renderLibrary();
+  }
+
+  function handleLibraryCompletionChanged() {
+    state.libraryDirty = true;
+    if (state.activeView === "library" && !state.libraryScanning) {
+      void scanLibraryFolder();
+    }
+  }
+
+  function invalidateLibraryForDownloadDirChange() {
+    state.libraryScanRequestId = (state.libraryScanRequestId || 0) + 1;
+    state.libraryItems = [];
+    state.libraryLoaded = false;
+    state.libraryDirty = true;
+    state.libraryScanning = false;
+    state.libraryPage = 0;
+    markLibraryDataChanged();
+    updateLibraryRefreshUi();
+    if (state.activeView === "library") {
+      void scanLibraryFolder();
+    }
+  }
+
+  async function scanLibraryFolder() {
+    if (typeof invoke !== "function") {
+      return;
+    }
+    if (state.libraryScanning) {
+      state.libraryDirty = true;
+      return;
+    }
+    const requestId = (state.libraryScanRequestId || 0) + 1;
+    state.libraryScanRequestId = requestId;
+    state.libraryScanning = true;
+    state.libraryDirty = false;
+    updateLibraryRefreshUi();
+    try {
+      const rawItems = await invoke("scan_library_folder");
+      if (requestId !== state.libraryScanRequestId) {
+        return;
+      }
+      const items = Array.isArray(rawItems)
+        ? rawItems.map(normalizeLibraryItem).filter(Boolean)
+        : [];
+      state.libraryItems = items;
+      state.libraryLoaded = true;
+      markLibraryDataChanged();
+      if (state.activeView === "library") {
+        renderLibrary();
+      }
+    } catch (error) {
+      if (requestId !== state.libraryScanRequestId) {
+        return;
+      }
+      state.libraryLoaded = true;
+      appendLog({
+        level: "warn",
+        message: t("library.scanFailedLog", { error: normalizeError(error) }),
+        timestamp: Date.now(),
+      });
+      markLibraryDataChanged();
+      if (state.activeView === "library") {
+        renderLibrary();
+      }
+    } finally {
+      if (requestId === state.libraryScanRequestId) {
+        state.libraryScanning = false;
+        updateLibraryRefreshUi();
+        if (state.libraryDirty && state.activeView === "library") {
+          state.libraryDirty = false;
+          void scanLibraryFolder();
+        }
+      }
+    }
+  }
+
+  function ensureLibraryLoaded(force) {
+    if (force) {
+      state.libraryDirty = true;
+    }
+    updateLibraryRefreshUi();
+    if (state.libraryScanning) {
+      if (state.libraryDirty && !state.libraryItems.length) {
+        renderLibrary();
+      }
+      return;
+    }
+    if (!state.libraryLoaded || state.libraryDirty) {
+      void scanLibraryFolder();
+      if (!state.libraryLoaded) {
+        renderLibrary();
+      }
+      return;
+    }
+    renderLibrary();
+  }
+
+  function handleLibraryRefresh() {
+    state.libraryDirty = true;
+    if (state.libraryScanning) {
+      updateLibraryRefreshUi();
+      return;
+    }
+    void scanLibraryFolder();
   }
 
   function syncLibraryTabs() {
@@ -6819,24 +7117,25 @@
       return;
     }
     syncLibraryTabs();
+    updateLibraryRefreshUi();
     releaseThumbnailsIn(els.libraryContent);
     els.libraryContent.replaceChildren();
     if (els.librarySearchClear) {
       els.librarySearchClear.hidden = state.librarySearchQuery.length === 0;
     }
     const terms = librarySearchTerms();
-    const baseEntries = libraryMediaEntries();
-    const noMedia = baseEntries.length === 0;
-    const allAudio = baseEntries.filter((entry) => entry.type === "audio");
+    const allEntries = libraryMediaEntries();
+    const noMedia = allEntries.length === 0;
+    const allAudio = allEntries.filter((entry) => entry.type === "audio");
     const allPlaylists = buildLibraryPlaylists(allAudio);
     const audioEntries = allAudio.filter((entry) =>
-      taskMatchesLibrarySearch(entry.task, terms)
+      libraryEntryMatchesSearch(entry, terms)
     );
-    const videoEntries = baseEntries.filter(
-      (entry) => entry.type === "video" && taskMatchesLibrarySearch(entry.task, terms)
+    const videoEntries = allEntries.filter(
+      (entry) => entry.type === "video" && libraryEntryMatchesSearch(entry, terms)
     );
-    const imageEntries = baseEntries.filter(
-      (entry) => entry.type === "image" && taskMatchesLibrarySearch(entry.task, terms)
+    const imageEntries = allEntries.filter(
+      (entry) => entry.type === "image" && libraryEntryMatchesSearch(entry, terms)
     );
     const filteredPlaylists = allPlaylists.filter((playlist) =>
       playlistMatchesSearch(playlist, terms)
@@ -6880,7 +7179,7 @@
         els.libraryShuffleAllBtn.disabled = audioEntries.length === 0;
       }
     }
-    state.libraryAudioIds = audioEntries.map((entry) => entry.task.id);
+    state.libraryAudioIds = audioEntries.map((entry) => libraryQueueKey(entry.item));
 
     const totalItems = items.length;
     const pageCount = Math.max(1, Math.ceil(totalItems / LIBRARY_PAGE_SIZE));
@@ -6890,7 +7189,10 @@
     if (els.libraryEmpty) {
       setHidden(els.libraryEmpty, !showEmpty);
       if (showEmpty) {
-        if (noMedia) {
+        if (state.libraryScanning && !state.libraryLoaded) {
+          setText(els.libraryEmptyTitle, t("library.scanningTitle"));
+          setText(els.libraryEmptyText, t("library.scanningText"));
+        } else if (noMedia) {
           setText(els.libraryEmptyTitle, t("library.emptyTitle"));
           setText(els.libraryEmptyText, t("library.emptyText"));
         } else if (tab === "playlists") {
@@ -7834,7 +8136,6 @@
         state.taskSpeeds.delete(taskId);
       }
     }
-    markLibraryDataChanged();
   }
 
   function groupStats(group) {
@@ -9619,7 +9920,7 @@
       const wasLibraryCompleted = isCompletedLibraryTask(existing);
       Object.assign(existing, raw);
       if (isCompletedLibraryTask(existing) !== wasLibraryCompleted) {
-        markLibraryDataChanged();
+        handleLibraryCompletionChanged();
       }
       const nextGroupId = taskGroupId(existing);
       if (previousGroupId !== nextGroupId) {
@@ -9685,7 +9986,7 @@
       task.error = typeof payload.error === "string" ? payload.error : null;
     }
     if (isCompletedLibraryTask(task) !== wasLibraryCompleted) {
-      markLibraryDataChanged();
+      handleLibraryCompletionChanged();
     }
 
     const newKey = statusInfo(task.status).key;

@@ -411,6 +411,14 @@
     if (!invoke) {
       throw new Error("MediaGlass API no disponible");
     }
+    if (typeof taskId === "string" && taskId.startsWith("library:")) {
+      const relativePath = taskId.slice("library:".length);
+      const media = await invoke("read_library_media_preview", { relativePath });
+      if (!media || typeof media !== "object" || typeof media.url !== "string") {
+        throw new Error("Recurso multimedia inválido");
+      }
+      return { ...media, taskId };
+    }
     const media = await invoke("get_playable_media", { taskId });
     if (!media || typeof media !== "object" || typeof media.url !== "string") {
       throw new Error("Recurso multimedia inválido");

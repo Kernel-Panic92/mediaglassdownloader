@@ -131,6 +131,78 @@ pub fn validate_local_image_task(
     validate_local_image_task_with_limit(task, download_dir, LOCAL_THUMBNAIL_MAX_SOURCE_BYTES)
 }
 
+/// Valida una ruta absoluta de imagen local dentro de download_dir y calcula su clave.
+pub fn validate_local_image_path(
+    path: &Path,
+    download_dir: &str,
+    key_hint: &str,
+) -> Result<ValidatedLocalImage, String> {
+    validate_local_image_path_with_limit(
+        path,
+        download_dir,
+        key_hint,
+        LOCAL_THUMBNAIL_MAX_SOURCE_BYTES,
+    )
+}
+
+pub fn validate_local_image_path_with_limit(
+    path: &Path,
+    download_dir: &str,
+    key_hint: &str,
+    max_source_bytes: u64,
+) -> Result<ValidatedLocalImage, String> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err("La ruta de la imagen no es válida.".to_string());
+    }
+    if !is_local_image_extension(path) {
+        return Err("Formato de imagen no permitido.".to_string());
+    }
+    let link_metadata = fs::symlink_metadata(path)
+        .map_err(|_| "La imagen local ya no está disponible.".to_string())?;
+    if link_metadata.file_type().is_symlink() {
+        return Err("No se permiten enlaces simbólicos para miniaturas locales.".to_string());
+    }
+    if !link_metadata.is_file() {
+        return Err("La ruta indicada no corresponde a una imagen.".to_string());
+    }
+    let base_raw = download_dir.trim();
+    if base_raw.is_empty() {
+        return Err("La carpeta de descargas no está configurada.".to_string());
+    }
+    let base = fs::canonicalize(base_raw)
+        .map_err(|_| "La carpeta de descargas permitida no está disponible.".to_string())?;
+    let canonical =
+        fs::canonicalize(path).map_err(|_| "La imagen local ya no está disponible.".to_string())?;
+    if !canonical.starts_with(&base) {
+        return Err("La imagen está fuera de la carpeta de descargas permitida.".to_string());
+    }
+    if !is_local_image_extension(&canonical) {
+        return Err("Formato de imagen no permitido.".to_string());
+    }
+    let metadata =
+        fs::metadata(&canonical).map_err(|_| "No se pudo leer la imagen local.".to_string())?;
+    if !metadata.is_file() {
+        return Err("La ruta indicada no corresponde a una imagen.".to_string());
+    }
+    if metadata.len() == 0 || metadata.len() > max_source_bytes {
+        return Err("La imagen local excede el tamaño permitido.".to_string());
+    }
+    let cache_key = local_thumbnail_cache_key(
+        key_hint.trim(),
+        &canonical,
+        metadata.len(),
+        metadata.modified().ok(),
+    );
+    Ok(ValidatedLocalImage {
+        path: canonical,
+        cache_key,
+    })
+}
+
 pub fn validate_local_image_task_with_limit(
     task: &DownloadTask,
     download_dir: &str,
@@ -147,55 +219,13 @@ pub fn validate_local_image_task_with_limit(
     if target_raw.is_empty() {
         return Err("La tarea no tiene una ruta de imagen válida.".to_string());
     }
-    let target_path = Path::new(target_raw);
-    if !target_path.is_absolute()
-        || target_path
-            .components()
-            .any(|component| matches!(component, std::path::Component::ParentDir))
-    {
-        return Err("La ruta de la imagen no es válida.".to_string());
-    }
-    if !is_local_image_extension(target_path) {
-        return Err("Formato de imagen no permitido.".to_string());
-    }
-    let link_metadata = fs::symlink_metadata(target_path)
-        .map_err(|_| "La imagen local ya no está disponible.".to_string())?;
-    if link_metadata.file_type().is_symlink() {
-        return Err("No se permiten enlaces simbólicos para miniaturas locales.".to_string());
-    }
-    if !link_metadata.is_file() {
-        return Err("La ruta indicada no corresponde a una imagen.".to_string());
-    }
-    let base = fs::canonicalize(base_raw)
-        .map_err(|_| "La carpeta de descargas permitida no está disponible.".to_string())?;
-    let canonical = fs::canonicalize(target_path)
-        .map_err(|_| "La imagen local ya no está disponible.".to_string())?;
-    if !canonical.starts_with(&base) {
-        return Err("La imagen está fuera de la carpeta de descargas permitida.".to_string());
-    }
-    if !is_local_image_extension(&canonical) {
-        return Err("Formato de imagen no permitido.".to_string());
-    }
-    let metadata =
-        fs::metadata(&canonical).map_err(|_| "No se pudo leer la imagen local.".to_string())?;
-    if !metadata.is_file() {
-        return Err("La ruta indicada no corresponde a una imagen.".to_string());
-    }
-    if metadata.len() == 0 || metadata.len() > max_source_bytes {
-        return Err("La imagen local excede el tamaño permitido.".to_string());
-    }
-    let cache_key = local_thumbnail_cache_key(
+    validate_local_image_path_with_limit(
+        Path::new(target_raw),
+        base_raw,
         &task.id,
-        &canonical,
-        metadata.len(),
-        metadata.modified().ok(),
-    );
-    Ok(ValidatedLocalImage {
-        path: canonical,
-        cache_key,
-    })
+        max_source_bytes,
+    )
 }
-
 fn generate_local_thumbnail_jpeg(path: &Path, max_edge: u32) -> Option<Vec<u8>> {
     let image = image::open(path).ok()?;
     if image.width() == 0 || image.height() == 0 {
