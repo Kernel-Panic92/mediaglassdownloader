@@ -568,7 +568,10 @@
     "archivePasswordsHelp": "Se guardan cifradas en Windows Credential Manager y nunca se muestran de vuelta ni se escriben en config.json.",
     "archivePasswordRequired": "Escribe una contraseña antes de añadirla.",
     "archivePasswordSaved": "Contraseña guardada de forma segura.",
-    "archivePasswordsCleared": "Contraseñas frecuentes eliminadas."
+    "archivePasswordsCleared": "Contraseñas frecuentes eliminadas.",
+    "themeLabel": "Tema",
+    "themeSystem": "Sistema",
+    "themeHelp": "El tema se aplica al instante y se sincroniza con el botón del pie lateral."
   },
   "about": {
     "description": "Descargador de escritorio ultraliviano con interfaz Liquid Glass, proveedores múltiples y control total de tu cola.",
