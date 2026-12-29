@@ -6495,6 +6495,12 @@
     const extension = String(raw.extension || "").toLowerCase();
     const sizeBytes = Number(raw.sizeBytes ?? raw.size_bytes) || 0;
     const modifiedAt = Number(raw.modifiedAt ?? raw.modified_at) || 0;
+    const provider = typeof raw.provider === "string" ? raw.provider.trim() : "";
+    const rawThumbnail = raw.thumbnailUrl || raw.thumbnail_url;
+    const thumbnailUrl =
+      typeof rawThumbnail === "string" && /^https:\/\//i.test(rawThumbnail.trim())
+        ? rawThumbnail.trim()
+        : "";
     return {
       id: String(raw.id || relativePath),
       title,
@@ -6505,6 +6511,8 @@
       type,
       sizeBytes,
       modifiedAt,
+      provider,
+      thumbnailUrl,
     };
   }
 
@@ -6555,21 +6563,28 @@
         taskMaps.byRelative.get(item.relativePath.toLowerCase()) ||
         taskMaps.byFileName.get(item.fileName.toLowerCase()) ||
         null;
-      const remoteThumbnail =
+      const taskThumbnail =
         task &&
         typeof task.thumbnail_url === "string" &&
         /^https:\/\//i.test(task.thumbnail_url.trim())
           ? task.thumbnail_url.trim()
           : "";
+      const persistentThumbnail =
+        typeof item.thumbnailUrl === "string" && /^https:\/\//i.test(item.thumbnailUrl.trim())
+          ? item.thumbnailUrl.trim()
+          : "";
+      const persistentProvider =
+        typeof item.provider === "string" && item.provider.trim() ? item.provider.trim() : "";
       entries.push({
         item,
         type: item.type,
         task,
         provider:
-          task && typeof task.provider === "string" && task.provider.trim()
+          persistentProvider ||
+          (task && typeof task.provider === "string" && task.provider.trim()
             ? task.provider.trim()
-            : "",
-        thumbnailUrl: remoteThumbnail,
+            : ""),
+        thumbnailUrl: persistentThumbnail || taskThumbnail,
       });
     }
     return entries;

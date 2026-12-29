@@ -3228,9 +3228,11 @@ async fn finish_completed(
 ) {
     queue.update_progress(&task.id, downloaded, total).await;
     let mut marked_completed = false;
+    let mut completed_task: Option<DownloadTask> = None;
     match queue.mark_completed(&task.id, downloaded).await {
         Ok(Some(updated)) => {
             marked_completed = true;
+            completed_task = Some(updated.clone());
             emit_progress(app, &updated);
             emit_log(
                 app,
@@ -3260,6 +3262,12 @@ async fn finish_completed(
         }
     }
     if marked_completed {
+        if let Some(completed) = completed_task {
+            let metadata_app = app.clone();
+            tokio::spawn(async move {
+                crate::record_library_metadata_for_completed_task(&metadata_app, &completed).await;
+            });
+        }
         crate::on_download_completed_for_extraction(app, task).await;
     }
 }
