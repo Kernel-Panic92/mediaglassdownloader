@@ -8717,16 +8717,38 @@ body:has(#mini-player:not([hidden])):has(#batch-bar:not([hidden])) .toast-stack 
   cursor: grabbing;
 }
 
+body.is-reorder-dragging,
+body.is-reorder-dragging * {
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+
+body.is-reorder-dragging .drag-handle {
+  cursor: grabbing;
+  color: var(--accent-strong);
+}
+
 .is-dragging {
-  opacity: 0.45;
+  opacity: 0.5;
+}
+
+.group-card.is-dragging,
+.task-item.is-dragging {
+  transform: scale(0.995);
+}
+
+.is-drop-before,
+.is-drop-after {
+  position: relative;
+  z-index: 2;
 }
 
 .is-drop-before {
-  box-shadow: inset 0 2px 0 0 var(--accent-strong) !important;
+  box-shadow: inset 0 2px 0 0 var(--accent-strong), 0 -6px 14px -12px var(--accent-strong) !important;
 }
 
 .is-drop-after {
-  box-shadow: inset 0 -2px 0 0 var(--accent-strong) !important;
+  box-shadow: inset 0 -2px 0 0 var(--accent-strong), 0 6px 14px -12px var(--accent-strong) !important;
 }
 
 .priority-control {

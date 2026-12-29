@@ -174,7 +174,7 @@
     "queueComplete": "Full queue",
     "completedOverTotal": "Files completed out of the total queue",
     "completed": "Completed",
-    "active": "Active",
+    "active": "Queued",
     "paused": "Paused",
     "failed": "Failed",
     "latestEvents": "Latest events",
@@ -710,7 +710,7 @@
     "batchPaused": "Batch paused.",
     "batchResumed": "Batch resumed.",
     "batchStopped": "Batch stopped.",
-    "priorityUpdated": "Priority updated.",
+    "priorityUpdated": "Priority updated. High-priority tasks are downloaded first.",
     "movedToTop": "Moved to top of queue.",
     "runtimeLimitsInvalid": "Values out of range: concurrent 1–8, connections 1–16, speed 0–1048576."
   },

@@ -174,7 +174,7 @@
     "queueComplete": "Cola completa",
     "completedOverTotal": "Archivos completados sobre el total de la cola",
     "completed": "Completadas",
-    "active": "En curso",
+    "active": "En cola",
     "paused": "En pausa",
     "failed": "Fallidas",
     "latestEvents": "Últimos eventos",
@@ -710,7 +710,7 @@
     "batchPaused": "Lote pausado.",
     "batchResumed": "Lote reanudado.",
     "batchStopped": "Lote detenido.",
-    "priorityUpdated": "Prioridad actualizada.",
+    "priorityUpdated": "Prioridad actualizada. Las tareas en prioridad Alta se descargan primero.",
     "movedToTop": "Movido al inicio de la cola.",
     "runtimeLimitsInvalid": "Valores fuera de rango: simultáneas 1–8, conexiones 1–16, velocidad 0–1048576."
   },

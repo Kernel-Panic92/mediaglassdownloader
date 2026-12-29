@@ -172,6 +172,7 @@
     downloadsSortDirection: "asc",
     downloadsTypeFilter: "all",
     dragState: null,
+    dragCancel: null,
     libraryTab: "all",
     librarySearchQuery: "",
     libraryPage: 0,
@@ -2414,6 +2415,12 @@
   function handleGlobalKeydown(event) {
     const player = window.MediaGlassPlayer || null;
     if (event.key === "Escape") {
+      if (typeof state.dragCancel === "function") {
+        event.preventDefault();
+        const cancelDrag = state.dragCancel;
+        cancelDrag();
+        return;
+      }
       if (
         player &&
         typeof player.closePreviewIfOpen === "function" &&
@@ -3010,6 +3017,20 @@
     if (key === "created_at") {
       return (Number(left.created_at) || 0) - (Number(right.created_at) || 0);
     }
+    if (key === "manual") {
+      // Espeja el orden real de claim_next: prioridad (alta -> normal -> baja)
+      // y, a igual prioridad, queue_order ascendente.
+      const priorityDiff =
+        priorityRank(taskPriority(right)) - priorityRank(taskPriority(left));
+      if (priorityDiff !== 0) {
+        return priorityDiff;
+      }
+      const manualOrderDiff = taskQueueOrderValue(left) - taskQueueOrderValue(right);
+      if (manualOrderDiff !== 0) {
+        return manualOrderDiff;
+      }
+      return String(left.id || "").localeCompare(String(right.id || ""));
+    }
     const orderDiff = taskQueueOrderValue(left) - taskQueueOrderValue(right);
     if (orderDiff !== 0) {
       return orderDiff;
@@ -3038,7 +3059,7 @@
   function manualTaskIds(descending) {
     const indexed = state.tasks.map((task, index) => ({ task, index }));
     indexed.sort((left, right) => {
-      const diff = taskQueueOrderValue(left.task) - taskQueueOrderValue(right.task);
+      const diff = compareTasksBySort(left.task, right.task, "manual");
       if (diff !== 0) {
         return diff;
       }
@@ -3089,94 +3110,235 @@
     if (!root || !handle) {
       return;
     }
-    let armed = false;
-    const disarm = () => {
-      armed = false;
-      root.removeAttribute("draggable");
-      root.classList.remove("is-dragging");
-      root.classList.remove("is-drop-before", "is-drop-after");
-    };
+    const DRAG_THRESHOLD_PX = 4;
+    const BODY_DRAGGING_CLASS = "is-reorder-dragging";
+    let pointerId = null;
+    let startX = 0;
+    let startY = 0;
+    let dragging = false;
+    let activeTarget = null;
+    let dropAfter = false;
+
     const manualActive = () => state.downloadsSortKey === "manual";
 
-    handle.addEventListener("pointerdown", (event) => {
+    const targetInfoForRoot = (targetRoot) => {
+      if (!targetRoot) {
+        return null;
+      }
+      if (targetRoot === root) {
+        return targetPayload();
+      }
+      if (state.dragState && state.dragState.kind === "group") {
+        const groupId = targetRoot.dataset ? targetRoot.dataset.groupId : "";
+        return groupId ? { kind: "group", id: groupId } : null;
+      }
+      const taskId = targetRoot.dataset ? targetRoot.dataset.taskId : "";
+      return taskId ? { kind: "task", id: taskId } : null;
+    };
+
+    const clearActiveTarget = () => {
+      if (activeTarget) {
+        activeTarget.classList.remove("is-drop-before", "is-drop-after");
+        activeTarget = null;
+      }
+      dropAfter = false;
+    };
+
+    const resolveDropTarget = (clientX, clientY) => {
+      if (!state.dragState) {
+        return null;
+      }
+      const element = document.elementFromPoint(clientX, clientY);
+      if (!element || typeof element.closest !== "function") {
+        return null;
+      }
+      if (state.dragState.kind === "group") {
+        const candidate = element.closest(".group-card");
+        if (
+          !candidate ||
+          candidate === root ||
+          !els.groupList.contains(candidate) ||
+          !candidate.dataset.groupId
+        ) {
+          return null;
+        }
+        return candidate;
+      }
+      if (state.dragState.kind === "task") {
+        const candidate = element.closest(".task-item");
+        if (!candidate || candidate === root || !candidate.dataset.taskId) {
+          return null;
+        }
+        return candidate;
+      }
+      return null;
+    };
+
+    const updateDropTarget = (clientX, clientY) => {
+      if (!dragging || !state.dragState) {
+        return;
+      }
+      const candidate = resolveDropTarget(clientX, clientY);
+      if (!candidate) {
+        clearActiveTarget();
+        return;
+      }
+      if (candidate !== activeTarget) {
+        clearActiveTarget();
+        activeTarget = candidate;
+      }
+      const rect = candidate.getBoundingClientRect();
+      dropAfter = clientY > rect.top + rect.height / 2;
+      candidate.classList.toggle("is-drop-before", !dropAfter);
+      candidate.classList.toggle("is-drop-after", dropAfter);
+    };
+
+    const releasePointerCaptureSafe = (id) => {
+      if (id === null || id === undefined) {
+        return;
+      }
+      try {
+        if (
+          typeof handle.hasPointerCapture === "function" &&
+          handle.hasPointerCapture(id)
+        ) {
+          handle.releasePointerCapture(id);
+        }
+      } catch (_error) {
+        // El puntero ya no está activo; no hay captura que liberar.
+      }
+    };
+
+    const removeWindowListeners = () => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerCancel);
+    };
+
+    const cleanup = () => {
+      const id = pointerId;
+      pointerId = null;
+      dragging = false;
+      startX = 0;
+      startY = 0;
+      removeWindowListeners();
+      if (state.dragState && state.dragState.sourceRoot === root) {
+        state.dragState = null;
+      }
+      if (state.dragCancel === cancelDrag) {
+        state.dragCancel = null;
+      }
+      clearActiveTarget();
+      root.classList.remove("is-dragging");
+      clearDropIndicators();
+      document.body.classList.remove(BODY_DRAGGING_CLASS);
+      releasePointerCaptureSafe(id);
+    };
+
+    const cancelDrag = () => {
+      cleanup();
+    };
+
+    function onPointerMove(event) {
+      if (pointerId === null || event.pointerId !== pointerId) {
+        return;
+      }
       if (!manualActive()) {
+        cancelDrag();
         return;
       }
-      event.stopPropagation();
-      armed = true;
-      root.setAttribute("draggable", "true");
-    });
-
-    root.addEventListener("dragstart", (event) => {
-      event.stopPropagation();
-      if (!manualActive() || !armed) {
+      if (event.cancelable) {
         event.preventDefault();
+      }
+      if (!dragging) {
+        const dx = event.clientX - startX;
+        const dy = event.clientY - startY;
+        if (dx * dx + dy * dy < DRAG_THRESHOLD_PX * DRAG_THRESHOLD_PX) {
+          return;
+        }
+        const payload = dragPayload();
+        if (!payload) {
+          cancelDrag();
+          return;
+        }
+        dragging = true;
+        state.dragState = {
+          kind: payload.kind,
+          id: payload.id,
+          sourceRoot: root,
+        };
+        root.classList.add("is-dragging");
+        document.body.classList.add(BODY_DRAGGING_CLASS);
+      }
+      updateDropTarget(event.clientX, event.clientY);
+    }
+
+    function onPointerUp(event) {
+      if (pointerId === null || event.pointerId !== pointerId) {
         return;
       }
-      const payload = dragPayload();
-      if (!payload) {
+      if (event.cancelable) {
         event.preventDefault();
-        disarm();
+      }
+      if (dragging && manualActive()) {
+        updateDropTarget(event.clientX, event.clientY);
+        const dragInfo = state.dragState
+          ? { kind: state.dragState.kind, id: state.dragState.id }
+          : null;
+        const targetInfo = targetInfoForRoot(activeTarget);
+        const after = dropAfter;
+        const shouldCommit = Boolean(
+          dragInfo && targetInfo && activeTarget && activeTarget !== root
+        );
+        cleanup();
+        if (shouldCommit) {
+          void performReorderDrop(dragInfo, targetInfo, after);
+        }
         return;
       }
-      state.dragState = {
-        kind: payload.kind,
-        id: payload.id,
-        sourceRoot: root,
-      };
-      root.classList.add("is-dragging");
-      if (event.dataTransfer) {
-        event.dataTransfer.effectAllowed = "move";
-        event.dataTransfer.setData("text/plain", payload.kind + ":" + payload.id);
-      }
-    });
+      cleanup();
+    }
 
-    root.addEventListener("dragend", (event) => {
+    function onPointerCancel(event) {
+      if (pointerId === null || event.pointerId !== pointerId) {
+        return;
+      }
+      cancelDrag();
+    }
+
+    handle.addEventListener("pointerdown", (event) => {
+      if (!manualActive() || handle.classList.contains("is-disabled")) {
+        return;
+      }
+      if (event.pointerType === "mouse" && event.button !== 0) {
+        return;
+      }
+      if (pointerId !== null) {
+        return;
+      }
+      if (event.cancelable) {
+        event.preventDefault();
+      }
       event.stopPropagation();
-      state.dragState = null;
-      disarm();
-      clearDropIndicators();
-    });
-
-    root.addEventListener("dragover", (event) => {
-      if (!manualActive() || !state.dragState || state.dragState.sourceRoot === root) {
-        return;
+      if (typeof state.dragCancel === "function") {
+        state.dragCancel();
       }
-      event.preventDefault();
-      event.stopPropagation();
-      if (event.dataTransfer) {
-        event.dataTransfer.dropEffect = "move";
+      pointerId = event.pointerId;
+      startX = event.clientX;
+      startY = event.clientY;
+      dragging = false;
+      activeTarget = null;
+      dropAfter = false;
+      state.dragCancel = cancelDrag;
+      try {
+        handle.setPointerCapture(pointerId);
+      } catch (_error) {
+        // En eventos sintéticos o navegadores sin captura, los listeners de
+        // window mantienen el arrastre activo hasta pointerup/pointercancel.
       }
-      const rect = root.getBoundingClientRect();
-      const after = event.clientY > rect.top + rect.height / 2;
-      root.classList.toggle("is-drop-before", !after);
-      root.classList.toggle("is-drop-after", after);
-    });
-
-    root.addEventListener("dragleave", (event) => {
-      if (event.currentTarget !== root) {
-        return;
-      }
-      root.classList.remove("is-drop-before", "is-drop-after");
-    });
-
-    root.addEventListener("drop", (event) => {
-      if (!manualActive() || !state.dragState || state.dragState.sourceRoot === root) {
-        return;
-      }
-      event.preventDefault();
-      event.stopPropagation();
-      const rect = root.getBoundingClientRect();
-      const after = event.clientY > rect.top + rect.height / 2;
-      const dragInfo = { kind: state.dragState.kind, id: state.dragState.id };
-      state.dragState = null;
-      disarm();
-      clearDropIndicators();
-      const target = targetPayload();
-      if (!target) {
-        return;
-      }
-      void performReorderDrop(dragInfo, target, after);
+      window.addEventListener("pointermove", onPointerMove, { passive: false });
+      window.addEventListener("pointerup", onPointerUp);
+      window.addEventListener("pointercancel", onPointerCancel);
     });
   }
 
@@ -3184,43 +3346,85 @@
     if (state.downloadsSortKey !== "manual") {
       return;
     }
-    const descending = state.downloadsSortDirection === "desc";
-    const fullIds = manualTaskIds(descending);
-    const dragIds =
-      dragInfo.kind === "group"
-        ? fullIds.filter((id) => {
-            const task = state.taskIndex.get(id);
-            return task && taskGroupId(task) === dragInfo.id;
-          })
-        : [dragInfo.id].filter((id) => state.taskIndex.has(id));
-    const targetIds =
-      targetInfo.kind === "group"
-        ? fullIds.filter((id) => {
-            const task = state.taskIndex.get(id);
-            return task && taskGroupId(task) === targetInfo.id;
-          })
-        : [targetInfo.id].filter((id) => state.taskIndex.has(id));
+    const taskById = (id) =>
+      state.tasks.find((task) => task.id === id) || state.taskIndex.get(id) || null;
+    const idsFor = (info, orderIds) => {
+      if (info.kind === "group") {
+        return orderIds.filter((id) => {
+          const task = taskById(id);
+          return task && taskGroupId(task) === info.id;
+        });
+      }
+      return orderIds.includes(info.id) && taskById(info.id) ? [info.id] : [];
+    };
+
+    let fullIds = manualTaskIds(false);
+    let dragIds = idsFor(dragInfo, fullIds);
+    let targetIds = idsFor(targetInfo, fullIds);
     if (dragIds.length === 0 || targetIds.length === 0) {
       return;
     }
     if (targetIds.some((id) => dragIds.includes(id))) {
       return;
     }
-    const remaining = fullIds.filter((id) => !dragIds.includes(id));
-    const positions = targetIds
-      .map((id) => remaining.indexOf(id))
-      .filter((index) => index >= 0);
-    if (positions.length === 0) {
+
+    const targetTask = taskById(targetIds[0]);
+    if (!targetTask) {
       return;
     }
-    const insertAt = after ? Math.max(...positions) + 1 : Math.min(...positions);
-    const nextVisualOrder = remaining.slice();
-    nextVisualOrder.splice(insertAt, 0, ...dragIds);
-    const orderedKeys = nextVisualOrder.map((id) => "task:" + id);
-    if (descending) {
-      orderedKeys.reverse();
-    }
+    const targetPriority = taskPriority(targetTask);
+    const movedTasks = dragIds.map((id) => taskById(id)).filter(Boolean);
+    const prioritySyncNeeded = movedTasks.some(
+      (task) => taskPriority(task) !== targetPriority
+    );
+
     try {
+      if (prioritySyncNeeded) {
+        // El orden manual agrupa por prioridad: sincronizamos la prioridad del
+        // elemento movido con la del destino para que caiga donde se soltó.
+        const priorityResult =
+          dragInfo.kind === "group"
+            ? await invoke("set_batch_priority", {
+                groupId: dragInfo.id,
+                priority: targetPriority,
+              })
+            : await invoke("set_task_priority", {
+                ids: [dragInfo.id],
+                priority: targetPriority,
+              });
+        if (Array.isArray(priorityResult)) {
+          state.tasks = priorityResult.filter(isTaskLike);
+        } else {
+          state.tasks = state.tasks.map((task) =>
+            dragIds.includes(task.id) ? { ...task, priority: targetPriority } : task
+          );
+        }
+        rebuildGroups();
+        fullIds = manualTaskIds(false);
+        dragIds = idsFor(dragInfo, fullIds);
+        targetIds = idsFor(targetInfo, fullIds);
+        if (dragIds.length === 0 || targetIds.length === 0) {
+          return;
+        }
+        if (targetIds.some((id) => dragIds.includes(id))) {
+          return;
+        }
+      }
+
+      const remaining = fullIds.filter((id) => !dragIds.includes(id));
+      const positions = targetIds
+        .map((id) => remaining.indexOf(id))
+        .filter((index) => index >= 0);
+      if (positions.length === 0) {
+        return;
+      }
+      const insertAt = after ? Math.max(...positions) + 1 : Math.min(...positions);
+      const nextVisualOrder = remaining.slice();
+      nextVisualOrder.splice(insertAt, 0, ...dragIds);
+      const orderedKeys = nextVisualOrder.map((id) => "task:" + id);
+      if (state.downloadsSortDirection === "desc") {
+        orderedKeys.reverse();
+      }
       const result = await invoke("reorder_queue", { orderedKeys });
       if (Array.isArray(result)) {
         state.tasks = result.filter(isTaskLike);
