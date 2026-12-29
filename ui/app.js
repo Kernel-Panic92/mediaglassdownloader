@@ -3111,6 +3111,7 @@
       return;
     }
     const DRAG_THRESHOLD_PX = 4;
+    const AUTO_SCROLL_EDGE_PX = 56;
     const BODY_DRAGGING_CLASS = "is-reorder-dragging";
     let pointerId = null;
     let startX = 0;
@@ -3118,6 +3119,12 @@
     let dragging = false;
     let activeTarget = null;
     let dropAfter = false;
+    let ghostEl = null;
+    let ghostFrame = null;
+    let ghostX = 0;
+    let ghostY = 0;
+    let lastPointerX = 0;
+    let lastPointerY = 0;
 
     const manualActive = () => state.downloadsSortKey === "manual";
 
@@ -3193,6 +3200,97 @@
       candidate.classList.toggle("is-drop-after", dropAfter);
     };
 
+    const createDragGhost = (kind) => {
+      const ghost = makeElement("div", "drag-ghost drag-ghost-" + kind);
+      ghost.setAttribute("aria-hidden", "true");
+      const mark = makeElement("span", "drag-ghost-mark", "⋮⋮");
+      const copy = makeElement("span", "drag-ghost-copy");
+      const titleSource = root.querySelector(
+        kind === "group" ? ".group-title" : ".task-title"
+      );
+      const titleText =
+        (titleSource && titleSource.textContent ? titleSource.textContent.trim() : "") ||
+        (root.dataset
+          ? kind === "group"
+            ? root.dataset.groupId || ""
+            : root.dataset.taskId || ""
+          : "") ||
+        t("downloads.dragHandleTitle");
+      copy.appendChild(makeElement("span", "drag-ghost-title", titleText));
+      const badgeSource =
+        kind === "group"
+          ? root.querySelector(".provider-badge")
+          : root.querySelector(".task-meta");
+      const badgeText =
+        badgeSource && badgeSource.textContent ? badgeSource.textContent.trim() : "";
+      if (badgeText) {
+        copy.appendChild(makeElement("span", "drag-ghost-badge", badgeText));
+      }
+      ghost.append(mark, copy);
+      document.body.appendChild(ghost);
+      return ghost;
+    };
+
+    const applyGhostTransform = () => {
+      if (ghostEl) {
+        ghostEl.style.transform =
+          "translate3d(" + Math.round(ghostX) + "px, " + Math.round(ghostY) + "px, 0)";
+      }
+    };
+
+    const stopGhostFrame = () => {
+      if (ghostFrame !== null) {
+        window.cancelAnimationFrame(ghostFrame);
+        ghostFrame = null;
+      }
+    };
+
+    const removeDragGhost = () => {
+      stopGhostFrame();
+      if (ghostEl) {
+        ghostEl.remove();
+        ghostEl = null;
+      }
+    };
+
+    const dragFrame = () => {
+      ghostFrame = null;
+      if (!dragging) {
+        return;
+      }
+      applyGhostTransform();
+      const scroller = els.mainBody;
+      if (scroller) {
+        const rect = scroller.getBoundingClientRect();
+        const topEdge = rect.top + AUTO_SCROLL_EDGE_PX;
+        const bottomEdge = rect.bottom - AUTO_SCROLL_EDGE_PX;
+        let delta = 0;
+        if (lastPointerY < topEdge) {
+          const strength = Math.min(1, (topEdge - lastPointerY) / AUTO_SCROLL_EDGE_PX);
+          delta = -Math.max(4, Math.round(strength * 22));
+        } else if (lastPointerY > bottomEdge) {
+          const strength = Math.min(1, (lastPointerY - bottomEdge) / AUTO_SCROLL_EDGE_PX);
+          delta = Math.max(4, Math.round(strength * 22));
+        }
+        if (delta !== 0) {
+          const previousScroll = scroller.scrollTop;
+          scroller.scrollTop = previousScroll + delta;
+          if (scroller.scrollTop !== previousScroll) {
+            updateDropTarget(lastPointerX, lastPointerY);
+          }
+        }
+      }
+      if (dragging) {
+        ghostFrame = window.requestAnimationFrame(dragFrame);
+      }
+    };
+
+    const scheduleGhostFrame = () => {
+      if (dragging && ghostFrame === null) {
+        ghostFrame = window.requestAnimationFrame(dragFrame);
+      }
+    };
+
     const releasePointerCaptureSafe = (id) => {
       if (id === null || id === undefined) {
         return;
@@ -3232,6 +3330,7 @@
       root.classList.remove("is-dragging");
       clearDropIndicators();
       document.body.classList.remove(BODY_DRAGGING_CLASS);
+      removeDragGhost();
       releasePointerCaptureSafe(id);
     };
 
@@ -3269,7 +3368,17 @@
         };
         root.classList.add("is-dragging");
         document.body.classList.add(BODY_DRAGGING_CLASS);
+        ghostEl = createDragGhost(payload.kind);
+        ghostX = event.clientX + 14;
+        ghostY = event.clientY + 14;
+        applyGhostTransform();
+        scheduleGhostFrame();
       }
+      lastPointerX = event.clientX;
+      lastPointerY = event.clientY;
+      ghostX = event.clientX + 14;
+      ghostY = event.clientY + 14;
+      scheduleGhostFrame();
       updateDropTarget(event.clientX, event.clientY);
     }
 
@@ -3342,6 +3451,107 @@
     });
   }
 
+  function applyQueueTaskPatch(task, patch) {
+    if (!task || !patch || typeof patch !== "object") {
+      return;
+    }
+    if (hasOwn(patch, "priority")) {
+      task.priority = normalizeTaskPriority(patch.priority);
+    }
+    if (hasOwn(patch, "queue_order")) {
+      const order = Number(patch.queue_order);
+      if (Number.isFinite(order)) {
+        task.queue_order = order;
+      }
+    }
+    if (hasOwn(patch, "status")) {
+      task.status = patch.status;
+    }
+    if (hasOwn(patch, "error")) {
+      task.error = typeof patch.error === "string" ? patch.error : null;
+    }
+  }
+
+  function refreshQueueViewAfterDelta() {
+    if (state.uiSuspended) {
+      state.queueSyncPending = true;
+      scheduleVisualFlush();
+      return;
+    }
+    applyVisibility();
+    updateQueueSummary();
+    updateFilterCounts();
+    updateControls();
+    updateDashboard();
+    updateDashboardRecent();
+    if (state.activeView === "library") {
+      renderLibrary();
+    }
+  }
+
+  function applyQueueMutationResponse(response, refresh = true) {
+    if (Array.isArray(response)) {
+      // Compatibilidad con respuestas antiguas: snapshot completo de tareas.
+      state.tasks = response.filter(isTaskLike);
+      rebuildGroups();
+      if (refresh) {
+        syncQueueView();
+      }
+      return true;
+    }
+    if (!response || typeof response !== "object") {
+      return false;
+    }
+    const updatedTasks = Array.isArray(response.updatedTasks)
+      ? response.updatedTasks
+      : Array.isArray(response.updated_tasks)
+        ? response.updated_tasks
+        : [];
+    const patches = Array.isArray(response.patches) ? response.patches : [];
+    if (updatedTasks.length === 0 && patches.length === 0) {
+      return true;
+    }
+    let needsResync = false;
+    for (const raw of updatedTasks) {
+      if (!isTaskLike(raw)) {
+        continue;
+      }
+      const existing = state.taskIndex.get(raw.id);
+      if (!existing) {
+        needsResync = true;
+        continue;
+      }
+      Object.assign(existing, raw);
+      state.taskStatusKeys.set(existing.id, statusInfo(existing.status).key);
+      if (statusInfo(existing.status).key !== "downloading") {
+        state.taskSpeeds.delete(existing.id);
+      }
+    }
+    for (const patch of patches) {
+      if (!patch || typeof patch !== "object" || typeof patch.id !== "string") {
+        continue;
+      }
+      const existing = state.taskIndex.get(patch.id);
+      if (!existing) {
+        needsResync = true;
+        continue;
+      }
+      applyQueueTaskPatch(existing, patch);
+      state.taskStatusKeys.set(existing.id, statusInfo(existing.status).key);
+      if (statusInfo(existing.status).key !== "downloading") {
+        state.taskSpeeds.delete(existing.id);
+      }
+    }
+    if (needsResync) {
+      void resyncRuntimeState();
+      return false;
+    }
+    if (refresh) {
+      refreshQueueViewAfterDelta();
+    }
+    return true;
+  }
+
   async function performReorderDrop(dragInfo, targetInfo, after) {
     if (state.downloadsSortKey !== "manual") {
       return;
@@ -3392,14 +3602,16 @@
                 ids: [dragInfo.id],
                 priority: targetPriority,
               });
-        if (Array.isArray(priorityResult)) {
-          state.tasks = priorityResult.filter(isTaskLike);
+        if (Array.isArray(priorityResult) || (priorityResult && typeof priorityResult === "object")) {
+          applyQueueMutationResponse(priorityResult, false);
         } else {
-          state.tasks = state.tasks.map((task) =>
-            dragIds.includes(task.id) ? { ...task, priority: targetPriority } : task
-          );
+          for (const id of dragIds) {
+            const task = state.taskIndex.get(id);
+            if (task) {
+              task.priority = targetPriority;
+            }
+          }
         }
-        rebuildGroups();
         fullIds = manualTaskIds(false);
         dragIds = idsFor(dragInfo, fullIds);
         targetIds = idsFor(targetInfo, fullIds);
@@ -3426,10 +3638,7 @@
         orderedKeys.reverse();
       }
       const result = await invoke("reorder_queue", { orderedKeys });
-      if (Array.isArray(result)) {
-        state.tasks = result.filter(isTaskLike);
-        syncQueueView();
-      }
+      applyQueueMutationResponse(result);
     } catch (error) {
       showToast(normalizeError(error), "error");
       await resyncRuntimeState();
@@ -3446,9 +3655,7 @@
     }
     try {
       const result = await invoke("move_to_top", payload);
-      if (Array.isArray(result)) {
-        state.tasks = result.filter(isTaskLike);
-        syncQueueView();
+      if (applyQueueMutationResponse(result)) {
         showToast(t("toast.movedToTop"), "success");
       }
     } catch (error) {
@@ -3464,9 +3671,7 @@
         ids: [taskId],
         priority: normalized,
       });
-      if (Array.isArray(result)) {
-        state.tasks = result.filter(isTaskLike);
-        syncQueueView();
+      if (applyQueueMutationResponse(result)) {
         showToast(t("toast.priorityUpdated"), "success");
       }
     } catch (error) {
@@ -3482,9 +3687,7 @@
         groupId,
         priority: normalized,
       });
-      if (Array.isArray(result)) {
-        state.tasks = result.filter(isTaskLike);
-        syncQueueView();
+      if (applyQueueMutationResponse(result)) {
         showToast(t("toast.priorityUpdated"), "success");
       }
     } catch (error) {
@@ -3511,13 +3714,10 @@
     state.groupActionBusy.add(groupId);
     try {
       const result = await invoke(command, { groupId });
-      if (Array.isArray(result)) {
-        state.tasks = result.filter(isTaskLike);
-      }
       if (action === "resume") {
         state.control = "running";
       }
-      syncQueueView();
+      applyQueueMutationResponse(result);
       showToast(
         action === "pause"
           ? t("toast.batchPaused")
@@ -3531,7 +3731,9 @@
       await resyncRuntimeState();
     } finally {
       state.groupActionBusy.delete(groupId);
-      syncQueueView();
+      if (state.groupIndex.has(groupId)) {
+        updateGroupCard(groupId);
+      }
     }
   }
 

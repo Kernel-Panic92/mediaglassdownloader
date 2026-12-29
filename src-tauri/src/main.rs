@@ -33,9 +33,7 @@ use crate::core::extractor::{
     ExtractOptions, ExtractionDeduper, ExtractionResult,
 };
 use crate::core::linkgrabber::{LinkGrabberManager, LinkGrabberStore, LinkPackage};
-use crate::core::queue::{
-    ConfigStore, QueueControl, QueueManager, QueueMutation, QueueSelection, QueueStore,
-};
+use crate::core::queue::{ConfigStore, QueueControl, QueueManager, QueueSelection, QueueStore};
 use crate::core::resolve_progress::{emit_resolve_progress, ResolvePhase, ResolveTargetView};
 use crate::core::secrets::default_secret_store;
 use crate::core::task_delta::{queue_queue_snapshot, queue_task_delta};
@@ -2689,18 +2687,61 @@ async fn enqueue_urls(
     })
 }
 
-/// Número máximo de tareas cambiadas que se emiten como task-delta; por
-/// encima de este umbral se emite queue-updated (con su debounce existente).
-const QUEUE_DELTA_MAX_CHANGED_TASKS: usize = 20;
+/// Por encima de este número de tareas modificadas se envía un parche compacto
+/// en lugar de tareas completas para no saturar el IPC.
+const QUEUE_DELTA_PATCH_THRESHOLD: usize = 200;
 
-fn emit_queue_mutation(app: &AppHandle, mutation: &QueueMutation) {
-    if mutation.changed.is_empty() {
-        return;
-    }
-    if mutation.changed.len() <= QUEUE_DELTA_MAX_CHANGED_TASKS {
-        queue_task_delta(app, &mutation.changed);
-    } else {
-        queue_queue_snapshot(app, mutation.tasks.clone());
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct QueueTaskPatch {
+    id: String,
+    priority: TaskPriority,
+    queue_order: u64,
+    status: TaskStatus,
+    error: Option<String>,
+}
+
+/// Respuesta liviana de una mutación de cola: solo tareas modificadas o parches
+/// compactos, nunca la cola completa.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct QueueDeltaResponse {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    updated_tasks: Vec<DownloadTask>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    patches: Vec<QueueTaskPatch>,
+    changed_count: usize,
+    total_count: usize,
+}
+
+impl QueueDeltaResponse {
+    fn from_changed(changed: Vec<DownloadTask>, total_count: usize) -> Self {
+        let changed_count = changed.len();
+        if changed_count > QUEUE_DELTA_PATCH_THRESHOLD {
+            let patches = changed
+                .into_iter()
+                .map(|task| QueueTaskPatch {
+                    id: task.id,
+                    priority: task.priority,
+                    queue_order: task.queue_order,
+                    status: task.status,
+                    error: task.error,
+                })
+                .collect();
+            Self {
+                updated_tasks: Vec::new(),
+                patches,
+                changed_count,
+                total_count,
+            }
+        } else {
+            Self {
+                updated_tasks: changed,
+                patches: Vec::new(),
+                changed_count,
+                total_count,
+            }
+        }
     }
 }
 
@@ -2942,7 +2983,7 @@ async fn pause_batch(
     app: AppHandle,
     state: State<'_, AppState>,
     group_id: String,
-) -> Result<Vec<DownloadTask>, String> {
+) -> Result<QueueDeltaResponse, String> {
     let gid = group_id.trim();
     if gid.is_empty() {
         return Err("El identificador del lote no es válido.".to_string());
@@ -2956,11 +2997,14 @@ async fn pause_batch(
         );
         error
     })?;
-    emit_queue_mutation(&app, &mutation);
     if !mutation.changed.is_empty() {
         emit_log(&app, "info", "Lote pausado.", None);
     }
-    Ok(mutation.tasks)
+    let total_count = state.queue.task_count().await;
+    Ok(QueueDeltaResponse::from_changed(
+        mutation.changed,
+        total_count,
+    ))
 }
 
 /// Reanuda las tareas pausadas o fallidas de un lote.
@@ -2969,7 +3013,7 @@ async fn resume_batch(
     app: AppHandle,
     state: State<'_, AppState>,
     group_id: String,
-) -> Result<Vec<DownloadTask>, String> {
+) -> Result<QueueDeltaResponse, String> {
     let gid = group_id.trim();
     if gid.is_empty() {
         return Err("El identificador del lote no es válido.".to_string());
@@ -2983,13 +3027,16 @@ async fn resume_batch(
         );
         error
     })?;
-    emit_queue_mutation(&app, &mutation);
     state.control_tx.send_replace(QueueControl::Running);
     emit_control_event(&app, QueueControl::Running);
     if !mutation.changed.is_empty() {
         emit_log(&app, "info", "Lote reanudado.", None);
     }
-    Ok(mutation.tasks)
+    let total_count = state.queue.task_count().await;
+    Ok(QueueDeltaResponse::from_changed(
+        mutation.changed,
+        total_count,
+    ))
 }
 
 /// Detiene/cancela las tareas no completadas de un lote.
@@ -2998,7 +3045,7 @@ async fn cancel_batch(
     app: AppHandle,
     state: State<'_, AppState>,
     group_id: String,
-) -> Result<Vec<DownloadTask>, String> {
+) -> Result<QueueDeltaResponse, String> {
     let gid = group_id.trim();
     if gid.is_empty() {
         return Err("El identificador del lote no es válido.".to_string());
@@ -3012,11 +3059,14 @@ async fn cancel_batch(
         );
         error
     })?;
-    emit_queue_mutation(&app, &mutation);
     if !mutation.changed.is_empty() {
         emit_log(&app, "info", "Lote detenido.", None);
     }
-    Ok(mutation.tasks)
+    let total_count = state.queue.task_count().await;
+    Ok(QueueDeltaResponse::from_changed(
+        mutation.changed,
+        total_count,
+    ))
 }
 
 /// Cambia la prioridad de una o varias tareas individuales.
@@ -3026,7 +3076,7 @@ async fn set_task_priority(
     state: State<'_, AppState>,
     ids: Vec<String>,
     priority: TaskPriority,
-) -> Result<Vec<DownloadTask>, String> {
+) -> Result<QueueDeltaResponse, String> {
     let ids: Vec<String> = ids
         .into_iter()
         .map(|id| id.trim().to_string())
@@ -3048,11 +3098,14 @@ async fn set_task_priority(
             );
             error
         })?;
-    emit_queue_mutation(&app, &mutation);
     if !mutation.changed.is_empty() {
         emit_log(&app, "info", "Prioridad de tareas actualizada.", None);
     }
-    Ok(mutation.tasks)
+    let total_count = state.queue.task_count().await;
+    Ok(QueueDeltaResponse::from_changed(
+        mutation.changed,
+        total_count,
+    ))
 }
 
 /// Cambia la prioridad de todas las tareas de un lote.
@@ -3062,7 +3115,7 @@ async fn set_batch_priority(
     state: State<'_, AppState>,
     group_id: String,
     priority: TaskPriority,
-) -> Result<Vec<DownloadTask>, String> {
+) -> Result<QueueDeltaResponse, String> {
     let gid = group_id.trim();
     if gid.is_empty() {
         return Err("El identificador del lote no es válido.".to_string());
@@ -3080,11 +3133,14 @@ async fn set_batch_priority(
             );
             error
         })?;
-    emit_queue_mutation(&app, &mutation);
     if !mutation.changed.is_empty() {
         emit_log(&app, "info", "Prioridad del lote actualizada.", None);
     }
-    Ok(mutation.tasks)
+    let total_count = state.queue.task_count().await;
+    Ok(QueueDeltaResponse::from_changed(
+        mutation.changed,
+        total_count,
+    ))
 }
 
 /// Mueve al inicio de la cola una tarea o un lote completo.
@@ -3094,7 +3150,7 @@ async fn move_to_top(
     state: State<'_, AppState>,
     ids: Option<Vec<String>>,
     group_id: Option<String>,
-) -> Result<Vec<DownloadTask>, String> {
+) -> Result<QueueDeltaResponse, String> {
     let gid = group_id
         .as_deref()
         .map(str::trim)
@@ -3125,11 +3181,14 @@ async fn move_to_top(
         );
         error
     })?;
-    emit_queue_mutation(&app, &mutation);
     if !mutation.changed.is_empty() {
         emit_log(&app, "info", "Elemento movido al inicio de la cola.", None);
     }
-    Ok(mutation.tasks)
+    let total_count = state.queue.task_count().await;
+    Ok(QueueDeltaResponse::from_changed(
+        mutation.changed,
+        total_count,
+    ))
 }
 
 /// Reordena la cola según las claves ordenadas recibidas del drag & drop.
@@ -3138,7 +3197,7 @@ async fn reorder_queue(
     app: AppHandle,
     state: State<'_, AppState>,
     ordered_keys: Vec<String>,
-) -> Result<Vec<DownloadTask>, String> {
+) -> Result<QueueDeltaResponse, String> {
     let ordered_keys: Vec<String> = ordered_keys
         .into_iter()
         .map(|key| key.trim().to_string())
@@ -3160,11 +3219,14 @@ async fn reorder_queue(
             );
             error
         })?;
-    emit_queue_mutation(&app, &mutation);
     if !mutation.changed.is_empty() {
         emit_log(&app, "info", "Orden de la cola actualizado.", None);
     }
-    Ok(mutation.tasks)
+    let total_count = state.queue.task_count().await;
+    Ok(QueueDeltaResponse::from_changed(
+        mutation.changed,
+        total_count,
+    ))
 }
 
 /// Detiene todas las descargas activas y en cola, dejándolas pausadas.

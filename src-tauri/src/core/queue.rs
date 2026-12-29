@@ -486,6 +486,12 @@ pub struct QueueMutation {
     pub changed: Vec<DownloadTask>,
 }
 
+/// Resultado compacto de una mutación de cola: solo las tareas modificadas.
+#[derive(Debug, Clone)]
+pub struct QueueDeltaMutation {
+    pub changed: Vec<DownloadTask>,
+}
+
 #[derive(Debug)]
 struct WalIoState {
     wal_ops: usize,
@@ -564,6 +570,11 @@ impl QueueManager {
     /// Devuelve una copia de la cola completa.
     pub async fn snapshot(&self) -> Vec<DownloadTask> {
         self.tasks.lock().await.clone()
+    }
+
+    /// Devuelve el número total de tareas sin clonar la cola.
+    pub async fn task_count(&self) -> usize {
+        self.tasks.lock().await.len()
     }
 
     fn should_compact(io: &WalIoState) -> bool {
@@ -1206,26 +1217,26 @@ impl QueueManager {
             changed,
         })
     }
-
     /// Pausa solo las tareas activas o en cola de un lote, sin tocar otros lotes.
-    pub async fn pause_batch(&self, group_id: &str) -> Result<QueueMutation, String> {
+    pub async fn pause_batch(&self, group_id: &str) -> Result<QueueDeltaMutation, String> {
         let gid = group_id.trim();
         if gid.is_empty() {
             return Err("El identificador del lote no es válido.".to_string());
         }
         let mut tasks = self.tasks.lock().await;
-        let original = tasks.clone();
         let mut active_ids = Vec::new();
         let mut changed = Vec::new();
-        for task in tasks.iter_mut() {
+        let mut rollback: Vec<(usize, TaskStatus, Option<String>)> = Vec::new();
+        for (index, task) in tasks.iter_mut().enumerate() {
             if task.group_id.trim() != gid {
                 continue;
             }
-            match task.status {
+            match &task.status {
                 TaskStatus::Queued | TaskStatus::Downloading => {
                     if matches!(task.status, TaskStatus::Downloading) {
                         active_ids.push(task.id.clone());
                     }
+                    rollback.push((index, task.status.clone(), task.error.clone()));
                     task.status = TaskStatus::Paused;
                     task.error = None;
                     changed.push(task.clone());
@@ -1235,43 +1246,58 @@ impl QueueManager {
         }
         if !changed.is_empty() {
             if let Some(entry) = upsert_entry(&changed) {
-                self.persist_wal_change(vec![entry], &mut tasks, original)
-                    .await?;
+                if let Err(error) = self.append_wal_for_tasks(&[entry], &tasks).await {
+                    for (index, status, error_message) in rollback.into_iter().rev() {
+                        if let Some(task) = tasks.get_mut(index) {
+                            task.status = status;
+                            task.error = error_message;
+                        }
+                    }
+                    return Err(error);
+                }
             }
         }
-        let snapshot = tasks.clone();
         drop(tasks);
         for id in active_ids {
             self.signal_cancellation(&id).await;
         }
-        Ok(QueueMutation {
-            tasks: snapshot,
-            changed,
-        })
+        Ok(QueueDeltaMutation { changed })
     }
 
     /// Reanuda las tareas pausadas o fallidas de un lote y despierta al motor.
-    pub async fn resume_batch(&self, group_id: &str) -> Result<QueueMutation, String> {
+    pub async fn resume_batch(&self, group_id: &str) -> Result<QueueDeltaMutation, String> {
         let gid = group_id.trim();
         if gid.is_empty() {
             return Err("El identificador del lote no es válido.".to_string());
         }
         let mut tasks = self.tasks.lock().await;
-        let original = tasks.clone();
         let mut changed = Vec::new();
         let mut resumed_ids = Vec::new();
-        for task in tasks.iter_mut() {
+        let mut rollback: Vec<(usize, TaskStatus, Option<String>, u32)> = Vec::new();
+        for (index, task) in tasks.iter_mut().enumerate() {
             if task.group_id.trim() != gid {
                 continue;
             }
-            match task.status {
+            match &task.status {
                 TaskStatus::Paused => {
+                    rollback.push((
+                        index,
+                        task.status.clone(),
+                        task.error.clone(),
+                        task.attempts,
+                    ));
                     task.status = TaskStatus::Queued;
                     task.error = None;
                     resumed_ids.push(task.id.clone());
                     changed.push(task.clone());
                 }
                 TaskStatus::Failed(_) => {
+                    rollback.push((
+                        index,
+                        task.status.clone(),
+                        task.error.clone(),
+                        task.attempts,
+                    ));
                     task.status = TaskStatus::Queued;
                     task.error = None;
                     task.attempts = 0;
@@ -1283,11 +1309,18 @@ impl QueueManager {
         }
         if !changed.is_empty() {
             if let Some(entry) = upsert_entry(&changed) {
-                self.persist_wal_change(vec![entry], &mut tasks, original)
-                    .await?;
+                if let Err(error) = self.append_wal_for_tasks(&[entry], &tasks).await {
+                    for (index, status, error_message, attempts) in rollback.into_iter().rev() {
+                        if let Some(task) = tasks.get_mut(index) {
+                            task.status = status;
+                            task.error = error_message;
+                            task.attempts = attempts;
+                        }
+                    }
+                    return Err(error);
+                }
             }
         }
-        let snapshot = tasks.clone();
         drop(tasks);
         if !changed.is_empty() {
             let mut pending = self.cancelled_pending.lock().await;
@@ -1297,32 +1330,30 @@ impl QueueManager {
             drop(pending);
             self.notify.notify_one();
         }
-        Ok(QueueMutation {
-            tasks: snapshot,
-            changed,
-        })
+        Ok(QueueDeltaMutation { changed })
     }
 
     /// Cancela las tareas no completadas de un lote y señala cancelación
     /// cooperativa solo a las que estén descargándose en ese lote.
-    pub async fn cancel_batch(&self, group_id: &str) -> Result<QueueMutation, String> {
+    pub async fn cancel_batch(&self, group_id: &str) -> Result<QueueDeltaMutation, String> {
         let gid = group_id.trim();
         if gid.is_empty() {
             return Err("El identificador del lote no es válido.".to_string());
         }
         let mut tasks = self.tasks.lock().await;
-        let original = tasks.clone();
         let mut active_ids = Vec::new();
         let mut changed = Vec::new();
-        for task in tasks.iter_mut() {
+        let mut rollback: Vec<(usize, TaskStatus, Option<String>)> = Vec::new();
+        for (index, task) in tasks.iter_mut().enumerate() {
             if task.group_id.trim() != gid {
                 continue;
             }
-            match task.status {
+            match &task.status {
                 TaskStatus::Queued | TaskStatus::Downloading | TaskStatus::Paused => {
                     if matches!(task.status, TaskStatus::Downloading) {
                         active_ids.push(task.id.clone());
                     }
+                    rollback.push((index, task.status.clone(), task.error.clone()));
                     task.status = TaskStatus::Paused;
                     task.error = None;
                     changed.push(task.clone());
@@ -1332,19 +1363,22 @@ impl QueueManager {
         }
         if !changed.is_empty() {
             if let Some(entry) = upsert_entry(&changed) {
-                self.persist_wal_change(vec![entry], &mut tasks, original)
-                    .await?;
+                if let Err(error) = self.append_wal_for_tasks(&[entry], &tasks).await {
+                    for (index, status, error_message) in rollback.into_iter().rev() {
+                        if let Some(task) = tasks.get_mut(index) {
+                            task.status = status;
+                            task.error = error_message;
+                        }
+                    }
+                    return Err(error);
+                }
             }
         }
-        let snapshot = tasks.clone();
         drop(tasks);
         for id in active_ids {
             self.signal_cancellation(&id).await;
         }
-        Ok(QueueMutation {
-            tasks: snapshot,
-            changed,
-        })
+        Ok(QueueDeltaMutation { changed })
     }
 
     /// Cambia la prioridad de una tarea individual o de todo un lote.
@@ -1352,7 +1386,7 @@ impl QueueManager {
         &self,
         selection: QueueSelection,
         priority: TaskPriority,
-    ) -> Result<QueueMutation, String> {
+    ) -> Result<QueueDeltaMutation, String> {
         let mut tasks = self.tasks.lock().await;
         let targets: HashSet<String> = match selection {
             QueueSelection::Tasks(ids) => ids
@@ -1373,41 +1407,45 @@ impl QueueManager {
             }
         };
         if targets.is_empty() {
-            return Ok(QueueMutation {
-                tasks: tasks.clone(),
+            return Ok(QueueDeltaMutation {
                 changed: Vec::new(),
             });
         }
-        let original = tasks.clone();
         let mut changed = Vec::new();
-        for task in tasks.iter_mut() {
+        let mut rollback: Vec<(usize, TaskPriority)> = Vec::new();
+        for (index, task) in tasks.iter_mut().enumerate() {
             if targets.contains(&task.id) && task.priority != priority {
+                rollback.push((index, task.priority));
                 task.priority = priority;
                 changed.push(task.clone());
             }
         }
         if !changed.is_empty() {
             if let Some(entry) = upsert_entry(&changed) {
-                self.persist_wal_change(vec![entry], &mut tasks, original)
-                    .await?;
+                if let Err(error) = self.append_wal_for_tasks(&[entry], &tasks).await {
+                    for (index, previous_priority) in rollback.into_iter().rev() {
+                        if let Some(task) = tasks.get_mut(index) {
+                            task.priority = previous_priority;
+                        }
+                    }
+                    return Err(error);
+                }
             }
         }
-        let snapshot = tasks.clone();
         drop(tasks);
         if !changed.is_empty() {
             self.notify.notify_one();
         }
-        Ok(QueueMutation {
-            tasks: snapshot,
-            changed,
-        })
+        Ok(QueueDeltaMutation { changed })
     }
 
     /// Mueve al inicio de la cola las tareas indicadas o todo un lote,
     /// normalizando queue_order de forma determinista desde 1.
-    pub async fn move_to_top(&self, selection: QueueSelection) -> Result<QueueMutation, String> {
+    pub async fn move_to_top(
+        &self,
+        selection: QueueSelection,
+    ) -> Result<QueueDeltaMutation, String> {
         let mut tasks = self.tasks.lock().await;
-        let original = tasks.clone();
         let mut target_ids: Vec<String> = Vec::new();
         match selection {
             QueueSelection::Tasks(ids) => {
@@ -1439,8 +1477,7 @@ impl QueueManager {
             }
         }
         if target_ids.is_empty() {
-            return Ok(QueueMutation {
-                tasks: tasks.clone(),
+            return Ok(QueueDeltaMutation {
                 changed: Vec::new(),
             });
         }
@@ -1460,42 +1497,48 @@ impl QueueManager {
             .map(|(index, task)| (task.id.clone(), index))
             .collect();
         let mut changed = Vec::new();
+        let mut rollback: Vec<(usize, u64)> = Vec::new();
         for (position, id) in ordered_ids.iter().enumerate() {
             let Some(index) = index_by_id.get(id).copied() else {
                 continue;
             };
             let desired = position as u64 + 1;
             if tasks[index].queue_order != desired {
+                rollback.push((index, tasks[index].queue_order));
                 tasks[index].queue_order = desired;
                 changed.push(tasks[index].clone());
             }
         }
         if !changed.is_empty() {
             if let Some(entry) = upsert_entry(&changed) {
-                self.persist_wal_change(vec![entry], &mut tasks, original)
-                    .await?;
+                if let Err(error) = self.append_wal_for_tasks(&[entry], &tasks).await {
+                    for (index, previous_order) in rollback.into_iter().rev() {
+                        if let Some(task) = tasks.get_mut(index) {
+                            task.queue_order = previous_order;
+                        }
+                    }
+                    return Err(error);
+                }
             }
         }
-        let snapshot = tasks.clone();
         drop(tasks);
         if !changed.is_empty() {
             self.notify.notify_one();
         }
-        Ok(QueueMutation {
-            tasks: snapshot,
-            changed,
-        })
+        Ok(QueueDeltaMutation { changed })
     }
 
     /// Reordena tareas o lotes según claves ordenadas ("task:<id>",
     /// "group:<group_id>" o identificadores directos). Solo persiste las
     /// tareas cuyo queue_order cambió.
-    pub async fn reorder_queue(&self, ordered_keys: &[String]) -> Result<QueueMutation, String> {
+    pub async fn reorder_queue(
+        &self,
+        ordered_keys: &[String],
+    ) -> Result<QueueDeltaMutation, String> {
         if ordered_keys.is_empty() {
             return Err("El nuevo orden de la cola está vacío.".to_string());
         }
         let mut tasks = self.tasks.lock().await;
-        let original = tasks.clone();
         let index_by_id: HashMap<String, usize> = tasks
             .iter()
             .enumerate()
@@ -1559,31 +1602,35 @@ impl QueueManager {
             push_unique_id(&mut planned, &mut seen, &id);
         }
         let mut changed = Vec::new();
+        let mut rollback: Vec<(usize, u64)> = Vec::new();
         for (position, id) in planned.iter().enumerate() {
             let Some(index) = index_by_id.get(id).copied() else {
                 continue;
             };
             let desired = position as u64 + 1;
             if tasks[index].queue_order != desired {
+                rollback.push((index, tasks[index].queue_order));
                 tasks[index].queue_order = desired;
                 changed.push(tasks[index].clone());
             }
         }
         if !changed.is_empty() {
             if let Some(entry) = upsert_entry(&changed) {
-                self.persist_wal_change(vec![entry], &mut tasks, original)
-                    .await?;
+                if let Err(error) = self.append_wal_for_tasks(&[entry], &tasks).await {
+                    for (index, previous_order) in rollback.into_iter().rev() {
+                        if let Some(task) = tasks.get_mut(index) {
+                            task.queue_order = previous_order;
+                        }
+                    }
+                    return Err(error);
+                }
             }
         }
-        let snapshot = tasks.clone();
         drop(tasks);
         if !changed.is_empty() {
             self.notify.notify_one();
         }
-        Ok(QueueMutation {
-            tasks: snapshot,
-            changed,
-        })
+        Ok(QueueDeltaMutation { changed })
     }
 
     /// Elimina de la cola las tareas completadas.
@@ -3125,11 +3172,12 @@ mod tests {
 
         let paused = manager.pause_batch("batch-a").await.unwrap();
         assert_eq!(paused.changed.len(), 2);
-        assert_eq!(*status_of(&paused.tasks, "a1"), TaskStatus::Paused);
-        assert_eq!(*status_of(&paused.tasks, "a2"), TaskStatus::Paused);
-        assert_eq!(*status_of(&paused.tasks, "a3"), TaskStatus::Completed);
-        assert_eq!(*status_of(&paused.tasks, "b1"), TaskStatus::Queued);
-        assert_eq!(*status_of(&paused.tasks, "b2"), TaskStatus::Queued);
+        let paused_state = manager.snapshot().await;
+        assert_eq!(*status_of(&paused_state, "a1"), TaskStatus::Paused);
+        assert_eq!(*status_of(&paused_state, "a2"), TaskStatus::Paused);
+        assert_eq!(*status_of(&paused_state, "a3"), TaskStatus::Completed);
+        assert_eq!(*status_of(&paused_state, "b1"), TaskStatus::Queued);
+        assert_eq!(*status_of(&paused_state, "b2"), TaskStatus::Queued);
         assert!(*manager.cancellation_receiver("a1").await.borrow());
         assert!(wal_path.is_file());
 
@@ -3142,22 +3190,24 @@ mod tests {
 
         let resumed = reloaded.resume_batch("batch-a").await.unwrap();
         assert_eq!(resumed.changed.len(), 2);
-        assert_eq!(*status_of(&resumed.tasks, "a1"), TaskStatus::Queued);
-        assert_eq!(*status_of(&resumed.tasks, "a2"), TaskStatus::Queued);
-        assert_eq!(*status_of(&resumed.tasks, "a3"), TaskStatus::Completed);
-        assert_eq!(*status_of(&resumed.tasks, "b1"), TaskStatus::Queued);
-        assert_eq!(*status_of(&resumed.tasks, "b2"), TaskStatus::Queued);
+        let resumed_state = reloaded.snapshot().await;
+        assert_eq!(*status_of(&resumed_state, "a1"), TaskStatus::Queued);
+        assert_eq!(*status_of(&resumed_state, "a2"), TaskStatus::Queued);
+        assert_eq!(*status_of(&resumed_state, "a3"), TaskStatus::Completed);
+        assert_eq!(*status_of(&resumed_state, "b1"), TaskStatus::Queued);
+        assert_eq!(*status_of(&resumed_state, "b2"), TaskStatus::Queued);
 
         let claimed_again = reloaded.claim_next().await.unwrap();
         assert_eq!(claimed_again.id, "a1");
         assert_eq!(claimed_again.status, TaskStatus::Downloading);
         let cancelled = reloaded.cancel_batch("batch-a").await.unwrap();
         assert_eq!(cancelled.changed.len(), 2);
-        assert_eq!(*status_of(&cancelled.tasks, "a1"), TaskStatus::Paused);
-        assert_eq!(*status_of(&cancelled.tasks, "a2"), TaskStatus::Paused);
-        assert_eq!(*status_of(&cancelled.tasks, "a3"), TaskStatus::Completed);
-        assert_eq!(*status_of(&cancelled.tasks, "b1"), TaskStatus::Queued);
-        assert_eq!(*status_of(&cancelled.tasks, "b2"), TaskStatus::Queued);
+        let cancelled_state = reloaded.snapshot().await;
+        assert_eq!(*status_of(&cancelled_state, "a1"), TaskStatus::Paused);
+        assert_eq!(*status_of(&cancelled_state, "a2"), TaskStatus::Paused);
+        assert_eq!(*status_of(&cancelled_state, "a3"), TaskStatus::Completed);
+        assert_eq!(*status_of(&cancelled_state, "b1"), TaskStatus::Queued);
+        assert_eq!(*status_of(&cancelled_state, "b2"), TaskStatus::Queued);
         assert!(*reloaded.cancellation_receiver("a1").await.borrow());
 
         let final_reloaded = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
@@ -3211,6 +3261,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn priority_mutation_returns_only_changed_tasks_and_persists_with_wal() {
+        let dir = TempDir::new();
+        let queue_path = dir.join("queue.json");
+        let wal_path = dir.join("queue.wal.jsonl");
+        let manager = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+
+        let mut a = make_task("a", dir.join("a.jpg"));
+        a.group_id = "batch-a".to_string();
+        let mut b = make_task("b", dir.join("b.jpg"));
+        b.group_id = "batch-a".to_string();
+        let mut c = make_task("c", dir.join("c.jpg"));
+        c.group_id = "batch-b".to_string();
+        manager.add_tasks(vec![a, b, c]).await.unwrap();
+
+        let mutation = manager
+            .set_priority(
+                QueueSelection::Group("batch-a".to_string()),
+                TaskPriority::High,
+            )
+            .await
+            .unwrap();
+        assert_eq!(mutation.changed.len(), 2);
+        assert!(mutation
+            .changed
+            .iter()
+            .all(|task| task.priority == TaskPriority::High));
+        let snapshot = manager.snapshot().await;
+        assert_eq!(
+            snapshot
+                .iter()
+                .find(|task| task.id == "a")
+                .unwrap()
+                .priority,
+            TaskPriority::High
+        );
+        assert_eq!(
+            snapshot
+                .iter()
+                .find(|task| task.id == "b")
+                .unwrap()
+                .priority,
+            TaskPriority::High
+        );
+        assert_eq!(
+            snapshot
+                .iter()
+                .find(|task| task.id == "c")
+                .unwrap()
+                .priority,
+            TaskPriority::Normal
+        );
+        assert!(!queue_path.exists());
+        assert!(wal_path.is_file());
+
+        let reloaded = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+        let persisted = reloaded.snapshot().await;
+        assert_eq!(
+            persisted
+                .iter()
+                .find(|task| task.id == "a")
+                .unwrap()
+                .priority,
+            TaskPriority::High
+        );
+        assert_eq!(
+            persisted
+                .iter()
+                .find(|task| task.id == "b")
+                .unwrap()
+                .priority,
+            TaskPriority::High
+        );
+        assert_eq!(
+            persisted
+                .iter()
+                .find(|task| task.id == "c")
+                .unwrap()
+                .priority,
+            TaskPriority::Normal
+        );
+    }
+
+    #[tokio::test]
     async fn test_move_to_top_and_reorder_persists_with_wal() {
         let dir = TempDir::new();
         let queue_path = dir.join("queue.json");
@@ -3234,10 +3367,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(moved.changed.len(), 4);
-        assert_eq!(order_of(&moved.tasks, "t4"), 1);
-        assert_eq!(order_of(&moved.tasks, "t1"), 2);
-        assert_eq!(order_of(&moved.tasks, "t2"), 3);
-        assert_eq!(order_of(&moved.tasks, "t3"), 4);
+        let moved_state = manager.snapshot().await;
+        assert_eq!(order_of(&moved_state, "t4"), 1);
+        assert_eq!(order_of(&moved_state, "t1"), 2);
+        assert_eq!(order_of(&moved_state, "t2"), 3);
+        assert_eq!(order_of(&moved_state, "t3"), 4);
         assert!(!queue_path.exists());
         assert!(wal_path.is_file());
 
@@ -3245,20 +3379,23 @@ mod tests {
             .move_to_top(QueueSelection::Group("g2".to_string()))
             .await
             .unwrap();
-        assert_eq!(order_of(&moved_group.tasks, "t4"), 1);
-        assert_eq!(order_of(&moved_group.tasks, "t3"), 2);
-        assert_eq!(order_of(&moved_group.tasks, "t1"), 3);
-        assert_eq!(order_of(&moved_group.tasks, "t2"), 4);
+        assert_eq!(moved_group.changed.len(), 3);
+        let moved_group_state = manager.snapshot().await;
+        assert_eq!(order_of(&moved_group_state, "t4"), 1);
+        assert_eq!(order_of(&moved_group_state, "t3"), 2);
+        assert_eq!(order_of(&moved_group_state, "t1"), 3);
+        assert_eq!(order_of(&moved_group_state, "t2"), 4);
 
         let reordered = manager
             .reorder_queue(&["group:g1".to_string(), "group:g2".to_string()])
             .await
             .unwrap();
         assert_eq!(reordered.changed.len(), 4);
-        assert_eq!(order_of(&reordered.tasks, "t1"), 1);
-        assert_eq!(order_of(&reordered.tasks, "t2"), 2);
-        assert_eq!(order_of(&reordered.tasks, "t4"), 3);
-        assert_eq!(order_of(&reordered.tasks, "t3"), 4);
+        let reordered_state = manager.snapshot().await;
+        assert_eq!(order_of(&reordered_state, "t1"), 1);
+        assert_eq!(order_of(&reordered_state, "t2"), 2);
+        assert_eq!(order_of(&reordered_state, "t4"), 3);
+        assert_eq!(order_of(&reordered_state, "t3"), 4);
         assert!(!queue_path.exists());
 
         let wal_before_partial = fs::read_to_string(&wal_path).unwrap();
@@ -3271,10 +3408,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(partial.changed.len(), 2);
-        assert_eq!(order_of(&partial.tasks, "t2"), 1);
-        assert_eq!(order_of(&partial.tasks, "t1"), 2);
-        assert_eq!(order_of(&partial.tasks, "t4"), 3);
-        assert_eq!(order_of(&partial.tasks, "t3"), 4);
+        let partial_state = manager.snapshot().await;
+        assert_eq!(order_of(&partial_state, "t2"), 1);
+        assert_eq!(order_of(&partial_state, "t1"), 2);
+        assert_eq!(order_of(&partial_state, "t4"), 3);
+        assert_eq!(order_of(&partial_state, "t3"), 4);
         let wal_after_partial = fs::read_to_string(&wal_path).unwrap();
         let appended: Vec<&str> = wal_after_partial
             .lines()
