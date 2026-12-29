@@ -37,7 +37,7 @@ use crate::core::queue::{ConfigStore, QueueControl, QueueManager, QueueSelection
 use crate::core::resolve_progress::{emit_resolve_progress, ResolvePhase, ResolveTargetView};
 use crate::core::secrets::default_secret_store;
 use crate::core::task_delta::{queue_queue_snapshot, queue_task_delta};
-use crate::core::thumbnails::ThumbnailCache;
+use crate::core::thumbnails::{validate_local_image_task, ThumbnailCache};
 use crate::models::{
     default_audio_format, default_audio_quality, normalize_update_channel, normalize_window_size,
     now_unix_secs, validate_audio_format, validate_audio_quality, validate_update_channel,
@@ -4508,6 +4508,31 @@ async fn get_thumbnail_data(url: String) -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
+async fn get_local_task_thumbnail(
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<Option<String>, String> {
+    let id = task_id.trim();
+    if id.is_empty() {
+        return Ok(None);
+    }
+    let download_dir = state.config.lock().await.download_dir.clone();
+    let Some(task) = state.queue.get_task(id).await else {
+        return Ok(None);
+    };
+    let Ok(validated) = validate_local_image_task(&task, &download_dir) else {
+        return Ok(None);
+    };
+    let cache = ThumbnailCache::default_cache();
+    let result =
+        tokio::task::spawn_blocking(move || cache.get_or_generate_local_data_uri(&validated))
+            .await
+            .ok()
+            .flatten();
+    Ok(result)
+}
+
+#[tauri::command]
 async fn clear_thumbnail_cache() -> Result<usize, String> {
     let cache = ThumbnailCache::default_cache();
     cache.clear()
@@ -5199,6 +5224,7 @@ fn main() {
             get_ffmpeg_status,
             search_media,
             get_thumbnail_data,
+            get_local_task_thumbnail,
             clear_thumbnail_cache,
             open_pixiv_login_in_browser,
             set_update_channel,

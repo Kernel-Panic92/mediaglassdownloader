@@ -4277,6 +4277,7 @@
   }
 
   const thumbnailLoadState = new WeakMap();
+  const localThumbnailJobs = new WeakMap();
 
   function isValidThumbnailDataUri(value) {
     return (
@@ -4288,6 +4289,23 @@
   function releaseThumbnail(thumbEl) {
     if (!thumbEl) {
       return;
+    }
+    const localJob = localThumbnailJobs.get(thumbEl);
+    if (localJob) {
+      if (localJob.observer) {
+        localJob.observer.disconnect();
+      }
+      if (localJob.controller) {
+        localJob.controller.abort();
+      }
+      if (localJob.blobUrl) {
+        try {
+          URL.revokeObjectURL(localJob.blobUrl);
+        } catch (_error) {
+          // La URL blob ya no estaba disponible.
+        }
+      }
+      localThumbnailJobs.delete(thumbEl);
     }
     const state = thumbnailLoadState.get(thumbEl);
     if (state) {
@@ -4369,6 +4387,7 @@
       if (!isValidThumbnailDataUri(trimmedUri)) {
         thumbnailLoadState.delete(thumbEl);
         thumbEl.dataset.thumbState = "failed";
+        scheduleLocalThumbnailLoad(thumbEl);
         return;
       }
       const container = thumbEl.parentElement;
@@ -4396,6 +4415,7 @@
           releaseThumbnail(thumbEl);
           thumbEl.dataset.thumbUrl = url;
           thumbEl.dataset.thumbState = "failed";
+          scheduleLocalThumbnailLoad(thumbEl);
         },
         { once: true, signal: controller.signal }
       );
@@ -4405,8 +4425,111 @@
       if (thumbnailLoadState.get(thumbEl)?.controller === controller) {
         thumbnailLoadState.delete(thumbEl);
         thumbEl.dataset.thumbState = "failed";
+        scheduleLocalThumbnailLoad(thumbEl);
       }
     }
+  }
+
+  function localThumbnailDataUriToBlob(dataUri) {
+    const match = /^data:(image\/[a-z0-9.+-]+);base64,(.+)$/i.exec(String(dataUri || "").trim());
+    if (!match) {
+      return null;
+    }
+    try {
+      const binary = window.atob(match[2]);
+      const bytes = new Uint8Array(binary.length);
+      for (let index = 0; index < binary.length; index += 1) {
+        bytes[index] = binary.charCodeAt(index);
+      }
+      return new Blob([bytes], { type: match[1] });
+    } catch (_error) {
+      return null;
+    }
+  }
+
+  async function loadLocalThumbnail(thumbEl, job) {
+    if (localThumbnailJobs.get(thumbEl) !== job || job.loading || job.loaded) {
+      return;
+    }
+    job.loading = true;
+    const controller = new AbortController();
+    job.controller = controller;
+    try {
+      const dataUri = await invoke("get_local_task_thumbnail", { taskId: job.taskId });
+      if (localThumbnailJobs.get(thumbEl) !== job || controller.signal.aborted) {
+        return;
+      }
+      if (!isValidThumbnailDataUri(dataUri)) {
+        job.loading = false;
+        thumbEl.dataset.thumbState = "failed";
+        return;
+      }
+      let source = dataUri.trim();
+      const blob = localThumbnailDataUriToBlob(source);
+      if (blob) {
+        try {
+          const blobUrl = URL.createObjectURL(blob);
+          job.blobUrl = blobUrl;
+          source = blobUrl;
+        } catch (_error) {
+          job.blobUrl = null;
+        }
+      }
+      const container = thumbEl.parentElement;
+      thumbEl.dataset.thumbState = "loaded";
+      thumbEl.hidden = false;
+      thumbEl.classList.add("is-loaded");
+      if (container) {
+        container.classList.add("has-thumb");
+      }
+      thumbEl.src = source;
+      job.loaded = true;
+      job.loading = false;
+    } catch (_error) {
+      if (localThumbnailJobs.get(thumbEl) === job) {
+        job.loading = false;
+        thumbEl.dataset.thumbState = "failed";
+      }
+    }
+  }
+
+  function scheduleLocalThumbnailLoad(thumbEl) {
+    if (!thumbEl || !thumbEl.dataset || !thumbEl.dataset.localTaskId) {
+      return;
+    }
+    const existing = localThumbnailJobs.get(thumbEl);
+    if (existing && (existing.observer || existing.loading || existing.loaded)) {
+      return;
+    }
+    const taskId = thumbEl.dataset.localTaskId;
+    const job = {
+      taskId,
+      observer: null,
+      controller: null,
+      blobUrl: null,
+      loading: false,
+      loaded: false,
+    };
+    localThumbnailJobs.set(thumbEl, job);
+    if (typeof window.IntersectionObserver === "function") {
+      const target = thumbEl.parentElement || thumbEl;
+      const observer = new window.IntersectionObserver(
+        (entries) => {
+          if (entries.some((entry) => entry.isIntersecting || entry.intersectionRatio > 0)) {
+            observer.disconnect();
+            job.observer = null;
+            if (localThumbnailJobs.get(thumbEl) === job) {
+              void loadLocalThumbnail(thumbEl, job);
+            }
+          }
+        },
+        { root: null, rootMargin: "80px" }
+      );
+      job.observer = observer;
+      observer.observe(target);
+      return;
+    }
+    void loadLocalThumbnail(thumbEl, job);
   }
 
   function applyThumbnail(thumbEl, rawUrl) {
@@ -4421,6 +4544,7 @@
       if (thumbEl.dataset.thumbUrl || thumbEl.getAttribute("src")) {
         releaseThumbnail(thumbEl);
       }
+      scheduleLocalThumbnailLoad(thumbEl);
       return;
     }
     if (
@@ -6404,8 +6528,22 @@
     fallback.setAttribute("aria-hidden", "true");
     wrapper.appendChild(image);
     wrapper.appendChild(fallback);
-    if (coverTask && coverTask.thumbnail_url) {
+    const isLocalImageTask = Boolean(coverTask) && classifyTaskMediaType(coverTask) === "image";
+    if (isLocalImageTask) {
+      image.dataset.localTaskId = coverTask.id;
+    }
+    const hasRemoteThumbnail =
+      Boolean(coverTask) &&
+      typeof coverTask.thumbnail_url === "string" &&
+      /^https:\/\//i.test(coverTask.thumbnail_url.trim());
+    if (hasRemoteThumbnail) {
       applyThumbnail(image, coverTask.thumbnail_url);
+    } else if (isLocalImageTask) {
+      Promise.resolve().then(() => {
+        if (image.isConnected) {
+          scheduleLocalThumbnailLoad(image);
+        }
+      });
     }
     return wrapper;
   }
