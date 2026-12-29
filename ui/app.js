@@ -156,6 +156,10 @@
     downloadsSortKey: "manual",
     downloadsSortDirection: "asc",
     dragState: null,
+    extractionStatus: new Map(),
+    extractPasswordTaskId: null,
+    archivePasswordsBusy: false,
+    extractionActionBusy: new Set(),
     runtimeLimitsBusy: false,
     runtimeLimitsPending: false,
     groupActionBusy: new Set(),
@@ -171,6 +175,11 @@
       maxConcurrentDownloads: 2,
       maxConnectionsPerDownload: 4,
       speedLimitKbps: 0,
+      autoExtract: false,
+      deleteAfterExtract: false,
+      createExtractSubfolder: true,
+      maxExtractSizeGb: 16,
+      archivePasswordsCount: 0,
       organizeByPlatform: true,
       minimizeToTray: true,
       clipboardMonitor: false,
@@ -373,6 +382,20 @@
       "pref-embed-metadata",
       "pref-embed-thumbnail",
       "config-ffmpeg-status",
+      "pref-auto-extract",
+      "pref-create-extract-subfolder",
+      "pref-delete-after-extract",
+      "pref-max-extract-size",
+      "pref-archive-password-input",
+      "add-archive-password-btn",
+      "clear-archive-passwords-btn",
+      "archive-passwords-count",
+      "extract-password-modal",
+      "extract-password-close",
+      "extract-password-file",
+      "extract-password-input",
+      "extract-password-cancel",
+      "extract-password-confirm",
       "pref-organize",
       "pref-minimize-tray",
       "pref-notifications",
@@ -600,6 +623,9 @@
     });
     await listen("config-updated", (event) => {
       routeBackendEvent({ type: "config-updated", payload: event ? event.payload : null });
+    });
+    await listen("extraction-progress", (event) => {
+      routeBackendEvent({ type: "extraction-progress", payload: event ? event.payload : null });
     });
     await listen("queue-control-updated", (event) => {
       routeBackendEvent({ type: "queue-control-updated", payload: event ? event.payload : null });
@@ -963,6 +989,10 @@
       applyPublicConfigUpdate(event.payload);
       return;
     }
+    if (event.type === "extraction-progress") {
+      handleExtractionProgressEvent(event.payload);
+      return;
+    }
     if (event.type === "queue-control-updated") {
       state.control = normalizeControl(event.payload);
       syncQueueView();
@@ -1022,6 +1052,9 @@
     state.accountsXCookiesError = false;
     state.taskSpeeds.clear();
     state.selectedTaskIds.clear();
+    state.extractionStatus.clear();
+    state.extractPasswordTaskId = null;
+    state.extractionActionBusy.clear();
     state.pendingLogEntries = [];
     state.downloadsPage = 0;
     state.linkGrabberPage = 0;
@@ -1052,6 +1085,14 @@
       : 4;
     const speedRaw = Number(source.speedLimitKbps);
     const speedLimit = Number.isFinite(speedRaw) && speedRaw > 0 ? Math.round(speedRaw) : 0;
+    const maxExtractRaw = Number(source.maxExtractSizeGb);
+    const maxExtractSizeGb = Number.isFinite(maxExtractRaw)
+      ? Math.max(1, Math.min(256, Math.round(maxExtractRaw)))
+      : 16;
+    const archivePasswordsRaw = Number(source.archivePasswordsCount);
+    const archivePasswordsCount = Number.isFinite(archivePasswordsRaw) && archivePasswordsRaw > 0
+      ? Math.round(archivePasswordsRaw)
+      : 0;
     const browserRaw =
       typeof source.youtubeCookiesBrowser === "string"
         ? source.youtubeCookiesBrowser.trim().toLowerCase()
@@ -1079,6 +1120,11 @@
       maxConcurrentDownloads: concurrency,
       maxConnectionsPerDownload: connections,
       speedLimitKbps: speedLimit,
+      autoExtract: Boolean(source.autoExtract),
+      deleteAfterExtract: Boolean(source.deleteAfterExtract),
+      createExtractSubfolder: source.createExtractSubfolder !== false,
+      maxExtractSizeGb,
+      archivePasswordsCount,
       organizeByPlatform: source.organizeByPlatform !== false,
       minimizeToTray: source.minimizeToTray !== false,
       clipboardMonitor: Boolean(source.clipboardMonitor),
@@ -1119,6 +1165,10 @@
       els.prefMaxConcurrent,
       els.prefMaxConnections,
       els.prefSpeedLimit,
+      els.prefAutoExtract,
+      els.prefCreateExtractSubfolder,
+      els.prefDeleteAfterExtract,
+      els.prefMaxExtractSize,
       els.prefYoutubeQuality,
       els.prefAudioFormat,
       els.prefAudioQuality,
@@ -1305,6 +1355,44 @@
     }
     if (els.deleteConfirmBtn) {
       els.deleteConfirmBtn.addEventListener("click", handleConfirmDelete);
+    }
+    if (els.addArchivePasswordBtn) {
+      els.addArchivePasswordBtn.addEventListener("click", handleAddArchivePassword);
+    }
+    if (els.clearArchivePasswordsBtn) {
+      els.clearArchivePasswordsBtn.addEventListener("click", handleClearArchivePasswords);
+    }
+    if (els.prefArchivePasswordInput) {
+      els.prefArchivePasswordInput.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          void handleAddArchivePassword();
+        }
+      });
+    }
+    if (els.extractPasswordModal) {
+      els.extractPasswordModal.addEventListener("click", (event) => {
+        if (event.target === els.extractPasswordModal) {
+          closeExtractPasswordModal();
+        }
+      });
+    }
+    if (els.extractPasswordClose) {
+      els.extractPasswordClose.addEventListener("click", closeExtractPasswordModal);
+    }
+    if (els.extractPasswordCancel) {
+      els.extractPasswordCancel.addEventListener("click", closeExtractPasswordModal);
+    }
+    if (els.extractPasswordConfirm) {
+      els.extractPasswordConfirm.addEventListener("click", handleExtractPasswordConfirm);
+    }
+    if (els.extractPasswordInput) {
+      els.extractPasswordInput.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          void handleExtractPasswordConfirm();
+        }
+      });
     }
 
     els.clearLogBtn.addEventListener("click", handleClearLog);
@@ -1603,7 +1691,10 @@
   }
 
   function isModalOpen() {
-    return Boolean(els.newDownloadModal) && !els.newDownloadModal.hidden;
+    return (
+      (Boolean(els.newDownloadModal) && !els.newDownloadModal.hidden) ||
+      isExtractPasswordModalOpen()
+    );
   }
 
   function openNewDownloadModal() {
@@ -2107,6 +2198,11 @@
       if (els.deleteModal && !els.deleteModal.hidden) {
         event.preventDefault();
         closeDeleteModal();
+        return;
+      }
+      if (isExtractPasswordModalOpen()) {
+        event.preventDefault();
+        closeExtractPasswordModal();
         return;
       }
       if (state.searchOpen) {
@@ -3167,10 +3263,24 @@
     const audioFormat = AUDIO_FORMATS.includes(audioFormatRaw) ? audioFormatRaw : "mp3";
     const audioQualityRaw = els.prefAudioQuality ? els.prefAudioQuality.value : "best";
     const audioQuality = AUDIO_QUALITIES.includes(audioQualityRaw) ? audioQualityRaw : "best";
+    const maxExtractRaw = els.prefMaxExtractSize
+      ? Number.parseInt(els.prefMaxExtractSize.value, 10)
+      : 16;
+    const maxExtractSizeGb = Number.isFinite(maxExtractRaw)
+      ? Math.max(1, Math.min(256, maxExtractRaw))
+      : 16;
     return {
       maxConcurrentDownloads,
       maxConnectionsPerDownload,
       speedLimitKbps,
+      autoExtract: Boolean(els.prefAutoExtract && els.prefAutoExtract.checked),
+      deleteAfterExtract: Boolean(
+        els.prefDeleteAfterExtract && els.prefDeleteAfterExtract.checked
+      ),
+      createExtractSubfolder: Boolean(
+        els.prefCreateExtractSubfolder && els.prefCreateExtractSubfolder.checked
+      ),
+      maxExtractSizeGb,
       organizeByPlatform: Boolean(els.prefOrganize.checked),
       minimizeToTray: Boolean(els.prefMinimizeTray.checked),
       notificationsEnabled: Boolean(els.prefNotifications.checked),
@@ -3196,6 +3306,10 @@
       prefs.maxConcurrentDownloads !== state.config.maxConcurrentDownloads ||
       prefs.maxConnectionsPerDownload !== state.config.maxConnectionsPerDownload ||
       prefs.speedLimitKbps !== state.config.speedLimitKbps ||
+      prefs.autoExtract !== Boolean(state.config.autoExtract) ||
+      prefs.deleteAfterExtract !== Boolean(state.config.deleteAfterExtract) ||
+      prefs.createExtractSubfolder !== (state.config.createExtractSubfolder !== false) ||
+      prefs.maxExtractSizeGb !== (state.config.maxExtractSizeGb || 16) ||
       prefs.organizeByPlatform !== Boolean(state.config.organizeByPlatform) ||
       prefs.minimizeToTray !== Boolean(state.config.minimizeToTray) ||
       prefs.notificationsEnabled !== Boolean(state.config.notificationsEnabled) ||
@@ -3374,6 +3488,10 @@
         maxConcurrentDownloads: prefs.maxConcurrentDownloads,
         maxConnectionsPerDownload: prefs.maxConnectionsPerDownload,
         speedLimitKbps: prefs.speedLimitKbps,
+        autoExtract: prefs.autoExtract,
+        deleteAfterExtract: prefs.deleteAfterExtract,
+        createExtractSubfolder: prefs.createExtractSubfolder,
+        maxExtractSizeGb: prefs.maxExtractSizeGb,
         organizeByPlatform: prefs.organizeByPlatform,
         minimizeToTray: prefs.minimizeToTray,
         clipboardMonitor: prefs.clipboardMonitor,
@@ -4313,6 +4431,7 @@
     updateXLoginUi();
     updateAccountsUi();
     updateFfmpegUi();
+    updateArchivePasswordsUi();
     updateModalContext();
     updateNavConfigIndicator();
   }
@@ -4719,6 +4838,18 @@
       els.prefMaxConnections.value = String(state.config.maxConnectionsPerDownload || 4);
     }
     els.prefSpeedLimit.value = String(state.config.speedLimitKbps || 0);
+    if (els.prefAutoExtract) {
+      els.prefAutoExtract.checked = Boolean(state.config.autoExtract);
+    }
+    if (els.prefCreateExtractSubfolder) {
+      els.prefCreateExtractSubfolder.checked = state.config.createExtractSubfolder !== false;
+    }
+    if (els.prefDeleteAfterExtract) {
+      els.prefDeleteAfterExtract.checked = Boolean(state.config.deleteAfterExtract);
+    }
+    if (els.prefMaxExtractSize) {
+      els.prefMaxExtractSize.value = String(state.config.maxExtractSizeGb || 16);
+    }
     els.prefYoutubeQuality.value = state.config.defaultYoutubeQuality || "best";
     if (els.prefAudioFormat) {
       els.prefAudioFormat.value = state.config.audioFormat || "mp3";
@@ -4763,6 +4894,7 @@
     }
     updateAudioOptionsRow();
     syncRuntimeLimitControls();
+    updateArchivePasswordsUi();
   }
 
   async function applyLanguageSetting(setting, persistRemote) {
@@ -4816,6 +4948,8 @@
     updateAboutUi();
     syncDownloadsSortControls();
     syncRuntimeLimitControls();
+    updateArchivePasswordsUi();
+    refreshExtractionUi();
     updateAddButton();
     updateLinkGrabberUi();
     updateModalContext();
@@ -4900,6 +5034,452 @@
     updateConfigControls();
     if (isModalOpen()) {
       updateModalContext();
+    }
+  }
+
+  /* ---------------------------------------------------------------------
+     Issue #6: extracción automática y gestor de contraseñas
+     --------------------------------------------------------------------- */
+
+  function updateArchivePasswordsUi() {
+    const count = Number(state.config.archivePasswordsCount) || 0;
+    if (els.archivePasswordsCount) {
+      setText(els.archivePasswordsCount, t("settings.archivePasswordsCount", { count }));
+    }
+    if (els.addArchivePasswordBtn) {
+      els.addArchivePasswordBtn.disabled = state.archivePasswordsBusy;
+    }
+    if (els.clearArchivePasswordsBtn) {
+      els.clearArchivePasswordsBtn.disabled = state.archivePasswordsBusy || count === 0;
+    }
+  }
+
+  async function handleAddArchivePassword() {
+    if (state.archivePasswordsBusy) {
+      return;
+    }
+    const input = els.prefArchivePasswordInput;
+    const password = input ? input.value : "";
+    if (!password) {
+      showToast(t("settings.archivePasswordRequired"), "info");
+      if (input) {
+        input.focus();
+      }
+      return;
+    }
+    state.archivePasswordsBusy = true;
+    updateArchivePasswordsUi();
+    try {
+      const result = await invoke("add_archive_password", { password });
+      if (result && typeof result === "object") {
+        state.config = normalizeConfig(result);
+      } else {
+        state.config = {
+          ...state.config,
+          archivePasswordsCount: (Number(state.config.archivePasswordsCount) || 0) + 1,
+        };
+      }
+      if (input) {
+        input.value = "";
+      }
+      syncPreferencesInputs();
+      showToast(t("settings.archivePasswordSaved"), "success");
+    } catch (error) {
+      showToast(normalizeError(error), "error");
+    } finally {
+      state.archivePasswordsBusy = false;
+      syncPreferencesInputs();
+      updateConfigUi();
+      updateConfigControls();
+    }
+  }
+
+  async function handleClearArchivePasswords() {
+    if (state.archivePasswordsBusy || (Number(state.config.archivePasswordsCount) || 0) === 0) {
+      return;
+    }
+    state.archivePasswordsBusy = true;
+    updateArchivePasswordsUi();
+    try {
+      const result = await invoke("clear_archive_passwords");
+      if (result && typeof result === "object") {
+        state.config = normalizeConfig(result);
+      } else {
+        state.config = { ...state.config, archivePasswordsCount: 0 };
+      }
+      if (els.prefArchivePasswordInput) {
+        els.prefArchivePasswordInput.value = "";
+      }
+      syncPreferencesInputs();
+      showToast(t("settings.archivePasswordsCleared"), "success");
+    } catch (error) {
+      showToast(normalizeError(error), "error");
+    } finally {
+      state.archivePasswordsBusy = false;
+      syncPreferencesInputs();
+      updateConfigUi();
+      updateConfigControls();
+    }
+  }
+
+  function isExtractPasswordModalOpen() {
+    return Boolean(els.extractPasswordModal) && !els.extractPasswordModal.hidden;
+  }
+
+  function openExtractPasswordModal(taskId, fileName) {
+    if (!els.extractPasswordModal || !taskId) {
+      return;
+    }
+    state.extractPasswordTaskId = taskId;
+    const task = state.taskIndex.get(taskId);
+    const displayName =
+      fileName || (task && typeof task.file_name === "string" ? task.file_name : "");
+    setText(
+      els.extractPasswordFile,
+      t("downloads.extractPasswordFile", { name: displayName || "—" })
+    );
+    if (els.extractPasswordInput) {
+      els.extractPasswordInput.value = "";
+    }
+    els.extractPasswordModal.hidden = false;
+    window.requestAnimationFrame(() => {
+      if (els.extractPasswordInput) {
+        els.extractPasswordInput.focus();
+        els.extractPasswordInput.select();
+      }
+    });
+  }
+
+  function closeExtractPasswordModal() {
+    if (!els.extractPasswordModal) {
+      return;
+    }
+    els.extractPasswordModal.hidden = true;
+    state.extractPasswordTaskId = null;
+    if (els.extractPasswordInput) {
+      els.extractPasswordInput.value = "";
+    }
+  }
+
+  function extractionStatusEntry(status) {
+    if (!status || typeof status !== "object") {
+      return null;
+    }
+    const stateKey = String(status.state || "").trim().toLowerCase();
+    if (stateKey === "extracting") {
+      const percent = Math.max(0, Math.min(100, Math.round(Number(status.percent) || 0)));
+      return { state: "extracting", percent, outputDir: "", message: "" };
+    }
+    if (stateKey === "needs_password") {
+      return { state: "needs_password", percent: 0, outputDir: "", message: "" };
+    }
+    if (stateKey === "extracted") {
+      return {
+        state: "extracted",
+        percent: 100,
+        outputDir: String(status.output_dir || status.outputDir || ""),
+        message: "",
+      };
+    }
+    if (stateKey === "error") {
+      return {
+        state: "error",
+        percent: 0,
+        outputDir: "",
+        message: String(status.message || ""),
+      };
+    }
+    return null;
+  }
+
+  function applyExtractionStatus(taskId, fileName, status) {
+    const entry = extractionStatusEntry(status);
+    if (!entry || !taskId) {
+      return;
+    }
+    const task = state.taskIndex.get(taskId);
+    entry.fileName =
+      fileName || (task && typeof task.file_name === "string" ? task.file_name : "");
+    state.extractionStatus.set(taskId, entry);
+    refreshExtractionUi();
+  }
+
+  function handleExtractionProgressEvent(payload) {
+    if (!payload || typeof payload !== "object") {
+      return;
+    }
+    const taskId = String(payload.task_id || payload.taskId || "").trim();
+    if (!taskId) {
+      return;
+    }
+    const fileName = String(payload.file_name || payload.fileName || "");
+    applyExtractionStatus(taskId, fileName, payload.status);
+    const entry = state.extractionStatus.get(taskId);
+    if (entry && entry.state === "needs_password" && !isExtractPasswordModalOpen()) {
+      openExtractPasswordModal(taskId, fileName);
+    }
+  }
+
+  function isArchiveFileName(name) {
+    const lower = String(name || "")
+      .trim()
+      .toLowerCase();
+    if (!lower) {
+      return false;
+    }
+    if (lower.endsWith(".zip") || lower.endsWith(".rar") || lower.endsWith(".7z")) {
+      return true;
+    }
+    if (/\.(zip|7z)\.\d{3,}$/.test(lower)) {
+      return true;
+    }
+    if (/\.part\d+\.rar$/.test(lower)) {
+      return true;
+    }
+    if (/\.r\d{2,}$/.test(lower)) {
+      return true;
+    }
+    if (/\.z\d{2,}$/.test(lower)) {
+      return true;
+    }
+    return false;
+  }
+
+  function isArchiveTask(task) {
+    if (!task) {
+      return false;
+    }
+    return isArchiveFileName(task.file_name) || isArchiveFileName(task.dest_path);
+  }
+
+  function taskExtractionBadgeInfo(task) {
+    if (!task) {
+      return null;
+    }
+    const entry = state.extractionStatus.get(task.id);
+    if (!entry) {
+      return null;
+    }
+    if (entry.state === "extracting") {
+      return {
+        text: t("downloads.extractionExtracting", { percent: entry.percent }),
+        className: "is-extracting",
+        title: t("downloads.extractionExtracting", { percent: entry.percent }),
+      };
+    }
+    if (entry.state === "needs_password") {
+      return {
+        text: t("downloads.extractionNeedsPassword"),
+        className: "is-needs-password",
+        title: t("downloads.extractNeedsPassword"),
+      };
+    }
+    if (entry.state === "extracted") {
+      return {
+        text: t("downloads.extractionExtracted"),
+        className: "is-extracted",
+        title: entry.outputDir || "",
+      };
+    }
+    if (entry.state === "error") {
+      return {
+        text: t("downloads.extractionError"),
+        className: "is-error",
+        title: entry.message || t("downloads.extractionError"),
+      };
+    }
+    return null;
+  }
+
+  function groupExtractionBadgeInfo(group) {
+    if (!group || !Array.isArray(group.tasks)) {
+      return null;
+    }
+    const entries = group.tasks
+      .map((task) => state.extractionStatus.get(task.id))
+      .filter(Boolean);
+    if (entries.length === 0) {
+      return null;
+    }
+    const extracting = entries
+      .filter((entry) => entry.state === "extracting")
+      .sort((left, right) => right.percent - left.percent)[0];
+    if (extracting) {
+      return {
+        text: t("downloads.extractionExtracting", { percent: extracting.percent }),
+        className: "is-extracting",
+        title: "",
+      };
+    }
+    if (entries.some((entry) => entry.state === "needs_password")) {
+      return {
+        text: t("downloads.extractionNeedsPassword"),
+        className: "is-needs-password",
+        title: t("downloads.extractNeedsPassword"),
+      };
+    }
+    const errorEntry = entries.find((entry) => entry.state === "error");
+    if (errorEntry) {
+      return {
+        text: t("downloads.extractionError"),
+        className: "is-error",
+        title: errorEntry.message || "",
+      };
+    }
+    const extracted = entries.find((entry) => entry.state === "extracted");
+    if (extracted) {
+      return {
+        text: t("downloads.extractionExtracted"),
+        className: "is-extracted",
+        title: extracted.outputDir || "",
+      };
+    }
+    return null;
+  }
+
+  function applyTaskExtractionUi(task) {
+    if (!task) {
+      return;
+    }
+    const refs = state.taskElements.get(task.id);
+    if (!refs) {
+      return;
+    }
+    if (refs.extractionBadge) {
+      const info = taskExtractionBadgeInfo(task);
+      if (!info) {
+        setHidden(refs.extractionBadge, true);
+        setText(refs.extractionBadge, "");
+        refs.extractionBadge.className = "extraction-badge task-extraction-badge";
+        removeAttr(refs.extractionBadge, "title");
+      } else {
+        refs.extractionBadge.className =
+          "extraction-badge task-extraction-badge " + info.className;
+        setText(refs.extractionBadge, info.text);
+        if (info.title) {
+          setAttr(refs.extractionBadge, "title", info.title);
+        } else {
+          removeAttr(refs.extractionBadge, "title");
+        }
+        setHidden(refs.extractionBadge, false);
+      }
+    }
+    if (refs.extractBtn) {
+      const completed = statusInfo(task.status).key === "completed";
+      const show = completed && isArchiveTask(task);
+      setHidden(refs.extractBtn, !show);
+      if (show) {
+        const entry = state.extractionStatus.get(task.id);
+        refs.extractBtn.disabled =
+          state.extractionActionBusy.has(task.id) ||
+          (entry && entry.state === "extracting");
+        setAttr(refs.extractBtn, "title", t("downloads.extractNowTitle"));
+        setAttr(refs.extractBtn, "aria-label", t("downloads.extractNowAria"));
+      } else {
+        refs.extractBtn.disabled = false;
+      }
+    }
+  }
+
+  function refreshExtractionUi() {
+    for (const taskId of state.taskElements.keys()) {
+      const task = state.taskIndex.get(taskId);
+      if (task) {
+        applyTaskExtractionUi(task);
+      }
+    }
+    for (const groupId of state.groupElements.keys()) {
+      updateGroupCard(groupId);
+    }
+  }
+
+  function handleExtractCommandResult(taskId, fileName, result) {
+    const entry = extractionStatusEntry(result);
+    if (!entry) {
+      return;
+    }
+    applyExtractionStatus(taskId, fileName, result);
+    if (entry.state === "needs_password") {
+      openExtractPasswordModal(taskId, fileName);
+    } else if (entry.state === "extracted") {
+      if (state.extractPasswordTaskId === taskId) {
+        closeExtractPasswordModal();
+      }
+      showToast(t("downloads.extractCompleted"), "success");
+    } else if (entry.state === "error") {
+      showToast(entry.message || t("downloads.extractionError"), "error");
+    }
+  }
+
+  async function handleExtractTaskNow(taskId) {
+    if (!taskId || state.extractionActionBusy.has(taskId)) {
+      return;
+    }
+    const task = state.taskIndex.get(taskId);
+    const fileName = task && typeof task.file_name === "string" ? task.file_name : "";
+    state.extractionActionBusy.add(taskId);
+    applyExtractionStatus(taskId, fileName, { state: "extracting", percent: 0 });
+    try {
+      const result = await invoke("extract_archive_now", { taskId, password: null });
+      handleExtractCommandResult(taskId, fileName, result);
+    } catch (error) {
+      const message = normalizeError(error);
+      showToast(message, "error");
+    } finally {
+      state.extractionActionBusy.delete(taskId);
+      refreshExtractionUi();
+    }
+  }
+
+  async function handleExtractPasswordConfirm() {
+    if (!state.extractPasswordTaskId) {
+      return;
+    }
+    const taskId = state.extractPasswordTaskId;
+    const task = state.taskIndex.get(taskId);
+    const fileName =
+      (task && typeof task.file_name === "string" && task.file_name) ||
+      (state.extractionStatus.get(taskId) || {}).fileName ||
+      "";
+    const input = els.extractPasswordInput;
+    const password = input ? input.value : "";
+    if (!password) {
+      showToast(t("settings.archivePasswordRequired"), "info");
+      if (input) {
+        input.focus();
+      }
+      return;
+    }
+    if (els.extractPasswordConfirm) {
+      els.extractPasswordConfirm.disabled = true;
+    }
+    state.extractionActionBusy.add(taskId);
+    try {
+      const result = await invoke("retry_extract_with_password", { taskId, password });
+      const entry = extractionStatusEntry(result);
+      if (entry) {
+        applyExtractionStatus(taskId, fileName, result);
+      }
+      if (entry && entry.state === "extracted") {
+        closeExtractPasswordModal();
+        showToast(t("downloads.extractCompleted"), "success");
+      } else if (entry && entry.state === "needs_password") {
+        showToast(t("downloads.extractNeedsPassword"), "info");
+        if (input) {
+          input.value = "";
+          input.focus();
+        }
+      } else if (entry && entry.state === "error") {
+        showToast(entry.message || t("downloads.extractionError"), "error");
+      }
+    } catch (error) {
+      showToast(normalizeError(error), "error");
+    } finally {
+      state.extractionActionBusy.delete(taskId);
+      if (els.extractPasswordConfirm) {
+        els.extractPasswordConfirm.disabled = false;
+      }
+      refreshExtractionUi();
     }
   }
 
@@ -5415,6 +5995,10 @@
       els.prefMaxConcurrent,
       els.prefMaxConnections,
       els.prefSpeedLimit,
+      els.prefAutoExtract,
+      els.prefCreateExtractSubfolder,
+      els.prefDeleteAfterExtract,
+      els.prefMaxExtractSize,
       els.prefYoutubeQuality,
       els.prefAudioFormat,
       els.prefAudioQuality,
@@ -5672,6 +6256,11 @@
         state.selectedTaskIds.delete(taskId);
       }
     }
+    for (const taskId of Array.from(state.extractionStatus.keys())) {
+      if (!taskIndex.has(taskId)) {
+        state.extractionStatus.delete(taskId);
+      }
+    }
 
     for (const gid of Array.from(state.groupCollapsed.keys())) {
       if (!groupIndex.has(gid)) {
@@ -5848,6 +6437,7 @@
       resumeBtn: hit('[data-group-action="resume"]'),
       cancelBtn: hit('[data-group-action="cancel"]'),
       topBtn: hit('[data-group-action="top"]'),
+      extractionBadge: hit(".group-extraction-badge"),
     };
     const gid = group.id;
     refs.openBtn.addEventListener("click", () => {
@@ -6028,6 +6618,8 @@
       openBtn: hit(".task-open-btn"),
       removeBtn: hit(".task-remove-btn"),
       topBtn: hit(".task-top-btn"),
+      extractBtn: hit(".task-extract-btn"),
+      extractionBadge: hit(".task-extraction-badge"),
       prioritySelect: hit(".task-priority-select"),
       dragHandle: hit(".task-drag-handle"),
     };
@@ -6070,6 +6662,12 @@
       refs.topBtn.addEventListener("click", (event) => {
         event.stopPropagation();
         void handleMoveToTop({ ids: [task.id] });
+      });
+    }
+    if (refs.extractBtn) {
+      refs.extractBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        void handleExtractTaskNow(task.id);
       });
     }
     setupDragAndDrop(
@@ -6294,6 +6892,7 @@
     }
     setClass(refs.root, "is-selected", selected);
 
+    applyTaskExtractionUi(task);
     state.taskSignatures.set(task.id, taskVisualSignature(task));
     state.taskStatusKeys.set(task.id, info.key);
   }
@@ -6308,6 +6907,10 @@
     const removing = state.removingGroups.has(groupId);
     const groupPriority = group.tasks.length > 0 ? taskPriority(group.tasks[0]) : "normal";
     const actionBusy = state.groupActionBusy.has(groupId);
+    const extractionInfo = groupExtractionBadgeInfo(group);
+    const extractionKey = extractionInfo
+      ? extractionInfo.className + ":" + extractionInfo.text + ":" + extractionInfo.title
+      : "";
     const signature = [
       group.provider,
       group.title,
@@ -6321,6 +6924,7 @@
       removing ? "1" : "0",
       groupPriority,
       actionBusy ? "1" : "0",
+      extractionKey,
       activeLocale(),
     ].join("|");
     if (state.groupSignatures.get(groupId) === signature) {
@@ -6401,6 +7005,24 @@
     }
     if (refs.topBtn) {
       refs.topBtn.disabled = actionBusy;
+    }
+    if (refs.extractionBadge) {
+      if (!extractionInfo) {
+        setHidden(refs.extractionBadge, true);
+        setText(refs.extractionBadge, "");
+        refs.extractionBadge.className = "extraction-badge group-extraction-badge";
+        removeAttr(refs.extractionBadge, "title");
+      } else {
+        refs.extractionBadge.className =
+          "extraction-badge group-extraction-badge " + extractionInfo.className;
+        setText(refs.extractionBadge, extractionInfo.text);
+        if (extractionInfo.title) {
+          setAttr(refs.extractionBadge, "title", extractionInfo.title);
+        } else {
+          removeAttr(refs.extractionBadge, "title");
+        }
+        setHidden(refs.extractionBadge, false);
+      }
     }
 
     state.groupSignatures.set(groupId, signature);
@@ -8069,6 +8691,8 @@
     updateConfigControls();
     syncDownloadsSortControls();
     syncRuntimeLimitControls();
+    updateArchivePasswordsUi();
+    refreshExtractionUi();
     updateAddButton();
     syncQueueView();
     updateLogMeta();

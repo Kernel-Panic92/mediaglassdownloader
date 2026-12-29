@@ -3259,6 +3259,9 @@ async fn finish_completed(
             notify_group_completed(app, &completion);
         }
     }
+    if marked_completed {
+        crate::on_download_completed_for_extraction(app, task).await;
+    }
 }
 
 async fn finish_failed(queue: &QueueManager, task: &DownloadTask, reason: &str, app: &AppHandle) {

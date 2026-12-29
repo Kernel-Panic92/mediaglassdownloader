@@ -18,6 +18,10 @@ pub const PIXIV_REFRESH_TOKEN_KEY: &str = "pixiv_refresh_token";
 pub const X_AUTH_TOKEN_KEY: &str = "x_auth_token";
 /// Clave de la cookie ct0 de X.
 pub const X_CT0_KEY: &str = "x_ct0";
+/// Clave de la lista JSON de contraseñas frecuentes de archivos comprimidos.
+pub const ARCHIVE_PASSWORDS_KEY: &str = "archive_passwords";
+const MAX_ARCHIVE_PASSWORDS: usize = 100;
+const MAX_ARCHIVE_PASSWORD_LEN: usize = 1024;
 
 /// Interfaz mínima de almacenamiento de secretos.
 ///
@@ -144,6 +148,62 @@ pub fn default_secret_store() -> Arc<dyn SecretStore> {
     Arc::new(WindowsCredentialStore::new())
 }
 
+/// Lee la lista de contraseñas frecuentes desde el vault (nunca desde config.json).
+pub fn load_archive_passwords(store: &dyn SecretStore) -> Result<Vec<String>, String> {
+    let Some(raw) = store.get(ARCHIVE_PASSWORDS_KEY)? else {
+        return Ok(Vec::new());
+    };
+    if raw.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let parsed: Vec<String> = serde_json::from_str(&raw).map_err(|error| {
+        format!(
+            "No se pudo leer la lista de contraseñas de archivos desde el almacén seguro: {error}"
+        )
+    })?;
+    Ok(parsed
+        .into_iter()
+        .filter(|password| !password.is_empty())
+        .collect())
+}
+
+/// Guarda o reemplaza la lista de contraseñas frecuentes serializada como JSON en el vault.
+pub fn save_archive_passwords(
+    store: &dyn SecretStore,
+    passwords: &[String],
+) -> Result<usize, String> {
+    let mut cleaned: Vec<String> = Vec::new();
+    for password in passwords {
+        if password.is_empty() {
+            continue;
+        }
+        if password.chars().count() > MAX_ARCHIVE_PASSWORD_LEN {
+            return Err("Una contraseña de archivo supera el largo máximo permitido.".to_string());
+        }
+        if !cleaned.iter().any(|existing| existing == password) {
+            cleaned.push(password.clone());
+        }
+    }
+    if cleaned.len() > MAX_ARCHIVE_PASSWORDS {
+        return Err(format!(
+            "Solo se pueden guardar hasta {MAX_ARCHIVE_PASSWORDS} contraseñas frecuentes."
+        ));
+    }
+    if cleaned.is_empty() {
+        clear_archive_passwords(store)?;
+        return Ok(0);
+    }
+    let json = serde_json::to_string(&cleaned)
+        .map_err(|error| format!("No se pudo serializar la lista de contraseñas: {error}"))?;
+    store.set(ARCHIVE_PASSWORDS_KEY, &json)?;
+    Ok(cleaned.len())
+}
+
+/// Elimina del vault todas las contraseñas frecuentes de archivos comprimidos.
+pub fn clear_archive_passwords(store: &dyn SecretStore) -> Result<(), String> {
+    store.delete(ARCHIVE_PASSWORDS_KEY)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,5 +245,36 @@ mod tests {
         assert_eq!(PIXIV_REFRESH_TOKEN_KEY, "pixiv_refresh_token");
         assert_eq!(X_AUTH_TOKEN_KEY, "x_auth_token");
         assert_eq!(X_CT0_KEY, "x_ct0");
+        assert_eq!(ARCHIVE_PASSWORDS_KEY, "archive_passwords");
+    }
+
+    #[test]
+    fn archive_passwords_are_stored_as_json_and_cleared() {
+        let store = MemorySecretStore::new();
+        assert!(load_archive_passwords(&store).unwrap().is_empty());
+        let saved = save_archive_passwords(
+            &store,
+            &[
+                "clave-1".to_string(),
+                "clave-2".to_string(),
+                "clave-1".to_string(),
+                "".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(saved, 2);
+        let raw = store.snapshot();
+        let json = raw.get(ARCHIVE_PASSWORDS_KEY).unwrap();
+        assert!(json.starts_with('['));
+        assert!(json.contains("clave-1"));
+        assert_eq!(
+            load_archive_passwords(&store).unwrap(),
+            vec!["clave-1".to_string(), "clave-2".to_string()]
+        );
+        assert_eq!(save_archive_passwords(&store, &[]).unwrap(), 0);
+        assert!(!store.contains_key(ARCHIVE_PASSWORDS_KEY));
+        save_archive_passwords(&store, &["otra".to_string()]).unwrap();
+        clear_archive_passwords(&store).unwrap();
+        assert!(!store.contains_key(ARCHIVE_PASSWORDS_KEY));
     }
 }

@@ -659,6 +659,46 @@
                   </div>
                 </section>
 
+                <section class="config-card glass config-card-extraction" aria-labelledby="config-extraction-title">
+                  <div class="config-card-head">
+                    <p class="eyebrow" data-i18n="settings.extractionEyebrow">Archivos comprimidos</p>
+                    <h3 id="config-extraction-title" data-i18n="settings.extractionTitle">Extracción automática</h3>
+                    <p class="config-card-sub" data-i18n="settings.extractionSub">Extrae ZIP, RAR, 7z y volúmenes multi-parte con validación de seguridad.</p>
+                  </div>
+                  <div class="config-fields">
+                    <div class="config-checks">
+                      <label class="pref-check" for="pref-auto-extract">
+                        <input id="pref-auto-extract" type="checkbox" />
+                        <span data-i18n="settings.autoExtract">Extracción automática al completar la descarga</span>
+                      </label>
+                      <label class="pref-check" for="pref-create-extract-subfolder">
+                        <input id="pref-create-extract-subfolder" type="checkbox" checked />
+                        <span data-i18n="settings.createExtractSubfolder">Crear subcarpeta con el nombre del archivo</span>
+                      </label>
+                      <label class="pref-check" for="pref-delete-after-extract">
+                        <input id="pref-delete-after-extract" type="checkbox" />
+                        <span data-i18n="settings.deleteAfterExtract">Eliminar partes tras extraer con éxito</span>
+                      </label>
+                    </div>
+                    <label class="pref-field" for="pref-max-extract-size">
+                      <span data-i18n="settings.maxExtractSize">Tamaño máximo extraído (GB, 1–256)</span>
+                      <input id="pref-max-extract-size" class="text-input" type="number" min="1" max="256" step="1" value="16" inputmode="numeric" />
+                    </label>
+                    <div class="archive-passwords-manager">
+                      <div class="archive-passwords-head">
+                        <span class="field-label" data-i18n="settings.archivePasswordsLabel">Contraseñas frecuentes</span>
+                        <span id="archive-passwords-count" class="archive-passwords-count" aria-live="polite"></span>
+                      </div>
+                      <div class="archive-passwords-row">
+                        <input id="pref-archive-password-input" class="text-input" type="password" autocomplete="new-password" spellcheck="false" data-i18n-placeholder="settings.archivePasswordPlaceholder" placeholder="Contraseña (se guarda en el Administrador de Credenciales)" data-i18n-aria="settings.archivePasswordAria" aria-label="Contraseña de archivo comprimido" />
+                        <button id="add-archive-password-btn" class="btn btn-glass btn-tiny" type="button" data-i18n="settings.archivePasswordAdd">Añadir</button>
+                        <button id="clear-archive-passwords-btn" class="btn btn-ghost btn-tiny" type="button" data-i18n="settings.archivePasswordsClear">Limpiar</button>
+                      </div>
+                      <p class="field-help" data-i18n="settings.archivePasswordsHelp">Se guardan cifradas en Windows Credential Manager y nunca se muestran de vuelta ni se escriben en config.json.</p>
+                    </div>
+                  </div>
+                </section>
+
                 <section class="config-card glass config-card-audio" aria-labelledby="config-audio-title">
                   <div class="config-card-head">
                     <p class="eyebrow" data-i18n="settings.audioEyebrow">Música</p>
@@ -1058,6 +1098,25 @@ https://www.gnu.org/licenses/gpl-3.0.html</pre>
       </div>
     </div>
 
+    <div id="extract-password-modal" class="modal-backdrop" hidden>
+      <div class="modal-dialog modal-dialog-compact glass" role="dialog" aria-modal="true" aria-labelledby="extract-password-title">
+        <div class="modal-head">
+          <div>
+            <p class="eyebrow" data-i18n="downloads.extractPasswordEyebrow">Archivo protegido</p>
+            <h3 id="extract-password-title" data-i18n="downloads.extractPasswordTitle">Contraseña requerida</h3>
+          </div>
+          <button id="extract-password-close" class="icon-btn" type="button" data-i18n-aria="common.close" aria-label="Cerrar" data-i18n-title="common.closeEsc" title="Cerrar (Esc)">×</button>
+        </div>
+        <p id="extract-password-file" class="delete-summary"></p>
+        <label class="field-label" for="extract-password-input" data-i18n="downloads.extractPasswordLabel">Contraseña del archivo</label>
+        <input id="extract-password-input" class="text-input" type="password" autocomplete="off" spellcheck="false" data-i18n-placeholder="downloads.extractPasswordPlaceholder" placeholder="Escribe la contraseña" />
+        <div class="delete-modal-actions">
+          <button id="extract-password-cancel" class="btn btn-glass" type="button" data-i18n="common.cancel">Cancelar</button>
+          <button id="extract-password-confirm" class="btn btn-primary" type="button" data-i18n="downloads.extractPasswordRetry">Reintentar extracción</button>
+        </div>
+      </div>
+    </div>
+
     <div id="new-download-modal" class="modal-backdrop" hidden>
       <div class="modal-dialog glass" role="dialog" aria-modal="true" aria-labelledby="new-download-title">
         <div class="modal-head">
@@ -1254,6 +1313,7 @@ https://www.gnu.org/licenses/gpl-3.0.html</pre>
             <h3 class="group-title"></h3>
             <p class="group-sub"></p>
           </div>
+          <span class="extraction-badge group-extraction-badge" hidden></span>
           <span class="group-file-count"></span>
           <div class="group-actions">
             <button class="btn btn-glass btn-group" type="button" data-group-action="open" data-i18n-title="downloads.groupOpenTitle" title="Abrir la carpeta del lote">
@@ -1347,6 +1407,7 @@ https://www.gnu.org/licenses/gpl-3.0.html</pre>
             <span class="task-bytes"></span>
             <span class="task-attempts" hidden></span>
             <span class="task-error" hidden></span>
+            <span class="extraction-badge task-extraction-badge" hidden></span>
           </div>
         </div>
         <div class="task-side">
@@ -1372,6 +1433,10 @@ https://www.gnu.org/licenses/gpl-3.0.html</pre>
             <button class="btn btn-ghost btn-tiny task-top-btn" type="button" data-i18n-title="downloads.moveToTopTitle" title="Mover esta tarea al inicio de la cola" data-i18n-aria="downloads.taskMoveTopAria" aria-label="Mover tarea al inicio">
               <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 19V5" /><path d="m6 11 6-6 6 6" /></svg>
               <span data-i18n="downloads.moveToTopShort">Al inicio</span>
+            </button>
+            <button class="btn btn-ghost btn-tiny task-extract-btn" type="button" hidden data-i18n-title="downloads.extractNowTitle" title="Extraer archivo comprimido" data-i18n-aria="downloads.extractNowAria" aria-label="Extraer archivo comprimido">
+              <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 7a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2Z" /><path d="M12 11v6" /><path d="m9.5 14 2.5 2.5 2.5-2.5" /></svg>
+              <span data-i18n="downloads.extractNow">Extraer</span>
             </button>
           <button class="btn btn-ghost btn-tiny task-remove-btn" type="button" data-i18n-aria="downloads.taskRemoveAria" aria-label="Eliminar tarea" data-i18n-title="downloads.taskRemoveTitle" title="Eliminar esta tarea de la cola">
             <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
