@@ -61,7 +61,7 @@ const MIN_SPEED_ELAPSED_SECS: f64 = 0.25;
 /// Umbral para usar ETA por bytes cuando solo queda un archivo grande.
 const LARGE_SINGLE_FILE_THRESHOLD_BYTES: u64 = 5 * 1024 * 1024;
 /// Límite absoluto de descargas simultáneas (AppConfig permite 1..=4).
-const MAX_CONCURRENT_DOWNLOADS: usize = 4;
+const MAX_CONCURRENT_DOWNLOADS: usize = 8;
 
 /// Preferencia global de notificaciones nativas (sincronizada desde AppConfig).
 static NOTIFICATIONS_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -632,7 +632,7 @@ enum BackoffOutcome {
 ///
 /// Respeta el estado reactivo de control: en Paused no reclama tareas nuevas y
 /// las activas se pausan entre chunks; en Stopped termina. Usa un Semaphore
-/// como límite absoluto (1..=4) y aplica la pausa de cortesía por host.
+/// como límite absoluto (1..=8) y aplica la pausa de cortesía por host.
 pub async fn run_download_worker(
     queue: Arc<QueueManager>,
     control: watch::Receiver<QueueControl>,
@@ -2147,6 +2147,8 @@ mod tests {
             youtube_quality: None,
 
             youtube_cookies_browser: None,
+            priority: crate::models::TaskPriority::Normal,
+            queue_order: 0,
         }
     }
 

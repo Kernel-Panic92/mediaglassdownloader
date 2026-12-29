@@ -560,6 +560,8 @@ mod tests {
             embed_thumbnail: true,
             youtube_quality: None,
             youtube_cookies_browser: None,
+            priority: crate::models::TaskPriority::Normal,
+            queue_order: 0,
         }
     }
 

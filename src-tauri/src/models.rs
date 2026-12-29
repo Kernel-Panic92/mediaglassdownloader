@@ -57,6 +57,7 @@ pub enum TaskStatus {
 
 impl TaskStatus {
     /// True para tareas que el motor puede retomar (en cola o pausadas).
+    #[allow(dead_code)]
     pub fn is_pending(&self) -> bool {
         matches!(self, Self::Queued | Self::Paused)
     }
@@ -84,6 +85,19 @@ pub enum PostProcess {
         frames: Vec<UgoiraFrame>,
         output_gif_path: String,
     },
+}
+
+/// Prioridad de una descarga dentro de la cola.
+///
+/// El orden de Variante es relevante: `Low < Normal < High`, de modo que
+/// ordenar por prioridad descendente coloca High antes que Normal y Low.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskPriority {
+    Low,
+    #[default]
+    Normal,
+    High,
 }
 
 /// Una descarga individual, serializable en queue.json y enviada al frontend.
@@ -153,6 +167,12 @@ pub struct DownloadTask {
     /// Navegador del que yt-dlp tomará cookies (edge, chrome, firefox, brave).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub youtube_cookies_browser: Option<String>,
+    /// Prioridad de la tarea en la cola (High > Normal > Low).
+    #[serde(default)]
+    pub priority: TaskPriority,
+    /// Orden manual dentro de la cola; 0 indica tarea legacy pendiente de normalizar.
+    #[serde(default)]
+    pub queue_order: u64,
 }
 
 /// Resultado individual de búsqueda integrada (YouTube / SoundCloud).
@@ -334,9 +354,12 @@ pub struct AppConfig {
     /// Cookie ct0 de X en memoria (nunca se escribe en config.json).
     #[serde(default, skip_serializing)]
     pub x_ct0: Option<String>,
-    /// Máximo de descargas simultáneas (1..=4).
+    /// Máximo de descargas simultáneas (1..=8).
     #[serde(default = "default_max_concurrent_downloads")]
     pub max_concurrent_downloads: u8,
+    /// Conexiones HTTP máximas por descarga (1..=16).
+    #[serde(default = "default_max_connections")]
+    pub max_connections_per_download: u8,
     /// Límite de velocidad en KB/s (None o 0 = ilimitado).
     #[serde(default)]
     pub speed_limit_kbps: Option<u64>,
@@ -498,6 +521,10 @@ fn default_max_concurrent_downloads() -> u8 {
     2
 }
 
+pub fn default_max_connections() -> u8 {
+    4
+}
+
 pub fn default_true() -> bool {
     true
 }
@@ -562,6 +589,7 @@ impl Default for AppConfig {
             x_auth_token: None,
             x_ct0: None,
             max_concurrent_downloads: default_max_concurrent_downloads(),
+            max_connections_per_download: default_max_connections(),
             speed_limit_kbps: None,
             organize_by_platform: true,
             minimize_to_tray: true,

@@ -42,6 +42,18 @@
   const GITHUB_ISSUES_URL = GITHUB_REPO_URL + "/issues";
   const GPL_LICENSE_URL = "https://www.gnu.org/licenses/gpl-3.0.html";
   const DOWNLOADS_FILTER_KEY = "mediaglass.downloads.filter";
+  const DOWNLOADS_SORT_KEY = "mediaglass.downloads.sort";
+  const DOWNLOADS_SORT_DIRECTION_KEY = "mediaglass.downloads.sortDirection";
+  const DOWNLOADS_SORT_OPTIONS = [
+    "manual",
+    "name",
+    "platform",
+    "media_type",
+    "size",
+    "status",
+    "created_at",
+  ];
+  const TASK_PRIORITIES = ["high", "normal", "low"];
   const THEME_STORAGE_KEY = "mediaglass.theme";
   const AUTO_UPDATE_CHECK_DELAY_MS = 5000;
   const AUTO_UPDATE_CHECK_INTERVAL_MS = 12 * 60 * 60 * 1000;
@@ -141,6 +153,14 @@
     uiSuspended: false,
     dashboardDirty: false,
     filter: "all",
+    downloadsSortKey: "manual",
+    downloadsSortDirection: "asc",
+    dragState: null,
+    runtimeLimitsBusy: false,
+    runtimeLimitsPending: false,
+    groupActionBusy: new Set(),
+    speedLimitUnit: "KB",
+    lastEnabledSpeedKbps: 1024,
     omnibarTarget: "grabber",
     activeView: "dashboard",
     recentLogs: [],
@@ -149,6 +169,7 @@
       hasPixivToken: false,
       hasXSession: false,
       maxConcurrentDownloads: 2,
+      maxConnectionsPerDownload: 4,
       speedLimitKbps: 0,
       organizeByPlatform: true,
       minimizeToTray: true,
@@ -269,6 +290,14 @@
       "select-all-checkbox",
       "queue-search-input",
       "queue-search-clear",
+      "downloads-sort-select",
+      "downloads-sort-direction",
+      "downloads-sort-direction-label",
+      "status-max-concurrent",
+      "status-max-connections",
+      "status-speed-toggle",
+      "status-speed-value",
+      "status-speed-unit",
       "stop-btn",
       "batch-bar",
       "batch-count",
@@ -336,6 +365,7 @@
       "accounts-ytdlp-version",
       "pref-language",
       "pref-max-concurrent",
+      "pref-max-connections",
       "pref-speed-limit",
       "pref-youtube-quality",
       "pref-audio-format",
@@ -483,7 +513,11 @@
     initPlayer();
     state.dismissedUpdateVersion = readDismissedUpdateVersion();
     state.filter = readStoredFilter() || "all";
+    state.downloadsSortKey = readStoredDownloadsSortKey();
+    state.downloadsSortDirection = readStoredDownloadsSortDirection();
     syncFilterPills();
+    syncDownloadsSortControls();
+    syncRuntimeLimitControls();
     if (I18N) {
       I18N.onChange(() => {
         document.documentElement.lang = activeLocale();
@@ -1003,14 +1037,19 @@
     updateLinkGrabberUi();
     updateConfigUi();
     syncPreferencesInputs();
+    syncDownloadsSortControls();
   }
 
   function normalizeConfig(config) {
     const source = config && typeof config === "object" ? config : {};
     const concurrencyRaw = Number(source.maxConcurrentDownloads);
     const concurrency = Number.isFinite(concurrencyRaw)
-      ? Math.max(1, Math.min(4, Math.round(concurrencyRaw)))
+      ? Math.max(1, Math.min(8, Math.round(concurrencyRaw)))
       : 2;
+    const connectionsRaw = Number(source.maxConnectionsPerDownload);
+    const connections = Number.isFinite(connectionsRaw)
+      ? Math.max(1, Math.min(16, Math.round(connectionsRaw)))
+      : 4;
     const speedRaw = Number(source.speedLimitKbps);
     const speedLimit = Number.isFinite(speedRaw) && speedRaw > 0 ? Math.round(speedRaw) : 0;
     const browserRaw =
@@ -1038,6 +1077,7 @@
       hasPixivToken: Boolean(source.hasPixivToken),
       hasXSession: Boolean(source.hasXSession),
       maxConcurrentDownloads: concurrency,
+      maxConnectionsPerDownload: connections,
       speedLimitKbps: speedLimit,
       organizeByPlatform: source.organizeByPlatform !== false,
       minimizeToTray: source.minimizeToTray !== false,
@@ -1077,6 +1117,7 @@
     for (const input of [
       els.folderInput,
       els.prefMaxConcurrent,
+      els.prefMaxConnections,
       els.prefSpeedLimit,
       els.prefYoutubeQuality,
       els.prefAudioFormat,
@@ -1098,6 +1139,27 @@
     }
     if (els.prefLanguage) {
       els.prefLanguage.addEventListener("change", handleLanguageChange);
+    }
+    if (els.downloadsSortSelect) {
+      els.downloadsSortSelect.addEventListener("change", handleDownloadsSortKeyChange);
+    }
+    if (els.downloadsSortDirection) {
+      els.downloadsSortDirection.addEventListener("click", handleDownloadsSortDirectionToggle);
+    }
+    if (els.statusMaxConcurrent) {
+      els.statusMaxConcurrent.addEventListener("change", handleRuntimeLimitControlChange);
+    }
+    if (els.statusMaxConnections) {
+      els.statusMaxConnections.addEventListener("change", handleRuntimeLimitControlChange);
+    }
+    if (els.statusSpeedToggle) {
+      els.statusSpeedToggle.addEventListener("click", handleSpeedLimitToggle);
+    }
+    if (els.statusSpeedValue) {
+      els.statusSpeedValue.addEventListener("change", handleRuntimeLimitControlChange);
+    }
+    if (els.statusSpeedUnit) {
+      els.statusSpeedUnit.addEventListener("change", handleSpeedUnitChange);
     }
     if (els.aboutKofiBtn) {
       els.aboutKofiBtn.addEventListener("click", handleOpenKofi);
@@ -2421,6 +2483,658 @@
   }
 
   /* ---------------------------------------------------------------------
+     Issue #28: ordenamiento, prioridades, lotes, drag & drop y límites
+     --------------------------------------------------------------------- */
+
+  function readStoredDownloadsSortKey() {
+    try {
+      const raw = window.localStorage.getItem(DOWNLOADS_SORT_KEY);
+      return raw && DOWNLOADS_SORT_OPTIONS.includes(raw) ? raw : "manual";
+    } catch (_error) {
+      return "manual";
+    }
+  }
+
+  function readStoredDownloadsSortDirection() {
+    try {
+      const raw = window.localStorage.getItem(DOWNLOADS_SORT_DIRECTION_KEY);
+      return raw === "desc" ? "desc" : "asc";
+    } catch (_error) {
+      return "asc";
+    }
+  }
+
+  function persistDownloadsSort() {
+    try {
+      window.localStorage.setItem(DOWNLOADS_SORT_KEY, state.downloadsSortKey);
+      window.localStorage.setItem(DOWNLOADS_SORT_DIRECTION_KEY, state.downloadsSortDirection);
+    } catch (_error) {
+      // localStorage puede no estar disponible; el orden sigue activo en memoria.
+    }
+  }
+
+  function syncDownloadsSortControls() {
+    if (els.downloadsSortSelect) {
+      els.downloadsSortSelect.value = state.downloadsSortKey;
+    }
+    if (els.downloadsSortDirection) {
+      els.downloadsSortDirection.dataset.direction = state.downloadsSortDirection;
+      els.downloadsSortDirection.setAttribute(
+        "aria-label",
+        t("downloads.sortDirectionAria", {
+          direction: state.downloadsSortDirection === "desc" ? "Desc" : "Asc",
+        })
+      );
+    }
+    if (els.downloadsSortDirectionLabel) {
+      els.downloadsSortDirectionLabel.textContent =
+        state.downloadsSortDirection === "desc"
+          ? t("downloads.sortDirectionDesc")
+          : t("downloads.sortDirectionAsc");
+    }
+  }
+
+  function handleDownloadsSortKeyChange() {
+    const raw = els.downloadsSortSelect ? els.downloadsSortSelect.value : "manual";
+    state.downloadsSortKey = DOWNLOADS_SORT_OPTIONS.includes(raw) ? raw : "manual";
+    state.downloadsPage = 0;
+    persistDownloadsSort();
+    syncDownloadsSortControls();
+    applyVisibility();
+    updateDragHandleState();
+  }
+
+  function handleDownloadsSortDirectionToggle() {
+    state.downloadsSortDirection = state.downloadsSortDirection === "desc" ? "asc" : "desc";
+    state.downloadsPage = 0;
+    persistDownloadsSort();
+    syncDownloadsSortControls();
+    applyVisibility();
+    updateDragHandleState();
+  }
+
+  function normalizeTaskPriority(value) {
+    const normalized = String(value || "").toLowerCase();
+    return TASK_PRIORITIES.includes(normalized) ? normalized : "normal";
+  }
+
+  function taskPriority(task) {
+    return normalizeTaskPriority(task ? task.priority : "normal");
+  }
+
+  function taskPriorityLabel(task) {
+    const priority = taskPriority(task);
+    if (priority === "high") {
+      return t("downloads.priorityHigh");
+    }
+    if (priority === "low") {
+      return t("downloads.priorityLow");
+    }
+    return t("downloads.priorityNormal");
+  }
+
+  function taskQueueOrderValue(task) {
+    const value = Number(task && task.queue_order);
+    return Number.isFinite(value) ? value : 0;
+  }
+
+  function priorityRank(priority) {
+    const normalized = normalizeTaskPriority(priority);
+    return normalized === "high" ? 2 : normalized === "low" ? 0 : 1;
+  }
+
+  function taskStatusRank(task) {
+    const key = statusInfo(task.status).key;
+    const ranks = { downloading: 0, queued: 1, paused: 2, failed: 3, completed: 4 };
+    return hasOwn(ranks, key) ? ranks[key] : 5;
+  }
+
+  function taskMediaTypeKey(task) {
+    if (task && task.audio_only) {
+      return "audio";
+    }
+    const value = taskOpenablePath(task) || (task && task.file_name) || "";
+    const match = /\.([a-z0-9]+)$/i.exec(String(value));
+    const extension = match ? match[1].toLowerCase() : "";
+    const media = PLAYABLE_MEDIA_RULES[extension];
+    if (media) {
+      return media.kind;
+    }
+    if (["zip", "rar", "7z", "tar", "gz"].includes(extension)) {
+      return "archive";
+    }
+    return extension || "other";
+  }
+
+  function taskSortText(task) {
+    const title = typeof task.title === "string" && task.title.trim() ? task.title.trim() : "";
+    const fileName = typeof task.file_name === "string" ? task.file_name.trim() : "";
+    return normalizeSearchText(title || fileName || task.id || "");
+  }
+
+  function compareTasksBySort(left, right, key) {
+    if (key === "name") {
+      return taskSortText(left).localeCompare(taskSortText(right));
+    }
+    if (key === "platform") {
+      const leftPlatform = normalizeSearchText(left.provider || "");
+      const rightPlatform = normalizeSearchText(right.provider || "");
+      return leftPlatform.localeCompare(rightPlatform);
+    }
+    if (key === "media_type") {
+      return taskMediaTypeKey(left).localeCompare(taskMediaTypeKey(right));
+    }
+    if (key === "size") {
+      const leftSize =
+        Number(left.total_bytes) > 0 ? Number(left.total_bytes) : Number(left.downloaded_bytes) || 0;
+      const rightSize =
+        Number(right.total_bytes) > 0 ? Number(right.total_bytes) : Number(right.downloaded_bytes) || 0;
+      return leftSize - rightSize;
+    }
+    if (key === "status") {
+      return taskStatusRank(left) - taskStatusRank(right);
+    }
+    if (key === "created_at") {
+      return (Number(left.created_at) || 0) - (Number(right.created_at) || 0);
+    }
+    const orderDiff = taskQueueOrderValue(left) - taskQueueOrderValue(right);
+    if (orderDiff !== 0) {
+      return orderDiff;
+    }
+    return String(left.id || "").localeCompare(String(right.id || ""));
+  }
+
+  function sortedTaskEntries() {
+    const entries = filteredTaskEntries();
+    const key = state.downloadsSortKey;
+    const direction = state.downloadsSortDirection === "desc" ? -1 : 1;
+    return entries.sort((left, right) => {
+      const primary = compareTasksBySort(left.task, right.task, key);
+      if (primary !== 0) {
+        return primary * direction;
+      }
+      // Desempate estable por orden manual/id para que el DOM no baile.
+      const manual = compareTasksBySort(left.task, right.task, "manual");
+      if (manual !== 0) {
+        return manual;
+      }
+      return String(left.task.id).localeCompare(String(right.task.id));
+    });
+  }
+
+  function manualTaskIds(descending) {
+    const indexed = state.tasks.map((task, index) => ({ task, index }));
+    indexed.sort((left, right) => {
+      const diff = taskQueueOrderValue(left.task) - taskQueueOrderValue(right.task);
+      if (diff !== 0) {
+        return diff;
+      }
+      return left.index - right.index;
+    });
+    const ids = indexed.map((entry) => entry.task.id);
+    return descending ? ids.reverse() : ids;
+  }
+
+  function clearDropIndicators() {
+    for (const refs of state.groupElements.values()) {
+      if (refs.root) {
+        refs.root.classList.remove("is-drop-before", "is-drop-after");
+      }
+    }
+    for (const refs of state.taskElements.values()) {
+      if (refs.root) {
+        refs.root.classList.remove("is-drop-before", "is-drop-after");
+      }
+    }
+  }
+
+  function applyDragHandleState(handle) {
+    if (!handle) {
+      return;
+    }
+    const manual = state.downloadsSortKey === "manual";
+    const title = manual
+      ? t("downloads.dragHandleTitle")
+      : t("downloads.dragHandleDisabledTitle");
+    handle.classList.toggle("is-disabled", !manual);
+    handle.setAttribute("aria-disabled", manual ? "false" : "true");
+    handle.tabIndex = manual ? 0 : -1;
+    handle.setAttribute("title", title);
+    handle.setAttribute("aria-label", title);
+  }
+
+  function updateDragHandleState() {
+    for (const refs of state.groupElements.values()) {
+      applyDragHandleState(refs.dragHandle);
+    }
+    for (const refs of state.taskElements.values()) {
+      applyDragHandleState(refs.dragHandle);
+    }
+  }
+
+  function setupDragAndDrop(root, handle, dragPayload, targetPayload) {
+    if (!root || !handle) {
+      return;
+    }
+    let armed = false;
+    const disarm = () => {
+      armed = false;
+      root.removeAttribute("draggable");
+      root.classList.remove("is-dragging");
+      root.classList.remove("is-drop-before", "is-drop-after");
+    };
+    const manualActive = () => state.downloadsSortKey === "manual";
+
+    handle.addEventListener("pointerdown", (event) => {
+      if (!manualActive()) {
+        return;
+      }
+      event.stopPropagation();
+      armed = true;
+      root.setAttribute("draggable", "true");
+    });
+
+    root.addEventListener("dragstart", (event) => {
+      event.stopPropagation();
+      if (!manualActive() || !armed) {
+        event.preventDefault();
+        return;
+      }
+      const payload = dragPayload();
+      if (!payload) {
+        event.preventDefault();
+        disarm();
+        return;
+      }
+      state.dragState = {
+        kind: payload.kind,
+        id: payload.id,
+        sourceRoot: root,
+      };
+      root.classList.add("is-dragging");
+      if (event.dataTransfer) {
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData("text/plain", payload.kind + ":" + payload.id);
+      }
+    });
+
+    root.addEventListener("dragend", (event) => {
+      event.stopPropagation();
+      state.dragState = null;
+      disarm();
+      clearDropIndicators();
+    });
+
+    root.addEventListener("dragover", (event) => {
+      if (!manualActive() || !state.dragState || state.dragState.sourceRoot === root) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.dataTransfer) {
+        event.dataTransfer.dropEffect = "move";
+      }
+      const rect = root.getBoundingClientRect();
+      const after = event.clientY > rect.top + rect.height / 2;
+      root.classList.toggle("is-drop-before", !after);
+      root.classList.toggle("is-drop-after", after);
+    });
+
+    root.addEventListener("dragleave", (event) => {
+      if (event.currentTarget !== root) {
+        return;
+      }
+      root.classList.remove("is-drop-before", "is-drop-after");
+    });
+
+    root.addEventListener("drop", (event) => {
+      if (!manualActive() || !state.dragState || state.dragState.sourceRoot === root) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      const rect = root.getBoundingClientRect();
+      const after = event.clientY > rect.top + rect.height / 2;
+      const dragInfo = { kind: state.dragState.kind, id: state.dragState.id };
+      state.dragState = null;
+      disarm();
+      clearDropIndicators();
+      const target = targetPayload();
+      if (!target) {
+        return;
+      }
+      void performReorderDrop(dragInfo, target, after);
+    });
+  }
+
+  async function performReorderDrop(dragInfo, targetInfo, after) {
+    if (state.downloadsSortKey !== "manual") {
+      return;
+    }
+    const descending = state.downloadsSortDirection === "desc";
+    const fullIds = manualTaskIds(descending);
+    const dragIds =
+      dragInfo.kind === "group"
+        ? fullIds.filter((id) => {
+            const task = state.taskIndex.get(id);
+            return task && taskGroupId(task) === dragInfo.id;
+          })
+        : [dragInfo.id].filter((id) => state.taskIndex.has(id));
+    const targetIds =
+      targetInfo.kind === "group"
+        ? fullIds.filter((id) => {
+            const task = state.taskIndex.get(id);
+            return task && taskGroupId(task) === targetInfo.id;
+          })
+        : [targetInfo.id].filter((id) => state.taskIndex.has(id));
+    if (dragIds.length === 0 || targetIds.length === 0) {
+      return;
+    }
+    if (targetIds.some((id) => dragIds.includes(id))) {
+      return;
+    }
+    const remaining = fullIds.filter((id) => !dragIds.includes(id));
+    const positions = targetIds
+      .map((id) => remaining.indexOf(id))
+      .filter((index) => index >= 0);
+    if (positions.length === 0) {
+      return;
+    }
+    const insertAt = after ? Math.max(...positions) + 1 : Math.min(...positions);
+    const nextVisualOrder = remaining.slice();
+    nextVisualOrder.splice(insertAt, 0, ...dragIds);
+    const orderedKeys = nextVisualOrder.map((id) => "task:" + id);
+    if (descending) {
+      orderedKeys.reverse();
+    }
+    try {
+      const result = await invoke("reorder_queue", { orderedKeys });
+      if (Array.isArray(result)) {
+        state.tasks = result.filter(isTaskLike);
+        syncQueueView();
+      }
+    } catch (error) {
+      showToast(normalizeError(error), "error");
+      await resyncRuntimeState();
+    }
+  }
+
+  async function handleMoveToTop(target) {
+    const payload = {
+      ids: target && Array.isArray(target.ids) ? target.ids : null,
+      groupId: target && target.groupId ? target.groupId : null,
+    };
+    if (!payload.ids && !payload.groupId) {
+      return;
+    }
+    try {
+      const result = await invoke("move_to_top", payload);
+      if (Array.isArray(result)) {
+        state.tasks = result.filter(isTaskLike);
+        syncQueueView();
+        showToast(t("toast.movedToTop"), "success");
+      }
+    } catch (error) {
+      showToast(normalizeError(error), "error");
+      await resyncRuntimeState();
+    }
+  }
+
+  async function handleSetTaskPriority(taskId, priority) {
+    const normalized = normalizeTaskPriority(priority);
+    try {
+      const result = await invoke("set_task_priority", {
+        ids: [taskId],
+        priority: normalized,
+      });
+      if (Array.isArray(result)) {
+        state.tasks = result.filter(isTaskLike);
+        syncQueueView();
+        showToast(t("toast.priorityUpdated"), "success");
+      }
+    } catch (error) {
+      showToast(normalizeError(error), "error");
+      await resyncRuntimeState();
+    }
+  }
+
+  async function handleSetBatchPriority(groupId, priority) {
+    const normalized = normalizeTaskPriority(priority);
+    try {
+      const result = await invoke("set_batch_priority", {
+        groupId,
+        priority: normalized,
+      });
+      if (Array.isArray(result)) {
+        state.tasks = result.filter(isTaskLike);
+        syncQueueView();
+        showToast(t("toast.priorityUpdated"), "success");
+      }
+    } catch (error) {
+      showToast(normalizeError(error), "error");
+      await resyncRuntimeState();
+    }
+  }
+
+  async function handleBatchAction(groupId, action) {
+    if (!groupId || state.groupActionBusy.has(groupId)) {
+      return;
+    }
+    const command =
+      action === "pause"
+        ? "pause_batch"
+        : action === "resume"
+          ? "resume_batch"
+          : action === "cancel"
+            ? "cancel_batch"
+            : "";
+    if (!command) {
+      return;
+    }
+    state.groupActionBusy.add(groupId);
+    try {
+      const result = await invoke(command, { groupId });
+      if (Array.isArray(result)) {
+        state.tasks = result.filter(isTaskLike);
+      }
+      if (action === "resume") {
+        state.control = "running";
+      }
+      syncQueueView();
+      showToast(
+        action === "pause"
+          ? t("toast.batchPaused")
+          : action === "resume"
+            ? t("toast.batchResumed")
+            : t("toast.batchStopped"),
+        "success"
+      );
+    } catch (error) {
+      showToast(normalizeError(error), "error");
+      await resyncRuntimeState();
+    } finally {
+      state.groupActionBusy.delete(groupId);
+      syncQueueView();
+    }
+  }
+
+  function formatSpeedLimitForUnit(kbps, unit) {
+    const value = Number(kbps) || 0;
+    if (value <= 0) {
+      return "0";
+    }
+    if (unit === "MB") {
+      const megabytes = value / 1024;
+      return String(Math.round(megabytes * 1000) / 1000);
+    }
+    return String(Math.round(value));
+  }
+
+  function readSpeedInputKbps(unit) {
+    const raw = Number.parseFloat(els.statusSpeedValue ? els.statusSpeedValue.value : "0");
+    if (!Number.isFinite(raw) || raw < 0) {
+      return NaN;
+    }
+    const kbps = unit === "MB" ? Math.round(raw * 1024) : Math.round(raw);
+    return kbps;
+  }
+
+  function syncRuntimeLimitControls() {
+    if (!els.statusMaxConcurrent) {
+      return;
+    }
+    const config = state.config;
+    els.statusMaxConcurrent.value = String(config.maxConcurrentDownloads || 2);
+    if (els.statusMaxConnections) {
+      els.statusMaxConnections.value = String(config.maxConnectionsPerDownload || 4);
+    }
+    const enabled = Number(config.speedLimitKbps) > 0;
+    if (els.statusSpeedToggle) {
+      els.statusSpeedToggle.setAttribute("aria-checked", enabled ? "true" : "false");
+    }
+    if (els.statusSpeedUnit) {
+      els.statusSpeedUnit.value = state.speedLimitUnit;
+      els.statusSpeedUnit.disabled = !enabled;
+    }
+    if (els.statusSpeedValue) {
+      els.statusSpeedValue.disabled = !enabled;
+      els.statusSpeedValue.value = enabled
+        ? formatSpeedLimitForUnit(config.speedLimitKbps, state.speedLimitUnit)
+        : "0";
+    }
+  }
+
+  function handleSpeedLimitToggle() {
+    if (!els.statusSpeedToggle) {
+      return;
+    }
+    const enabledNow = els.statusSpeedToggle.getAttribute("aria-checked") === "true";
+    const nextEnabled = !enabledNow;
+    els.statusSpeedToggle.setAttribute("aria-checked", nextEnabled ? "true" : "false");
+    if (nextEnabled) {
+      if (els.statusSpeedValue) {
+        els.statusSpeedValue.disabled = false;
+        const current = readSpeedInputKbps(state.speedLimitUnit);
+        if (!Number.isFinite(current) || current <= 0) {
+          const fallback =
+            state.lastEnabledSpeedKbps > 0 ? state.lastEnabledSpeedKbps : 1024;
+          els.statusSpeedValue.value = formatSpeedLimitForUnit(fallback, state.speedLimitUnit);
+        }
+      }
+      if (els.statusSpeedUnit) {
+        els.statusSpeedUnit.disabled = false;
+      }
+    } else {
+      if (els.statusSpeedValue) {
+        const previousKbps = readSpeedInputKbps(state.speedLimitUnit);
+        if (Number.isFinite(previousKbps) && previousKbps > 0) {
+          state.lastEnabledSpeedKbps = previousKbps;
+        }
+        els.statusSpeedValue.disabled = true;
+        els.statusSpeedValue.value = "0";
+      }
+      if (els.statusSpeedUnit) {
+        els.statusSpeedUnit.disabled = true;
+      }
+    }
+    void applyRuntimeLimitsFromControls();
+  }
+
+  function handleSpeedUnitChange() {
+    if (!els.statusSpeedUnit) {
+      return;
+    }
+    const nextUnit = els.statusSpeedUnit.value === "MB" ? "MB" : "KB";
+    const previousUnit = state.speedLimitUnit;
+    if (nextUnit === previousUnit) {
+      return;
+    }
+    const enabled = els.statusSpeedToggle
+      ? els.statusSpeedToggle.getAttribute("aria-checked") === "true"
+      : false;
+    if (enabled && els.statusSpeedValue) {
+      const currentKbps = readSpeedInputKbps(previousUnit);
+      if (Number.isFinite(currentKbps) && currentKbps > 0) {
+        state.lastEnabledSpeedKbps = currentKbps;
+        els.statusSpeedValue.value = formatSpeedLimitForUnit(currentKbps, nextUnit);
+      }
+    }
+    state.speedLimitUnit = nextUnit;
+  }
+
+  function readRuntimeLimitsFromControls() {
+    const maxConcurrent = Number.parseInt(els.statusMaxConcurrent.value, 10);
+    const maxConnections = els.statusMaxConnections
+      ? Number.parseInt(els.statusMaxConnections.value, 10)
+      : state.config.maxConnectionsPerDownload;
+    const speedEnabled = els.statusSpeedToggle
+      ? els.statusSpeedToggle.getAttribute("aria-checked") === "true"
+      : false;
+    const speedKbps = speedEnabled
+      ? readSpeedInputKbps(state.speedLimitUnit)
+      : 0;
+    const invalidConcurrency =
+      !Number.isFinite(maxConcurrent) || maxConcurrent < 1 || maxConcurrent > 8;
+    const invalidConnections =
+      !Number.isFinite(maxConnections) || maxConnections < 1 || maxConnections > 16;
+    const invalidSpeed =
+      speedEnabled &&
+      (!Number.isFinite(speedKbps) || speedKbps < 0 || speedKbps > 1048576);
+    if (invalidConcurrency || invalidConnections || invalidSpeed) {
+      showToast(t("toast.runtimeLimitsInvalid"), "error");
+      return null;
+    }
+    return {
+      maxConcurrent,
+      maxConnectionsPerDownload: maxConnections,
+      speedLimitEnabled: speedEnabled,
+      speedLimitKbps: speedKbps || 0,
+    };
+  }
+
+  async function applyRuntimeLimitsFromControls() {
+    if (state.runtimeLimitsBusy) {
+      state.runtimeLimitsPending = true;
+      return;
+    }
+    const payload = readRuntimeLimitsFromControls();
+    if (!payload) {
+      syncRuntimeLimitControls();
+      return;
+    }
+    state.runtimeLimitsBusy = true;
+    try {
+      const result = await invoke("update_runtime_limits", {
+        maxConcurrent: payload.maxConcurrent,
+        maxConnectionsPerDownload: payload.maxConnectionsPerDownload,
+        speedLimitEnabled: payload.speedLimitEnabled,
+        speedLimitKbps: payload.speedLimitKbps,
+      });
+      state.config = normalizeConfig(result);
+      if (payload.speedLimitEnabled && payload.speedLimitKbps > 0) {
+        state.lastEnabledSpeedKbps = payload.speedLimitKbps;
+      }
+      syncPreferencesInputs();
+      syncRuntimeLimitControls();
+      updateConfigUi();
+      updateConfigControls();
+    } catch (error) {
+      showToast(normalizeError(error), "error");
+      syncRuntimeLimitControls();
+    } finally {
+      state.runtimeLimitsBusy = false;
+      if (state.runtimeLimitsPending) {
+        state.runtimeLimitsPending = false;
+        void applyRuntimeLimitsFromControls();
+      }
+    }
+  }
+
+  function handleRuntimeLimitControlChange() {
+    void applyRuntimeLimitsFromControls();
+  }
+
+  /* ---------------------------------------------------------------------
      Configuración
      --------------------------------------------------------------------- */
 
@@ -2433,8 +3147,14 @@
   function readPreferenceControls() {
     const concurrencyRaw = Number.parseInt(els.prefMaxConcurrent.value, 10);
     const maxConcurrentDownloads = Number.isFinite(concurrencyRaw)
-      ? Math.max(1, Math.min(4, concurrencyRaw))
+      ? Math.max(1, Math.min(8, concurrencyRaw))
       : 2;
+    const connectionsRaw = els.prefMaxConnections
+      ? Number.parseInt(els.prefMaxConnections.value, 10)
+      : 4;
+    const maxConnectionsPerDownload = Number.isFinite(connectionsRaw)
+      ? Math.max(1, Math.min(16, connectionsRaw))
+      : 4;
     const speedRaw = Number.parseInt(els.prefSpeedLimit.value, 10);
     const speedLimitKbps = Number.isFinite(speedRaw)
       ? Math.max(0, Math.min(1048576, speedRaw))
@@ -2449,6 +3169,7 @@
     const audioQuality = AUDIO_QUALITIES.includes(audioQualityRaw) ? audioQualityRaw : "best";
     return {
       maxConcurrentDownloads,
+      maxConnectionsPerDownload,
       speedLimitKbps,
       organizeByPlatform: Boolean(els.prefOrganize.checked),
       minimizeToTray: Boolean(els.prefMinimizeTray.checked),
@@ -2473,6 +3194,7 @@
     const prefs = readPreferenceControls();
     return (
       prefs.maxConcurrentDownloads !== state.config.maxConcurrentDownloads ||
+      prefs.maxConnectionsPerDownload !== state.config.maxConnectionsPerDownload ||
       prefs.speedLimitKbps !== state.config.speedLimitKbps ||
       prefs.organizeByPlatform !== Boolean(state.config.organizeByPlatform) ||
       prefs.minimizeToTray !== Boolean(state.config.minimizeToTray) ||
@@ -2650,6 +3372,7 @@
         refreshToken: null,
         clearRefreshToken: null,
         maxConcurrentDownloads: prefs.maxConcurrentDownloads,
+        maxConnectionsPerDownload: prefs.maxConnectionsPerDownload,
         speedLimitKbps: prefs.speedLimitKbps,
         organizeByPlatform: prefs.organizeByPlatform,
         minimizeToTray: prefs.minimizeToTray,
@@ -2671,6 +3394,7 @@
       state.pixivLoginError = null;
       els.folderInput.value = state.config.downloadDir;
       syncPreferencesInputs();
+      syncRuntimeLimitControls();
       if (!silent) {
         showToast(t("toast.configSaved"), "success");
       }
@@ -3991,6 +4715,9 @@
       return;
     }
     els.prefMaxConcurrent.value = String(state.config.maxConcurrentDownloads);
+    if (els.prefMaxConnections) {
+      els.prefMaxConnections.value = String(state.config.maxConnectionsPerDownload || 4);
+    }
     els.prefSpeedLimit.value = String(state.config.speedLimitKbps || 0);
     els.prefYoutubeQuality.value = state.config.defaultYoutubeQuality || "best";
     if (els.prefAudioFormat) {
@@ -4035,6 +4762,7 @@
       els.youtubeEmbedThumbnail.checked = state.config.embedThumbnail !== false;
     }
     updateAudioOptionsRow();
+    syncRuntimeLimitControls();
   }
 
   async function applyLanguageSetting(setting, persistRemote) {
@@ -4086,6 +4814,8 @@
     updateConfigUi();
     updateConfigControls();
     updateAboutUi();
+    syncDownloadsSortControls();
+    syncRuntimeLimitControls();
     updateAddButton();
     updateLinkGrabberUi();
     updateModalContext();
@@ -4683,6 +5413,7 @@
     els.saveConfigBtn.classList.toggle("is-busy", state.savingConfig);
     for (const input of [
       els.prefMaxConcurrent,
+      els.prefMaxConnections,
       els.prefSpeedLimit,
       els.prefYoutubeQuality,
       els.prefAudioFormat,
@@ -4874,6 +5605,7 @@
       typeof task.provider === "string" ? task.provider : "",
       typeof task.dest_path === "string" ? task.dest_path : "",
       typeof task.thumbnail_url === "string" ? task.thumbnail_url : "",
+      taskPriority(task),
     ].join("|");
   }
 
@@ -5110,6 +5842,12 @@
       removeLabel: hit(".group-remove-label"),
       toggleBtn: hit('[data-group-action="toggle"]'),
       toggleLabel: hit(".group-toggle-label"),
+      dragHandle: hit(".group-drag-handle"),
+      prioritySelect: hit(".group-priority-select"),
+      pauseBtn: hit('[data-group-action="pause"]'),
+      resumeBtn: hit('[data-group-action="resume"]'),
+      cancelBtn: hit('[data-group-action="cancel"]'),
+      topBtn: hit('[data-group-action="top"]'),
     };
     const gid = group.id;
     refs.openBtn.addEventListener("click", () => {
@@ -5126,6 +5864,42 @@
         setGroupSelection(gid, refs.checkbox.checked);
       });
     }
+    if (refs.prioritySelect) {
+      refs.prioritySelect.addEventListener("change", () => {
+        void handleSetBatchPriority(gid, refs.prioritySelect.value);
+      });
+    }
+    if (refs.pauseBtn) {
+      refs.pauseBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        void handleBatchAction(gid, "pause");
+      });
+    }
+    if (refs.resumeBtn) {
+      refs.resumeBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        void handleBatchAction(gid, "resume");
+      });
+    }
+    if (refs.cancelBtn) {
+      refs.cancelBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        void handleBatchAction(gid, "cancel");
+      });
+    }
+    if (refs.topBtn) {
+      refs.topBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        void handleMoveToTop({ groupId: gid });
+      });
+    }
+    setupDragAndDrop(
+      root,
+      refs.dragHandle,
+      () => ({ kind: "group", id: gid }),
+      () => ({ kind: "group", id: gid })
+    );
+    applyDragHandleState(refs.dragHandle);
     state.groupElements.set(gid, refs);
     els.groupList.appendChild(root);
     return refs;
@@ -5253,6 +6027,9 @@
       folderBtn: hit(".task-folder-btn"),
       openBtn: hit(".task-open-btn"),
       removeBtn: hit(".task-remove-btn"),
+      topBtn: hit(".task-top-btn"),
+      prioritySelect: hit(".task-priority-select"),
+      dragHandle: hit(".task-drag-handle"),
     };
     if (refs.checkbox) {
       refs.checkbox.addEventListener("change", () => {
@@ -5283,6 +6060,25 @@
         openDeleteModal({ kind: "tasks", ids: [task.id] });
       });
     }
+    if (refs.prioritySelect) {
+      refs.prioritySelect.addEventListener("change", (event) => {
+        event.stopPropagation();
+        void handleSetTaskPriority(task.id, refs.prioritySelect.value);
+      });
+    }
+    if (refs.topBtn) {
+      refs.topBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        void handleMoveToTop({ ids: [task.id] });
+      });
+    }
+    setupDragAndDrop(
+      root,
+      refs.dragHandle,
+      () => ({ kind: "task", id: task.id }),
+      () => ({ kind: "task", id: task.id })
+    );
+    applyDragHandleState(refs.dragHandle);
     root.addEventListener("dblclick", (event) => {
       if (
         event.target &&
@@ -5483,6 +6279,15 @@
       removeAttr(refs.openBtn, "aria-label");
     }
 
+    if (refs.prioritySelect) {
+      const priority = taskPriority(task);
+      if (refs.prioritySelect.value !== priority) {
+        refs.prioritySelect.value = priority;
+      }
+      refs.prioritySelect.dataset.priority = priority;
+      refs.prioritySelect.setAttribute("aria-label", t("downloads.taskPriorityAria"));
+    }
+
     const selected = state.selectedTaskIds.has(task.id);
     if (refs.checkbox) {
       refs.checkbox.checked = selected;
@@ -5501,6 +6306,8 @@
     }
     const stats = groupStats(group);
     const removing = state.removingGroups.has(groupId);
+    const groupPriority = group.tasks.length > 0 ? taskPriority(group.tasks[0]) : "normal";
+    const actionBusy = state.groupActionBusy.has(groupId);
     const signature = [
       group.provider,
       group.title,
@@ -5512,6 +6319,8 @@
       stats.downloading,
       stats.paused,
       removing ? "1" : "0",
+      groupPriority,
+      actionBusy ? "1" : "0",
       activeLocale(),
     ].join("|");
     if (state.groupSignatures.get(groupId) === signature) {
@@ -5572,6 +6381,27 @@
       refs.removeLabel,
       removing ? t("downloads.groupRemoving") : t("downloads.groupRemoveLabel")
     );
+
+    if (refs.prioritySelect) {
+      if (refs.prioritySelect.value !== groupPriority) {
+        refs.prioritySelect.value = groupPriority;
+      }
+      refs.prioritySelect.dataset.priority = groupPriority;
+      refs.prioritySelect.setAttribute("aria-label", t("downloads.groupPriorityAria"));
+    }
+    if (refs.pauseBtn) {
+      refs.pauseBtn.disabled = actionBusy || stats.queued + stats.downloading === 0;
+    }
+    if (refs.resumeBtn) {
+      refs.resumeBtn.disabled = actionBusy || stats.paused + stats.failed === 0;
+    }
+    if (refs.cancelBtn) {
+      refs.cancelBtn.disabled =
+        actionBusy || stats.queued + stats.downloading + stats.paused === 0;
+    }
+    if (refs.topBtn) {
+      refs.topBtn.disabled = actionBusy;
+    }
 
     state.groupSignatures.set(groupId, signature);
   }
@@ -5817,13 +6647,14 @@
       return;
     }
 
-    const entries = filteredTaskEntries();
+    const entries = sortedTaskEntries();
     const totalTasks = entries.length;
     const visibleTaskIds = new Set(entries.map((entry) => entry.task.id));
     const searching = state.downloadsSearchQuery.trim().length > 0;
 
     const groupMatchCounts = new Map();
     const matchedGroups = new Map();
+    const orderedGroups = [];
     for (const entry of entries) {
       groupMatchCounts.set(
         entry.group.id,
@@ -5833,13 +6664,14 @@
       if (!bucket) {
         bucket = { group: entry.group, tasks: [] };
         matchedGroups.set(entry.group.id, bucket);
+        orderedGroups.push(entry.group);
       }
       bucket.tasks.push(entry.task);
     }
 
     // Inicializa el estado colapsado antes de calcular las filas visibles.
     const collapsedState = new Map();
-    for (const group of state.groups) {
+    for (const group of orderedGroups) {
       if (!matchedGroups.has(group.id)) {
         continue;
       }
@@ -5856,7 +6688,7 @@
     // Una descarga individual o un lote colapsado ocupan 1 fila; un lote
     // expandido ocupa su cabecera + una fila por cada tarea hija filtrada.
     const visibleRows = [];
-    for (const group of state.groups) {
+    for (const group of orderedGroups) {
       const bucket = matchedGroups.get(group.id);
       if (!bucket) {
         continue;
@@ -6020,6 +6852,7 @@
 
     updateDownloadsPagination(totalRows, pageStart, pageRows.length);
     updateSelectionUi(visibleTaskIds);
+    updateDragHandleState();
   }
 
   function setFilter(filter) {
@@ -6592,11 +7425,16 @@
         continue;
       }
       const previousGroupId = taskGroupId(existing);
+      const previousPriority = existing.priority;
+      const previousOrder = existing.queue_order;
       Object.assign(existing, raw);
       const nextGroupId = taskGroupId(existing);
       if (previousGroupId !== nextGroupId) {
         needsResync = true;
         continue;
+      }
+      if (previousPriority !== existing.priority || previousOrder !== existing.queue_order) {
+        state.queueSyncPending = true;
       }
       if (statusInfo(existing.status).key !== "downloading") {
         state.taskSpeeds.delete(existing.id);
@@ -7229,6 +8067,8 @@
   function updateAllUi() {
     updateConfigUi();
     updateConfigControls();
+    syncDownloadsSortControls();
+    syncRuntimeLimitControls();
     updateAddButton();
     syncQueueView();
     updateLogMeta();

@@ -29,7 +29,9 @@ use url::Url;
 use crate::core::clipboard::{is_supported_clipboard_link, ClipboardUrlDeduper};
 use crate::core::downloader::{emit_log, run_download_worker, set_notifications_enabled};
 use crate::core::linkgrabber::{LinkGrabberManager, LinkGrabberStore, LinkPackage};
-use crate::core::queue::{ConfigStore, QueueControl, QueueManager, QueueStore};
+use crate::core::queue::{
+    ConfigStore, QueueControl, QueueManager, QueueMutation, QueueSelection, QueueStore,
+};
 use crate::core::resolve_progress::{emit_resolve_progress, ResolvePhase, ResolveTargetView};
 use crate::core::secrets::default_secret_store;
 use crate::core::task_delta::{queue_queue_snapshot, queue_task_delta};
@@ -38,7 +40,7 @@ use crate::models::{
     default_audio_format, default_audio_quality, normalize_update_channel, normalize_window_size,
     now_unix_secs, validate_audio_format, validate_audio_quality, validate_update_channel,
     AppConfig, ClipboardAutoEnqueueEvent, ClipboardUrlEvent, DownloadTask, PlayableMediaInfo,
-    PostProcess, SearchResultItem, TaskStatus, WindowVisibilityEvent, XSession,
+    PostProcess, SearchResultItem, TaskPriority, TaskStatus, WindowVisibilityEvent, XSession,
     EVENT_CLIPBOARD_URL_DETECTED, EVENT_CONFIG_UPDATED, EVENT_QUEUE_CONTROL_UPDATED,
     EVENT_WINDOW_VISIBILITY_CHANGED,
 };
@@ -238,12 +240,52 @@ const TRAY_PAUSE_ID: &str = "tray-pause-resume";
 const TRAY_CLIPBOARD_ID: &str = "tray-clipboard";
 const TRAY_QUIT_ID: &str = "tray-quit";
 
+const MAX_CONCURRENT_DOWNLOADS_LIMIT: u8 = 8;
+const MAX_CONNECTIONS_PER_DOWNLOAD_LIMIT: u8 = 16;
+const MAX_SPEED_LIMIT_KBPS: u64 = 1_048_576;
+
 fn normalize_max_concurrent(value: u8) -> u8 {
-    value.clamp(1, 4)
+    value.clamp(1, MAX_CONCURRENT_DOWNLOADS_LIMIT)
+}
+
+fn normalize_max_connections(value: u8) -> u8 {
+    value.clamp(1, MAX_CONNECTIONS_PER_DOWNLOAD_LIMIT)
 }
 
 fn normalize_speed_limit(value: Option<u64>) -> Option<u64> {
-    value.filter(|limit| *limit > 0)
+    value
+        .filter(|limit| *limit > 0)
+        .map(|limit| limit.min(MAX_SPEED_LIMIT_KBPS))
+}
+
+fn validate_max_concurrent(value: u8) -> Result<u8, String> {
+    if (1..=MAX_CONCURRENT_DOWNLOADS_LIMIT).contains(&value) {
+        Ok(value)
+    } else {
+        Err(format!(
+            "Descargas simultáneas fuera de rango: debe estar entre 1 y {MAX_CONCURRENT_DOWNLOADS_LIMIT}."
+        ))
+    }
+}
+
+fn validate_max_connections(value: u8) -> Result<u8, String> {
+    if (1..=MAX_CONNECTIONS_PER_DOWNLOAD_LIMIT).contains(&value) {
+        Ok(value)
+    } else {
+        Err(format!(
+            "Conexiones por descarga fuera de rango: debe estar entre 1 y {MAX_CONNECTIONS_PER_DOWNLOAD_LIMIT}."
+        ))
+    }
+}
+
+fn validate_speed_limit_kbps(value: u64) -> Result<u64, String> {
+    if value <= MAX_SPEED_LIMIT_KBPS {
+        Ok(value)
+    } else {
+        Err(format!(
+            "Límite de velocidad fuera de rango: debe estar entre 0 y {MAX_SPEED_LIMIT_KBPS} KB/s."
+        ))
+    }
 }
 
 fn normalize_default_youtube_quality(value: &str) -> String {
@@ -391,6 +433,8 @@ fn refresh_tray_language(app: &AppHandle, language_setting: &str) {
 
 fn normalize_loaded_config(config: &mut AppConfig) {
     config.max_concurrent_downloads = normalize_max_concurrent(config.max_concurrent_downloads);
+    config.max_connections_per_download =
+        normalize_max_connections(config.max_connections_per_download);
     config.speed_limit_kbps = normalize_speed_limit(config.speed_limit_kbps);
     config.language =
         normalize_language_setting(&config.language).unwrap_or_else(|| "auto".to_string());
@@ -1466,6 +1510,7 @@ struct PublicConfig {
     has_pixiv_token: bool,
     has_x_session: bool,
     max_concurrent_downloads: u8,
+    max_connections_per_download: u8,
     speed_limit_kbps: Option<u64>,
     organize_by_platform: bool,
     minimize_to_tray: bool,
@@ -1494,6 +1539,9 @@ impl PublicConfig {
             has_pixiv_token: config.pixiv_token_for().is_some(),
             has_x_session: config.x_session().is_some(),
             max_concurrent_downloads: normalize_max_concurrent(config.max_concurrent_downloads),
+            max_connections_per_download: normalize_max_connections(
+                config.max_connections_per_download,
+            ),
             speed_limit_kbps: normalize_speed_limit(config.speed_limit_kbps),
             organize_by_platform: config.organize_by_platform,
             minimize_to_tray: config.minimize_to_tray,
@@ -1621,6 +1669,7 @@ async fn save_config(
     refresh_token: Option<String>,
     clear_refresh_token: Option<bool>,
     max_concurrent_downloads: Option<u8>,
+    max_connections_per_download: Option<u8>,
     speed_limit_kbps: Option<u64>,
     organize_by_platform: Option<bool>,
     minimize_to_tray: Option<bool>,
@@ -1667,10 +1716,14 @@ async fn save_config(
     }
 
     if let Some(value) = max_concurrent_downloads {
-        updated.max_concurrent_downloads = normalize_max_concurrent(value);
+        updated.max_concurrent_downloads = validate_max_concurrent(value)?;
+    }
+    if let Some(value) = max_connections_per_download {
+        updated.max_connections_per_download = validate_max_connections(value)?;
     }
     if let Some(value) = speed_limit_kbps {
-        updated.speed_limit_kbps = normalize_speed_limit(Some(value));
+        validate_speed_limit_kbps(value)?;
+        updated.speed_limit_kbps = (value > 0).then_some(value);
     }
     if let Some(value) = organize_by_platform {
         updated.organize_by_platform = value;
@@ -2567,6 +2620,21 @@ async fn enqueue_urls(
     })
 }
 
+/// Número máximo de tareas cambiadas que se emiten como task-delta; por
+/// encima de este umbral se emite queue-updated (con su debounce existente).
+const QUEUE_DELTA_MAX_CHANGED_TASKS: usize = 20;
+
+fn emit_queue_mutation(app: &AppHandle, mutation: &QueueMutation) {
+    if mutation.changed.is_empty() {
+        return;
+    }
+    if mutation.changed.len() <= QUEUE_DELTA_MAX_CHANGED_TASKS {
+        queue_task_delta(app, &mutation.changed);
+    } else {
+        queue_queue_snapshot(app, mutation.tasks.clone());
+    }
+}
+
 #[tauri::command]
 async fn pause_queue(
     app: AppHandle,
@@ -2795,6 +2863,237 @@ async fn cancel_tasks(
             ),
             None,
         );
+    }
+    Ok(mutation.tasks)
+}
+
+/// Pausa solo las tareas de un lote, sin afectar a otros lotes.
+#[tauri::command]
+async fn pause_batch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+) -> Result<Vec<DownloadTask>, String> {
+    let gid = group_id.trim();
+    if gid.is_empty() {
+        return Err("El identificador del lote no es válido.".to_string());
+    }
+    let mutation = state.queue.pause_batch(gid).await.map_err(|error| {
+        emit_log(
+            &app,
+            "error",
+            format!("No se pudo guardar la cola: {error}"),
+            None,
+        );
+        error
+    })?;
+    emit_queue_mutation(&app, &mutation);
+    if !mutation.changed.is_empty() {
+        emit_log(&app, "info", "Lote pausado.", None);
+    }
+    Ok(mutation.tasks)
+}
+
+/// Reanuda las tareas pausadas o fallidas de un lote.
+#[tauri::command]
+async fn resume_batch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+) -> Result<Vec<DownloadTask>, String> {
+    let gid = group_id.trim();
+    if gid.is_empty() {
+        return Err("El identificador del lote no es válido.".to_string());
+    }
+    let mutation = state.queue.resume_batch(gid).await.map_err(|error| {
+        emit_log(
+            &app,
+            "error",
+            format!("No se pudo guardar la cola: {error}"),
+            None,
+        );
+        error
+    })?;
+    emit_queue_mutation(&app, &mutation);
+    state.control_tx.send_replace(QueueControl::Running);
+    emit_control_event(&app, QueueControl::Running);
+    if !mutation.changed.is_empty() {
+        emit_log(&app, "info", "Lote reanudado.", None);
+    }
+    Ok(mutation.tasks)
+}
+
+/// Detiene/cancela las tareas no completadas de un lote.
+#[tauri::command]
+async fn cancel_batch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+) -> Result<Vec<DownloadTask>, String> {
+    let gid = group_id.trim();
+    if gid.is_empty() {
+        return Err("El identificador del lote no es válido.".to_string());
+    }
+    let mutation = state.queue.cancel_batch(gid).await.map_err(|error| {
+        emit_log(
+            &app,
+            "error",
+            format!("No se pudo guardar la cola: {error}"),
+            None,
+        );
+        error
+    })?;
+    emit_queue_mutation(&app, &mutation);
+    if !mutation.changed.is_empty() {
+        emit_log(&app, "info", "Lote detenido.", None);
+    }
+    Ok(mutation.tasks)
+}
+
+/// Cambia la prioridad de una o varias tareas individuales.
+#[tauri::command]
+async fn set_task_priority(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+    priority: TaskPriority,
+) -> Result<Vec<DownloadTask>, String> {
+    let ids: Vec<String> = ids
+        .into_iter()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
+    if ids.is_empty() {
+        return Err("Selecciona al menos una tarea válida.".to_string());
+    }
+    let mutation = state
+        .queue
+        .set_priority(QueueSelection::Tasks(ids), priority)
+        .await
+        .map_err(|error| {
+            emit_log(
+                &app,
+                "error",
+                format!("No se pudo guardar la cola: {error}"),
+                None,
+            );
+            error
+        })?;
+    emit_queue_mutation(&app, &mutation);
+    if !mutation.changed.is_empty() {
+        emit_log(&app, "info", "Prioridad de tareas actualizada.", None);
+    }
+    Ok(mutation.tasks)
+}
+
+/// Cambia la prioridad de todas las tareas de un lote.
+#[tauri::command]
+async fn set_batch_priority(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+    priority: TaskPriority,
+) -> Result<Vec<DownloadTask>, String> {
+    let gid = group_id.trim();
+    if gid.is_empty() {
+        return Err("El identificador del lote no es válido.".to_string());
+    }
+    let mutation = state
+        .queue
+        .set_priority(QueueSelection::Group(gid.to_string()), priority)
+        .await
+        .map_err(|error| {
+            emit_log(
+                &app,
+                "error",
+                format!("No se pudo guardar la cola: {error}"),
+                None,
+            );
+            error
+        })?;
+    emit_queue_mutation(&app, &mutation);
+    if !mutation.changed.is_empty() {
+        emit_log(&app, "info", "Prioridad del lote actualizada.", None);
+    }
+    Ok(mutation.tasks)
+}
+
+/// Mueve al inicio de la cola una tarea o un lote completo.
+#[tauri::command]
+async fn move_to_top(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ids: Option<Vec<String>>,
+    group_id: Option<String>,
+) -> Result<Vec<DownloadTask>, String> {
+    let gid = group_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let task_ids: Vec<String> = ids
+        .unwrap_or_default()
+        .into_iter()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
+    let selection = match (gid, task_ids.is_empty()) {
+        (Some(_), false) => {
+            return Err("Indica tareas individuales o un lote, no ambos.".to_string());
+        }
+        (Some(gid), true) => QueueSelection::Group(gid),
+        (None, false) => QueueSelection::Tasks(task_ids),
+        (None, true) => {
+            return Err("Selecciona al menos una tarea o un lote.".to_string());
+        }
+    };
+    let mutation = state.queue.move_to_top(selection).await.map_err(|error| {
+        emit_log(
+            &app,
+            "error",
+            format!("No se pudo guardar la cola: {error}"),
+            None,
+        );
+        error
+    })?;
+    emit_queue_mutation(&app, &mutation);
+    if !mutation.changed.is_empty() {
+        emit_log(&app, "info", "Elemento movido al inicio de la cola.", None);
+    }
+    Ok(mutation.tasks)
+}
+
+/// Reordena la cola según las claves ordenadas recibidas del drag & drop.
+#[tauri::command]
+async fn reorder_queue(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ordered_keys: Vec<String>,
+) -> Result<Vec<DownloadTask>, String> {
+    let ordered_keys: Vec<String> = ordered_keys
+        .into_iter()
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty())
+        .collect();
+    if ordered_keys.is_empty() {
+        return Err("El nuevo orden de la cola está vacío.".to_string());
+    }
+    let mutation = state
+        .queue
+        .reorder_queue(&ordered_keys)
+        .await
+        .map_err(|error| {
+            emit_log(
+                &app,
+                "error",
+                format!("No se pudo guardar la cola: {error}"),
+                None,
+            );
+            error
+        })?;
+    emit_queue_mutation(&app, &mutation);
+    if !mutation.changed.is_empty() {
+        emit_log(&app, "info", "Orden de la cola actualizado.", None);
     }
     Ok(mutation.tasks)
 }
@@ -3369,6 +3668,7 @@ async fn save_preferences(
     app: AppHandle,
     state: State<'_, AppState>,
     max_concurrent_downloads: Option<u8>,
+    max_connections_per_download: Option<u8>,
     speed_limit_kbps: Option<u64>,
     organize_by_platform: Option<bool>,
     minimize_to_tray: Option<bool>,
@@ -3387,10 +3687,14 @@ async fn save_preferences(
     let mut config = state.config.lock().await;
     let mut updated = config.clone();
     if let Some(value) = max_concurrent_downloads {
-        updated.max_concurrent_downloads = normalize_max_concurrent(value);
+        updated.max_concurrent_downloads = validate_max_concurrent(value)?;
+    }
+    if let Some(value) = max_connections_per_download {
+        updated.max_connections_per_download = validate_max_connections(value)?;
     }
     if let Some(value) = speed_limit_kbps {
-        updated.speed_limit_kbps = normalize_speed_limit(Some(value));
+        validate_speed_limit_kbps(value)?;
+        updated.speed_limit_kbps = (value > 0).then_some(value);
     }
     if let Some(value) = organize_by_platform {
         updated.organize_by_platform = value;
@@ -3452,6 +3756,54 @@ async fn save_preferences(
     sync_runtime_preferences(&app, &state, &updated);
     emit_config_updated(&app, &updated);
     emit_log(&app, "info", "Preferencias guardadas.", None);
+    Ok(public_config)
+}
+
+/// Aplica y persiste los límites rápidos de la barra de estado. Valida los
+/// rangos en Rust y actualiza el motor en caliente.
+#[tauri::command]
+async fn update_runtime_limits(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    max_concurrent: u8,
+    max_connections_per_download: u8,
+    speed_limit_enabled: bool,
+    speed_limit_kbps: u64,
+) -> Result<PublicConfig, String> {
+    let concurrency = validate_max_concurrent(max_concurrent)?;
+    let connections = validate_max_connections(max_connections_per_download)?;
+    validate_speed_limit_kbps(speed_limit_kbps)?;
+    let speed_limit = if speed_limit_enabled && speed_limit_kbps > 0 {
+        Some(speed_limit_kbps)
+    } else {
+        None
+    };
+
+    let mut config = state.config.lock().await;
+    let mut updated = config.clone();
+    updated.max_concurrent_downloads = concurrency;
+    updated.max_connections_per_download = connections;
+    updated.speed_limit_kbps = speed_limit;
+
+    state
+        .config_store
+        .save_settings(&updated)
+        .map_err(|error| {
+            let safe_error = redact_config_secrets(&error, &updated);
+            emit_log(
+                &app,
+                "error",
+                format!("No se pudieron guardar los límites de ejecución: {safe_error}"),
+                None,
+            );
+            safe_error
+        })?;
+    *config = updated.clone();
+    let public_config = PublicConfig::from_config(&config);
+    drop(config);
+    sync_runtime_preferences(&app, &state, &updated);
+    emit_config_updated(&app, &updated);
+    emit_log(&app, "info", "Límites de ejecución actualizados.", None);
     Ok(public_config)
 }
 
@@ -4211,6 +4563,13 @@ fn main() {
             pause_tasks,
             resume_tasks,
             cancel_tasks,
+            pause_batch,
+            resume_batch,
+            cancel_batch,
+            set_task_priority,
+            set_batch_priority,
+            move_to_top,
+            reorder_queue,
             stop_queue,
             open_folder,
             remove_tasks,
@@ -4222,6 +4581,7 @@ fn main() {
             save_pixiv_token_manual,
             clear_x_session,
             save_preferences,
+            update_runtime_limits,
             set_youtube_cookies_browser,
             update_yt_dlp,
             get_yt_dlp_version,
@@ -4287,7 +4647,7 @@ mod tests {
         config.youtube_cookies_browser = Some("Chrome".to_string());
         config.default_youtube_quality = "720p".to_string();
         normalize_loaded_config(&mut config);
-        assert_eq!(config.max_concurrent_downloads, 4);
+        assert_eq!(config.max_concurrent_downloads, 8);
         assert_eq!(config.speed_limit_kbps, Some(500));
         assert_eq!(config.youtube_cookies_browser.as_deref(), Some("chrome"));
         assert_eq!(config.default_youtube_quality, "720");
@@ -4295,6 +4655,37 @@ mod tests {
         config.default_youtube_quality = "invalida".to_string();
         normalize_loaded_config(&mut config);
         assert_eq!(config.default_youtube_quality, "best");
+
+        config.max_connections_per_download = 0;
+        normalize_loaded_config(&mut config);
+        assert_eq!(config.max_connections_per_download, 1);
+        config.max_connections_per_download = 99;
+        normalize_loaded_config(&mut config);
+        assert_eq!(config.max_connections_per_download, 16);
+    }
+
+    #[test]
+    fn test_status_bar_limits_validation_rejects_out_of_range() {
+        assert_eq!(validate_max_concurrent(1).unwrap(), 1);
+        assert_eq!(validate_max_concurrent(8).unwrap(), 8);
+        assert!(validate_max_concurrent(0).is_err());
+        assert!(validate_max_concurrent(9).is_err());
+
+        assert_eq!(validate_max_connections(1).unwrap(), 1);
+        assert_eq!(validate_max_connections(16).unwrap(), 16);
+        assert!(validate_max_connections(0).is_err());
+        assert!(validate_max_connections(17).is_err());
+
+        assert_eq!(validate_speed_limit_kbps(0).unwrap(), 0);
+        assert_eq!(
+            validate_speed_limit_kbps(MAX_SPEED_LIMIT_KBPS).unwrap(),
+            MAX_SPEED_LIMIT_KBPS
+        );
+        assert!(validate_speed_limit_kbps(MAX_SPEED_LIMIT_KBPS + 1).is_err());
+
+        let legacy = AppConfig::default();
+        assert_eq!(legacy.max_connections_per_download, 4);
+        assert_eq!(legacy.max_concurrent_downloads, 2);
     }
 
     #[test]
@@ -4845,6 +5236,8 @@ mod tests {
             embed_thumbnail: true,
             youtube_quality: None,
             youtube_cookies_browser: None,
+            priority: crate::models::TaskPriority::Normal,
+            queue_order: 0,
         }
     }
 
