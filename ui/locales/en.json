@@ -120,7 +120,10 @@
     "fatalTitle": "Could not start the interface",
     "fatalApiUnavailable": "The Tauri API is unavailable. Open MediaGlass as a desktop application.",
     "fatalInitialState": "Could not load the initial state: {error}",
-    "fatalUnexpected": "Unexpected error starting the interface: {error}"
+    "fatalUnexpected": "Unexpected error starting the interface: {error}",
+    "library": "Library",
+    "titleLibrary": "Library",
+    "subtitleLibrary": "Play your downloaded music, videos and images"
   },
   "omnibar": {
     "formAria": "Quick link capture",
@@ -370,7 +373,14 @@
     "extractPasswordFile": "The file {name} needs a password to be extracted.",
     "extractStarted": "Extracting archive...",
     "extractCompleted": "Archive extracted successfully.",
-    "extractNeedsPassword": "The archive requires a password to extract."
+    "extractNeedsPassword": "The archive requires a password to extract.",
+    "typeFilterLabel": "Type",
+    "typeFilterTitle": "Filter downloads by content type",
+    "typeAll": "All",
+    "typeAudio": "Audio",
+    "typeVideo": "Video",
+    "typeImage": "Images",
+    "typeOther": "Files"
   },
   "linkgrabber": {
     "heading": "Queued packages",
@@ -730,7 +740,14 @@
     "loadError": "Could not load the media file.",
     "playbackError": "Could not play the media file.",
     "previewAria": "Media preview",
-    "pause": "Pause"
+    "pause": "Pause",
+    "shuffleOffTitle": "Enable shuffle",
+    "shuffleOnTitle": "Disable shuffle",
+    "repeatNoneTitle": "Repeat: off",
+    "repeatAllTitle": "Repeat: all tracks",
+    "repeatOneTitle": "Repeat: current track",
+    "fileMissing": "The file is no longer available or was moved; skipping to the next track.",
+    "allTracksUnavailable": "No playable tracks remain in the queue."
   },
   "resolver": {
     "analyzing": "Analyzing {label}",
@@ -743,5 +760,41 @@
     "bannerAria": "Link analysis in progress",
     "cancel": "Cancel",
     "cancelAria": "Cancel link analysis"
+  },
+  "library": {
+    "tabsAria": "Filter library by content type",
+    "tabAll": "All",
+    "tabAudio": "Audio",
+    "tabPlaylists": "Playlists",
+    "tabVideo": "Video",
+    "tabImages": "Images",
+    "searchPlaceholder": "Search your library...",
+    "searchAria": "Search media files in the library",
+    "searchClear": "Clear library search",
+    "audioEyebrow": "Audio",
+    "audioTitle": "Audio tracks",
+    "audioHeaderCount": "Audio tracks ({count})",
+    "playAll": "Play all",
+    "shuffle": "Shuffle",
+    "playAllAria": "Play all tracks in {title}",
+    "shuffleAria": "Shuffle tracks in {title}",
+    "contentAria": "Downloaded media files",
+    "emptyTitle": "Your library is empty",
+    "emptyText": "Completed media files will appear here automatically.",
+    "emptyPlaylistsTitle": "No playlists yet",
+    "emptyPlaylistsText": "Batches with 2 or more completed audio files are grouped here as playlists.",
+    "emptyFilteredTitle": "No library results",
+    "emptyFilteredText": "No media files match this tab.",
+    "emptyFilteredSearchText": "No files match \"{query}\" in this tab.",
+    "typeAudio": "Audio",
+    "typeVideo": "Video",
+    "typeImage": "Image",
+    "typeOther": "File",
+    "play": "Play",
+    "preview": "View",
+    "playAria": "Play {name}",
+    "previewAria": "View {name}",
+    "playlistFallbackTitle": "Playlist",
+    "playlistTrackCount": "{count} tracks"
   }
 }

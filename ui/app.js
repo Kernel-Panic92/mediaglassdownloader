@@ -42,6 +42,7 @@
   const GITHUB_ISSUES_URL = GITHUB_REPO_URL + "/issues";
   const GPL_LICENSE_URL = "https://www.gnu.org/licenses/gpl-3.0.html";
   const DOWNLOADS_FILTER_KEY = "mediaglass.downloads.filter";
+  const DOWNLOADS_TYPE_FILTER_KEY = "mediaglass.downloads.typeFilter";
   const DOWNLOADS_SORT_KEY = "mediaglass.downloads.sort";
   const DOWNLOADS_SORT_DIRECTION_KEY = "mediaglass.downloads.sortDirection";
   const DOWNLOADS_SORT_OPTIONS = [
@@ -87,11 +88,25 @@
   const AUTO_AUDIO_PLATFORMS = ["YouTube Music", "SoundCloud", "Bandcamp"];
   const AUDIO_FORMATS = ["mp3", "m4a", "opus", "flac"];
   const AUDIO_QUALITIES = ["best", "320", "192", "128"];
+  const AUDIO_MEDIA_EXTENSIONS = new Set([
+    "mp3",
+    "m4a",
+    "aac",
+    "opus",
+    "ogg",
+    "flac",
+    "wav",
+  ]);
+  const VIDEO_MEDIA_EXTENSIONS = new Set(["mp4", "webm", "mkv", "mov"]);
+  const IMAGE_MEDIA_EXTENSIONS = new Set(["png", "jpg", "jpeg", "webp", "gif"]);
   const SPEED_HISTORY_LIMIT = 120;
   const SPEED_CHART_WIDTH = 640;
   const SPEED_CHART_BASELINE = 128;
   const SPEED_CHART_TOP = 14;
   const DOWNLOADS_PAGE_SIZE = 80;
+  const LIBRARY_PAGE_SIZE = 60;
+  const LIBRARY_TABS = ["all", "audio", "playlists", "video", "images"];
+  const DOWNLOADS_TYPE_FILTERS = ["all", "audio", "video", "image", "other"];
   const GRABBER_PAGE_SIZE = 50;
   // Máximo de filas DOM por página del Capturador (tarjetas de paquete + tareas).
   const GRABBER_MAX_ROWS_PER_PAGE = 80;
@@ -155,7 +170,14 @@
     filter: "all",
     downloadsSortKey: "manual",
     downloadsSortDirection: "asc",
+    downloadsTypeFilter: "all",
     dragState: null,
+    libraryTab: "all",
+    librarySearchQuery: "",
+    libraryPage: 0,
+    libraryPageCount: 1,
+    libraryAudioIds: [],
+    libraryRenderedKey: "",
     extractionStatus: new Map(),
     extractPasswordTaskId: null,
     archivePasswordsBusy: false,
@@ -299,7 +321,22 @@
       "select-all-checkbox",
       "queue-search-input",
       "queue-search-clear",
+      "downloads-type-filter",
       "downloads-sort-select",
+      "library-search-input",
+      "library-search-clear",
+      "library-audio-header",
+      "library-audio-title",
+      "library-play-all-btn",
+      "library-shuffle-all-btn",
+      "library-content",
+      "library-empty",
+      "library-empty-title",
+      "library-empty-text",
+      "library-pagination",
+      "library-prev-page",
+      "library-next-page",
+      "library-page-info",
       "downloads-sort-direction",
       "downloads-sort-direction-label",
       "status-max-concurrent",
@@ -538,6 +575,7 @@
     state.filter = readStoredFilter() || "all";
     state.downloadsSortKey = readStoredDownloadsSortKey();
     state.downloadsSortDirection = readStoredDownloadsSortDirection();
+    state.downloadsTypeFilter = readStoredDownloadsTypeFilter();
     syncFilterPills();
     syncDownloadsSortControls();
     syncRuntimeLimitControls();
@@ -1071,6 +1109,7 @@
     updateConfigUi();
     syncPreferencesInputs();
     syncDownloadsSortControls();
+    syncDownloadsTypeFilterControl();
   }
 
   function normalizeConfig(config) {
@@ -1189,6 +1228,32 @@
     }
     if (els.prefLanguage) {
       els.prefLanguage.addEventListener("change", handleLanguageChange);
+    }
+    if (els.downloadsTypeFilter) {
+      els.downloadsTypeFilter.addEventListener("change", handleDownloadsTypeFilterChange);
+    }
+    for (const tab of document.querySelectorAll(".library-tab")) {
+      tab.addEventListener("click", () => {
+        setLibraryTab(tab.dataset.libraryTab || "all");
+      });
+    }
+    if (els.librarySearchInput) {
+      els.librarySearchInput.addEventListener("input", handleLibrarySearchInput);
+    }
+    if (els.librarySearchClear) {
+      els.librarySearchClear.addEventListener("click", handleLibrarySearchClear);
+    }
+    if (els.libraryPrevPage) {
+      els.libraryPrevPage.addEventListener("click", () => changeLibraryPage(-1));
+    }
+    if (els.libraryNextPage) {
+      els.libraryNextPage.addEventListener("click", () => changeLibraryPage(1));
+    }
+    if (els.libraryPlayAllBtn) {
+      els.libraryPlayAllBtn.addEventListener("click", () => playLibraryAudioQueue(false));
+    }
+    if (els.libraryShuffleAllBtn) {
+      els.libraryShuffleAllBtn.addEventListener("click", () => playLibraryAudioQueue(true));
     }
     if (els.downloadsSortSelect) {
       els.downloadsSortSelect.addEventListener("change", handleDownloadsSortKeyChange);
@@ -1654,6 +1719,7 @@
     dashboard: { titleKey: "nav.titleDashboard", subtitleKey: "nav.subtitleDashboard" },
     linkgrabber: { titleKey: "nav.titleLinkgrabber", subtitleKey: "nav.subtitleLinkgrabber" },
     downloads: { titleKey: "nav.titleDownloads", subtitleKey: "nav.subtitleDownloads" },
+    library: { titleKey: "nav.titleLibrary", subtitleKey: "nav.subtitleLibrary" },
     log: { titleKey: "nav.titleLog", subtitleKey: "nav.subtitleLog" },
     accounts: { titleKey: "nav.titleAccounts", subtitleKey: "nav.subtitleAccounts" },
     config: { titleKey: "nav.titleConfig", subtitleKey: "nav.subtitleConfig" },
@@ -1667,6 +1733,7 @@
     if (state.searchOpen && state.activeView !== view) {
       closeSearchPanel();
     }
+    const previousView = state.activeView;
     state.activeView = view;
     for (const panel of els.viewPanels) {
       panel.hidden = panel.dataset.viewPanel !== view;
@@ -1684,6 +1751,11 @@
     els.viewSubtitle.textContent = t(VIEW_META[view].subtitleKey);
     els.mainBody.classList.toggle("is-console", view === "log");
     els.mainBody.scrollTop = 0;
+    if (view === "library") {
+      renderLibrary();
+    } else if (previousView === "library") {
+      teardownLibraryView();
+    }
     if (view === "log") {
       scrollLogsToBottom();
     }
@@ -2630,6 +2702,38 @@
     }
   }
 
+  function readStoredDownloadsTypeFilter() {
+    try {
+      const raw = window.localStorage.getItem(DOWNLOADS_TYPE_FILTER_KEY);
+      return raw && DOWNLOADS_TYPE_FILTERS.includes(raw) ? raw : "all";
+    } catch (_error) {
+      return "all";
+    }
+  }
+
+  function persistDownloadsTypeFilter(filter) {
+    try {
+      window.localStorage.setItem(DOWNLOADS_TYPE_FILTER_KEY, filter);
+    } catch (_error) {
+      // localStorage puede no estar disponible; el filtro sigue activo en memoria.
+    }
+  }
+
+  function syncDownloadsTypeFilterControl() {
+    if (els.downloadsTypeFilter && els.downloadsTypeFilter.value !== state.downloadsTypeFilter) {
+      els.downloadsTypeFilter.value = state.downloadsTypeFilter;
+    }
+  }
+
+  function handleDownloadsTypeFilterChange() {
+    const raw = els.downloadsTypeFilter ? els.downloadsTypeFilter.value : "all";
+    state.downloadsTypeFilter = DOWNLOADS_TYPE_FILTERS.includes(raw) ? raw : "all";
+    state.downloadsPage = 0;
+    persistDownloadsTypeFilter(state.downloadsTypeFilter);
+    syncDownloadsTypeFilterControl();
+    applyVisibility();
+  }
+
   function handleDownloadsSortKeyChange() {
     const raw = els.downloadsSortSelect ? els.downloadsSortSelect.value : "manual";
     state.downloadsSortKey = DOWNLOADS_SORT_OPTIONS.includes(raw) ? raw : "manual";
@@ -2685,21 +2789,34 @@
     return hasOwn(ranks, key) ? ranks[key] : 5;
   }
 
-  function taskMediaTypeKey(task) {
-    if (task && task.audio_only) {
+  function classifyTaskMediaType(task) {
+    if (!task) {
+      return "other";
+    }
+    if (task.audio_only === true) {
       return "audio";
     }
-    const value = taskOpenablePath(task) || (task && task.file_name) || "";
-    const match = /\.([a-z0-9]+)$/i.exec(String(value));
+    const value =
+      taskOpenablePath(task) ||
+      (typeof task.file_name === "string" && task.file_name) ||
+      (typeof task.dest_path === "string" && task.dest_path) ||
+      "";
+    const match = /\.([a-z0-9]+)$/i.exec(String(value).trim());
     const extension = match ? match[1].toLowerCase() : "";
-    const media = PLAYABLE_MEDIA_RULES[extension];
-    if (media) {
-      return media.kind;
+    if (AUDIO_MEDIA_EXTENSIONS.has(extension)) {
+      return "audio";
     }
-    if (["zip", "rar", "7z", "tar", "gz"].includes(extension)) {
-      return "archive";
+    if (VIDEO_MEDIA_EXTENSIONS.has(extension)) {
+      return "video";
     }
-    return extension || "other";
+    if (IMAGE_MEDIA_EXTENSIONS.has(extension)) {
+      return "image";
+    }
+    return "other";
+  }
+
+  function taskMediaTypeKey(task) {
+    return classifyTaskMediaType(task);
   }
 
   function taskSortText(task) {
@@ -5483,6 +5600,477 @@
     }
   }
 
+  /* ---------------------------------------------------------------------
+     Issue #24: Biblioteca de archivos descargados
+     --------------------------------------------------------------------- */
+
+  function librarySearchTerms() {
+    const query = normalizeSearchText(state.librarySearchQuery);
+    return query ? query.split(/\s+/).filter(Boolean) : [];
+  }
+
+  function taskMatchesLibrarySearch(task, terms) {
+    if (!terms || terms.length === 0) {
+      return true;
+    }
+    const parts = [
+      task.title,
+      task.file_name,
+      task.provider,
+      task.group_title,
+      task.group_id,
+      task.dest_path,
+    ].filter((value) => typeof value === "string" && value);
+    const haystack = normalizeSearchText(parts.join(" "));
+    return terms.every((term) => haystack.includes(term));
+  }
+
+  function libraryMediaEntries() {
+    const entries = [];
+    for (const task of state.tasks) {
+      if (statusInfo(task.status).key !== "completed") {
+        continue;
+      }
+      const type = classifyTaskMediaType(task);
+      if (type !== "audio" && type !== "video" && type !== "image") {
+        continue;
+      }
+      entries.push({
+        task,
+        type,
+        groupId: taskGroupId(task),
+        groupTitle: taskGroupTitle(task),
+      });
+    }
+    return entries;
+  }
+
+  function buildLibraryPlaylists(audioEntries) {
+    const groups = new Map();
+    for (const entry of audioEntries) {
+      let bucket = groups.get(entry.groupId);
+      if (!bucket) {
+        bucket = {
+          groupId: entry.groupId,
+          title: entry.groupTitle || t("library.playlistFallbackTitle"),
+          tasks: [],
+        };
+        groups.set(entry.groupId, bucket);
+      }
+      bucket.tasks.push(entry.task);
+    }
+    const playlists = [];
+    for (const bucket of groups.values()) {
+      if (bucket.tasks.length >= 2) {
+        playlists.push(bucket);
+      }
+    }
+    return playlists;
+  }
+
+  function playlistMatchesSearch(playlist, terms) {
+    if (!terms || terms.length === 0) {
+      return true;
+    }
+    const title = normalizeSearchText(playlist.title || "");
+    if (terms.every((term) => title.includes(term))) {
+      return true;
+    }
+    return playlist.tasks.some((task) => taskMatchesLibrarySearch(task, terms));
+  }
+
+  function libraryTypeLabel(type) {
+    if (type === "audio") {
+      return t("library.typeAudio");
+    }
+    if (type === "video") {
+      return t("library.typeVideo");
+    }
+    if (type === "image") {
+      return t("library.typeImage");
+    }
+    return t("library.typeOther");
+  }
+
+  function makeLibraryThumb(coverTask, fallbackGlyph) {
+    const wrapper = makeElement("div", "library-thumb");
+    const image = makeElement("img", "item-thumb library-thumb-img");
+    image.alt = "";
+    image.loading = "lazy";
+    image.decoding = "async";
+    image.hidden = true;
+    const fallback = makeElement("span", "library-thumb-fallback", fallbackGlyph);
+    fallback.setAttribute("aria-hidden", "true");
+    wrapper.appendChild(image);
+    wrapper.appendChild(fallback);
+    if (coverTask && coverTask.thumbnail_url) {
+      applyThumbnail(image, coverTask.thumbnail_url);
+    }
+    return wrapper;
+  }
+
+  function libraryPlayer() {
+    const player = window.MediaGlassPlayer;
+    if (!player || typeof player.openTask !== "function") {
+      return null;
+    }
+    return player;
+  }
+
+  function openLibraryAudioTask(task) {
+    const player = libraryPlayer();
+    if (!player) {
+      return;
+    }
+    const queueIds = libraryMediaEntries()
+      .filter((entry) => entry.type === "audio")
+      .map((entry) => entry.task.id);
+    if (!queueIds.includes(task.id)) {
+      queueIds.unshift(task.id);
+    }
+    player.openTask(task.id, { queue: queueIds, shuffle: false });
+  }
+
+  function openLibraryMediaTask(task, type) {
+    const player = libraryPlayer();
+    if (!player) {
+      return;
+    }
+    if (type === "audio") {
+      openLibraryAudioTask(task);
+    } else {
+      player.openTask(task.id);
+    }
+  }
+
+  function openLibraryAudioQueue(ids, shuffle) {
+    const player = libraryPlayer();
+    const queueIds = Array.isArray(ids) ? ids.filter((id) => typeof id === "string" && id) : [];
+    if (!player || queueIds.length === 0) {
+      return;
+    }
+    const firstId = shuffle
+      ? queueIds[Math.floor(Math.random() * queueIds.length)]
+      : queueIds[0];
+    player.openTask(firstId, { queue: queueIds, shuffle: Boolean(shuffle) });
+  }
+
+  function playLibraryAudioQueue(shuffle) {
+    const ids = libraryMediaEntries()
+      .filter(
+        (entry) =>
+          entry.type === "audio" &&
+          taskMatchesLibrarySearch(entry.task, librarySearchTerms())
+      )
+      .map((entry) => entry.task.id);
+    openLibraryAudioQueue(ids, shuffle);
+  }
+
+  function createLibraryMediaCard(entry) {
+    const { task, type } = entry;
+    const card = makeElement(
+      "article",
+      "library-card library-media-card library-media-" + type
+    );
+    card.dataset.libraryCard = "media";
+    card.dataset.taskId = task.id;
+    card.dataset.mediaType = type;
+    const glyph = type === "audio" ? "♪" : type === "video" ? "▶" : "▣";
+    card.appendChild(makeLibraryThumb(task, glyph));
+    const body = makeElement("div", "library-card-body");
+    const titleText =
+      (typeof task.title === "string" && task.title.trim()) ||
+      (typeof task.file_name === "string" && task.file_name) ||
+      task.id;
+    const title = makeElement("p", "library-card-title", titleText);
+    title.title = titleText;
+    body.appendChild(title);
+    const metaParts = [];
+    if (typeof task.provider === "string" && task.provider.trim()) {
+      metaParts.push(task.provider.trim());
+    }
+    metaParts.push(libraryTypeLabel(type));
+    if (typeof task.file_name === "string" && task.file_name && task.file_name !== titleText) {
+      metaParts.push(task.file_name);
+    }
+    const dedupedMeta = [];
+    for (const part of metaParts) {
+      if (part && !dedupedMeta.includes(part)) {
+        dedupedMeta.push(part);
+      }
+    }
+    body.appendChild(makeElement("p", "library-card-meta", dedupedMeta.join(" · ")));
+    const actions = makeElement("div", "library-card-actions");
+    const actionButton = makeElement(
+      "button",
+      "btn btn-glass btn-tiny library-card-action-btn",
+      type === "audio" ? t("library.play") : t("library.preview")
+    );
+    actionButton.type = "button";
+    actionButton.dataset.libraryAction = type === "audio" ? "play" : "preview";
+    actionButton.setAttribute(
+      "aria-label",
+      type === "audio"
+        ? t("library.playAria", { name: titleText })
+        : t("library.previewAria", { name: titleText })
+    );
+    actionButton.addEventListener("click", (event) => {
+      event.stopPropagation();
+      openLibraryMediaTask(task, type);
+    });
+    actions.appendChild(actionButton);
+    body.appendChild(actions);
+    card.appendChild(body);
+    return card;
+  }
+
+  function createLibraryPlaylistCard(playlist) {
+    const tasks = playlist.tasks;
+    const ids = tasks.map((task) => task.id);
+    const cover =
+      tasks.find((task) => typeof task.thumbnail_url === "string" && task.thumbnail_url) ||
+      tasks[0];
+    const card = makeElement("article", "library-card library-playlist-card");
+    card.dataset.libraryCard = "playlist";
+    card.dataset.groupId = playlist.groupId;
+    card.appendChild(makeLibraryThumb(cover, "♫"));
+    const body = makeElement("div", "library-card-body");
+    const title = makeElement(
+      "p",
+      "library-card-title",
+      playlist.title || t("library.playlistFallbackTitle")
+    );
+    title.title = title.textContent;
+    body.appendChild(title);
+    body.appendChild(
+      makeElement(
+        "p",
+        "library-card-meta",
+        t("library.playlistTrackCount", { count: tasks.length })
+      )
+    );
+    const actions = makeElement("div", "library-card-actions");
+    const playAll = makeElement(
+      "button",
+      "btn btn-primary btn-tiny library-playlist-play-all",
+      t("library.playAll")
+    );
+    playAll.type = "button";
+    playAll.dataset.libraryAction = "playlist-play-all";
+    playAll.setAttribute("aria-label", t("library.playAllAria", { title: playlist.title }));
+    playAll.addEventListener("click", (event) => {
+      event.stopPropagation();
+      openLibraryAudioQueue(ids, false);
+    });
+    const shuffle = makeElement(
+      "button",
+      "btn btn-glass btn-tiny library-playlist-shuffle",
+      t("library.shuffle")
+    );
+    shuffle.type = "button";
+    shuffle.dataset.libraryAction = "playlist-shuffle";
+    shuffle.setAttribute("aria-label", t("library.shuffleAria", { title: playlist.title }));
+    shuffle.addEventListener("click", (event) => {
+      event.stopPropagation();
+      openLibraryAudioQueue(ids, true);
+    });
+    actions.appendChild(playAll);
+    actions.appendChild(shuffle);
+    body.appendChild(actions);
+    card.appendChild(body);
+    return card;
+  }
+
+  function syncLibraryTabs() {
+    const current = LIBRARY_TABS.includes(state.libraryTab) ? state.libraryTab : "all";
+    state.libraryTab = current;
+    for (const tab of document.querySelectorAll(".library-tab")) {
+      const active = tab.dataset.libraryTab === current;
+      tab.classList.toggle("is-active", active);
+      tab.setAttribute("aria-selected", active ? "true" : "false");
+    }
+  }
+
+  function setLibraryTab(tab) {
+    const next = LIBRARY_TABS.includes(tab) ? tab : "all";
+    state.libraryTab = next;
+    state.libraryPage = 0;
+    renderLibrary();
+  }
+
+  function handleLibrarySearchInput() {
+    state.librarySearchQuery = els.librarySearchInput ? els.librarySearchInput.value : "";
+    state.libraryPage = 0;
+    if (els.librarySearchClear) {
+      els.librarySearchClear.hidden = state.librarySearchQuery.length === 0;
+    }
+    renderLibrary();
+  }
+
+  function handleLibrarySearchClear() {
+    if (els.librarySearchInput) {
+      els.librarySearchInput.value = "";
+      els.librarySearchInput.focus();
+    }
+    handleLibrarySearchInput();
+  }
+
+  function changeLibraryPage(delta) {
+    const pageCount = Math.max(1, state.libraryPageCount || 1);
+    const next = Math.max(0, Math.min(pageCount - 1, state.libraryPage + delta));
+    if (next === state.libraryPage) {
+      return;
+    }
+    state.libraryPage = next;
+    renderLibrary();
+    if (els.mainBody) {
+      els.mainBody.scrollTop = 0;
+    }
+  }
+
+  function teardownLibraryView() {
+    if (els.libraryContent) {
+      releaseThumbnailsIn(els.libraryContent);
+      els.libraryContent.replaceChildren();
+    }
+    state.libraryRenderedKey = "";
+  }
+
+  function renderLibrary() {
+    if (!els.libraryContent) {
+      return;
+    }
+    syncLibraryTabs();
+    releaseThumbnailsIn(els.libraryContent);
+    els.libraryContent.replaceChildren();
+    if (els.librarySearchClear) {
+      els.librarySearchClear.hidden = state.librarySearchQuery.length === 0;
+    }
+    const terms = librarySearchTerms();
+    const baseEntries = libraryMediaEntries();
+    const noMedia = baseEntries.length === 0;
+    const allAudio = baseEntries.filter((entry) => entry.type === "audio");
+    const allPlaylists = buildLibraryPlaylists(allAudio);
+    const audioEntries = allAudio.filter((entry) =>
+      taskMatchesLibrarySearch(entry.task, terms)
+    );
+    const videoEntries = baseEntries.filter(
+      (entry) => entry.type === "video" && taskMatchesLibrarySearch(entry.task, terms)
+    );
+    const imageEntries = baseEntries.filter(
+      (entry) => entry.type === "image" && taskMatchesLibrarySearch(entry.task, terms)
+    );
+    const filteredPlaylists = allPlaylists.filter((playlist) =>
+      playlistMatchesSearch(playlist, terms)
+    );
+    const tab = state.libraryTab;
+    const items = [];
+    if (tab === "all" || tab === "playlists") {
+      for (const playlist of filteredPlaylists) {
+        items.push({ kind: "playlist", playlist });
+      }
+    }
+    if (tab === "all" || tab === "audio") {
+      for (const entry of audioEntries) {
+        items.push({ kind: "media", entry });
+      }
+    }
+    if (tab === "all" || tab === "video") {
+      for (const entry of videoEntries) {
+        items.push({ kind: "media", entry });
+      }
+    }
+    if (tab === "all" || tab === "images") {
+      for (const entry of imageEntries) {
+        items.push({ kind: "media", entry });
+      }
+    }
+
+    const showAudioHeader = (tab === "all" || tab === "audio") && audioEntries.length > 0;
+    if (els.libraryAudioHeader) {
+      setHidden(els.libraryAudioHeader, !showAudioHeader);
+    }
+    if (showAudioHeader) {
+      setText(
+        els.libraryAudioTitle,
+        t("library.audioHeaderCount", { count: audioEntries.length })
+      );
+      if (els.libraryPlayAllBtn) {
+        els.libraryPlayAllBtn.disabled = audioEntries.length === 0;
+      }
+      if (els.libraryShuffleAllBtn) {
+        els.libraryShuffleAllBtn.disabled = audioEntries.length === 0;
+      }
+    }
+    state.libraryAudioIds = audioEntries.map((entry) => entry.task.id);
+
+    const totalItems = items.length;
+    const pageCount = Math.max(1, Math.ceil(totalItems / LIBRARY_PAGE_SIZE));
+    state.libraryPageCount = pageCount;
+    state.libraryPage = Math.max(0, Math.min(state.libraryPage, pageCount - 1));
+    const showEmpty = totalItems === 0;
+    if (els.libraryEmpty) {
+      setHidden(els.libraryEmpty, !showEmpty);
+      if (showEmpty) {
+        if (noMedia) {
+          setText(els.libraryEmptyTitle, t("library.emptyTitle"));
+          setText(els.libraryEmptyText, t("library.emptyText"));
+        } else if (tab === "playlists") {
+          setText(els.libraryEmptyTitle, t("library.emptyPlaylistsTitle"));
+          setText(els.libraryEmptyText, t("library.emptyPlaylistsText"));
+        } else {
+          const query = state.librarySearchQuery.trim();
+          setText(els.libraryEmptyTitle, t("library.emptyFilteredTitle"));
+          setText(
+            els.libraryEmptyText,
+            query
+              ? t("library.emptyFilteredSearchText", { query })
+              : t("library.emptyFilteredText")
+          );
+        }
+      }
+    }
+    setHidden(els.libraryContent, showEmpty);
+    if (!showEmpty) {
+      const pageStart = state.libraryPage * LIBRARY_PAGE_SIZE;
+      const pageItems = items.slice(pageStart, pageStart + LIBRARY_PAGE_SIZE);
+      const fragment = document.createDocumentFragment();
+      for (const item of pageItems) {
+        if (item.kind === "playlist") {
+          fragment.appendChild(createLibraryPlaylistCard(item.playlist));
+        } else {
+          fragment.appendChild(createLibraryMediaCard(item.entry));
+        }
+      }
+      els.libraryContent.appendChild(fragment);
+      state.libraryRenderedKey = "library:" + activeLocale() + ":" + tab + ":" + state.libraryPage;
+    }
+    if (els.libraryPagination) {
+      const showPagination = totalItems > LIBRARY_PAGE_SIZE;
+      setHidden(els.libraryPagination, !showPagination);
+      if (showPagination) {
+        const pageStart = state.libraryPage * LIBRARY_PAGE_SIZE;
+        const pageEnd = Math.min(totalItems, pageStart + LIBRARY_PAGE_SIZE);
+        setText(
+          els.libraryPageInfo,
+          t("common.paginationInfo", {
+            from: pageStart + 1,
+            to: pageEnd,
+            total: totalItems,
+            page: state.libraryPage + 1,
+            pages: pageCount,
+          })
+        );
+        if (els.libraryPrevPage) {
+          els.libraryPrevPage.disabled = state.libraryPage <= 0;
+        }
+        if (els.libraryNextPage) {
+          els.libraryNextPage.disabled = state.libraryPage >= pageCount - 1;
+        }
+      }
+    }
+  }
+
   function handleClipboardUrlDetected(payload) {
     const url = payload && typeof payload.url === "string" ? payload.url.trim() : "";
     if (!url) {
@@ -7043,6 +7631,9 @@
     updateFilterCounts();
     updateDashboard();
     updateControls();
+    if (state.activeView === "library") {
+      renderLibrary();
+    }
   }
 
   function readStoredFilter() {
@@ -7099,7 +7690,16 @@
   }
 
   function matchesCurrentView(task, group, terms) {
-    return matchesFilter(task, state.filter) && taskMatchesSearch(task, group, terms);
+    if (!matchesFilter(task, state.filter)) {
+      return false;
+    }
+    if (
+      state.downloadsTypeFilter !== "all" &&
+      classifyTaskMediaType(task) !== state.downloadsTypeFilter
+    ) {
+      return false;
+    }
+    return taskMatchesSearch(task, group, terms);
   }
 
   function visibleTaskIdsForCurrentView() {
@@ -8193,6 +8793,9 @@
       updateQueueSummary();
       updateFilterCounts();
       updateControls();
+      if (state.activeView === "library") {
+        renderLibrary();
+      }
     }
   }
 
