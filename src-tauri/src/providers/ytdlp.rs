@@ -1287,6 +1287,8 @@ fn build_ytdlp_tasks_with_audio(
                     embed_thumbnail,
                     youtube_quality: Some(quality.as_str().to_string()),
                     youtube_cookies_browser: cookies_browser.map(str::to_string),
+                    priority: crate::models::TaskPriority::Normal,
+                    queue_order: 0,
                 }
             })
             .collect()
@@ -1338,6 +1340,8 @@ fn build_ytdlp_tasks_with_audio(
             embed_thumbnail,
             youtube_quality: Some(quality.as_str().to_string()),
             youtube_cookies_browser: cookies_browser.map(str::to_string),
+            priority: crate::models::TaskPriority::Normal,
+            queue_order: 0,
         }]
     }
 }

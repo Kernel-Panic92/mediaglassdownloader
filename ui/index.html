@@ -409,6 +409,25 @@
                     <input id="select-all-checkbox" type="checkbox" />
                     <span data-i18n="downloads.selectAll">Seleccionar todos los filtrados</span>
                   </label>
+                  <div class="downloads-sort-controls" role="group" data-i18n-aria="downloads.sortGroupAria" aria-label="Ordenar descargas">
+                    <label class="downloads-sort-label" for="downloads-sort-select" data-i18n="downloads.sortBy">Ordenar por</label>
+                    <select id="downloads-sort-select" class="sort-select" data-i18n-title="downloads.sortSelectTitle" title="Criterio de ordenamiento de las descargas">
+                      <option value="manual" data-i18n="downloads.sortManual">Manual</option>
+                      <option value="name" data-i18n="downloads.sortName">Nombre</option>
+                      <option value="platform" data-i18n="downloads.sortPlatform">Plataforma</option>
+                      <option value="media_type" data-i18n="downloads.sortMediaType">Tipo de archivo</option>
+                      <option value="size" data-i18n="downloads.sortSize">Tamaño</option>
+                      <option value="status" data-i18n="downloads.sortStatus">Estado</option>
+                      <option value="created_at" data-i18n="downloads.sortCreatedAt">Fecha de creación</option>
+                    </select>
+                    <button id="downloads-sort-direction" class="btn btn-glass btn-tiny sort-direction-btn" type="button" data-i18n-aria="downloads.sortDirectionAria" aria-label="Invertir dirección del orden" data-i18n-title="downloads.sortDirectionToggleTitle" title="Invertir orden (Asc / Desc)">
+                      <span id="downloads-sort-direction-label">Asc</span>
+                      <svg class="sort-direction-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                        <path d="M12 5v14" />
+                        <path d="m6 11 6-6 6 6" />
+                      </svg>
+                    </button>
+                  </div>
                   <p id="queue-summary" class="queue-summary" aria-live="polite" data-i18n="dashboard.noTasks">Sin tareas</p>
                 </div>
               </div>
@@ -600,13 +619,21 @@
                   <div class="config-fields">
                     <div class="pref-grid">
                       <label class="pref-field" for="pref-max-concurrent">
-                        <span data-i18n="settings.maxConcurrent">Descargas simultáneas (1–4)</span>
+                        <span data-i18n="settings.maxConcurrent">Descargas simultáneas (1–8)</span>
                         <select id="pref-max-concurrent" class="youtube-quality-select">
                           <option value="1">1</option>
                           <option value="2">2</option>
                           <option value="3">3</option>
                           <option value="4">4</option>
+                          <option value="5">5</option>
+                          <option value="6">6</option>
+                          <option value="7">7</option>
+                          <option value="8">8</option>
                         </select>
+                      </label>
+                      <label class="pref-field" for="pref-max-connections">
+                        <span data-i18n="settings.maxConnections">Conexiones por descarga (1–16)</span>
+                        <input id="pref-max-connections" class="text-input" type="number" min="1" max="16" step="1" value="4" inputmode="numeric" />
                       </label>
                       <label class="pref-field" for="pref-speed-limit">
                         <span data-i18n="settings.speedLimit">Límite de velocidad (KB/s, 0 = ilimitado)</span>
@@ -904,6 +931,27 @@ https://www.gnu.org/licenses/gpl-3.0.html</pre>
           <strong id="status-progress">0% · 0 / 0</strong>
           <div class="status-mini-bar" aria-hidden="true"><div id="status-progress-fill"></div></div>
         </div>
+        <div class="status-runtime-controls" role="group" data-i18n-aria="common.runtimeLimitsAria" aria-label="Límites rápidos de descarga">
+          <label class="status-runtime-field status-runtime-number" for="status-max-concurrent" data-i18n-title="common.statusConcurrentTitle" title="Descargas simultáneas (1–8)">
+            <span class="status-runtime-label" data-i18n="common.statusConcurrent">Simultáneas</span>
+            <input id="status-max-concurrent" class="status-runtime-input" type="number" min="1" max="8" step="1" value="2" inputmode="numeric" data-i18n-aria="common.statusConcurrentAria" aria-label="Descargas simultáneas" />
+          </label>
+          <label class="status-runtime-field status-runtime-number" for="status-max-connections" data-i18n-title="common.statusConnectionsTitle" title="Conexiones por descarga (1–16)">
+            <span class="status-runtime-label" data-i18n="common.statusConnections">Conexiones</span>
+            <input id="status-max-connections" class="status-runtime-input" type="number" min="1" max="16" step="1" value="4" inputmode="numeric" data-i18n-aria="common.statusConnectionsAria" aria-label="Conexiones por descarga" />
+          </label>
+          <div class="status-runtime-field status-speed-control" data-i18n-title="common.statusSpeedTitle" title="Límite de velocidad de descarga">
+            <button id="status-speed-toggle" class="status-speed-toggle" type="button" role="switch" aria-checked="false" data-i18n-aria="common.statusSpeedToggleAria" aria-label="Activar o desactivar el límite de velocidad" data-i18n-title="common.statusSpeedToggleTitle" title="Activar o desactivar límite de velocidad">
+              <span class="status-speed-toggle-thumb" aria-hidden="true"></span>
+            </button>
+            <span class="status-runtime-label" data-i18n="common.statusSpeed">Velocidad</span>
+            <input id="status-speed-value" class="status-runtime-input status-speed-input" type="number" min="0" max="1048576" step="1" value="0" inputmode="decimal" disabled data-i18n-aria="common.statusSpeedValueAria" aria-label="Valor del límite de velocidad" />
+            <select id="status-speed-unit" class="status-unit-select" disabled data-i18n-aria="common.statusSpeedUnitAria" aria-label="Unidad del límite de velocidad">
+              <option value="KB" data-i18n="common.speedUnitKb">KB/s</option>
+              <option value="MB" data-i18n="common.speedUnitMb">MB/s</option>
+            </select>
+          </div>
+        </div>
         <button id="resolve-pill" class="status-group resolve-pill" type="button" hidden data-i18n-aria="resolver.pillAria" aria-label="Ver análisis de enlaces en curso" data-i18n-title="resolver.pillTitle" title="Ir a la vista de destino">
           <span class="resolve-spinner" aria-hidden="true"></span>
           <span id="resolve-pill-text" class="resolve-pill-text" aria-live="polite"></span>
@@ -1197,6 +1245,7 @@ https://www.gnu.org/licenses/gpl-3.0.html</pre>
     <template id="group-template">
       <article class="group-card" data-group-id="">
         <div class="group-head">
+          <button class="drag-handle group-drag-handle" type="button" data-i18n-title="downloads.dragHandleTitle" title="Arrastrar para reordenar" data-i18n-aria="downloads.dragHandleAria" aria-label="Arrastrar para reordenar el lote">⋮⋮</button>
           <label class="select-check group-select" data-i18n-title="downloads.groupSelectTitle" title="Seleccionar todas las tareas del lote">
             <input class="group-checkbox" type="checkbox" data-i18n-aria="downloads.groupSelectAria" aria-label="Seleccionar todas las tareas del lote" />
           </label>
@@ -1231,6 +1280,34 @@ https://www.gnu.org/licenses/gpl-3.0.html</pre>
             </button>
           </div>
         </div>
+        <div class="group-batch-bar" role="group" data-i18n-aria="downloads.groupBatchAria" aria-label="Controles del lote">
+          <div class="group-batch-actions">
+            <button class="batch-ghost group-batch-btn" type="button" data-group-action="pause" data-i18n-title="downloads.groupPauseTitle" title="Pausar las tareas activas o en cola de este lote" data-i18n-aria="downloads.groupPauseAria" aria-label="Pausar lote">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M9 5v14" /><path d="M15 5v14" /></svg>
+              <span data-i18n="common.pause">Pausar</span>
+            </button>
+            <button class="batch-ghost group-batch-btn" type="button" data-group-action="resume" data-i18n-title="downloads.groupResumeTitle" title="Reanudar las tareas pausadas o fallidas de este lote" data-i18n-aria="downloads.groupResumeAria" aria-label="Reanudar lote">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M20 12a8 8 0 1 1-2.34-5.66" /><path d="M20 4v5h-5" /></svg>
+              <span data-i18n="downloads.batchResume">Reanudar</span>
+            </button>
+            <button class="batch-ghost group-batch-btn group-batch-danger" type="button" data-group-action="cancel" data-i18n-title="downloads.groupCancelTitle" title="Detener las tareas no completadas de este lote" data-i18n-aria="downloads.groupCancelAria" aria-label="Detener lote">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="8" /><path d="m9 9 6 6" /><path d="m15 9-6 6" /></svg>
+              <span data-i18n="downloads.groupStop">Detener</span>
+            </button>
+          </div>
+          <label class="priority-control group-priority-control">
+            <span class="sr-only" data-i18n="downloads.priorityLabel">Prioridad</span>
+            <select class="priority-select group-priority-select" data-priority="normal" data-i18n-aria="downloads.groupPriorityAria" aria-label="Prioridad del lote" data-i18n-title="downloads.priorityTitle" title="Prioridad del lote">
+              <option value="high" data-i18n="downloads.priorityHigh">Alta</option>
+              <option value="normal" data-i18n="downloads.priorityNormal">Normal</option>
+              <option value="low" data-i18n="downloads.priorityLow">Baja</option>
+            </select>
+          </label>
+          <button class="batch-ghost group-move-top-btn" type="button" data-group-action="top" data-i18n-title="downloads.moveToTopTitle" title="Mover este lote al inicio de la cola" data-i18n-aria="downloads.groupMoveTopAria" aria-label="Mover lote al inicio">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 19V5" /><path d="m6 11 6-6 6 6" /></svg>
+            <span data-i18n="downloads.moveToTop">Mover al inicio</span>
+          </button>
+        </div>
         <div class="group-progress-row">
           <div class="group-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
             <div class="group-progress-fill"></div>
@@ -1243,6 +1320,7 @@ https://www.gnu.org/licenses/gpl-3.0.html</pre>
 
     <template id="task-template">
       <li class="task-item status-queued">
+        <button class="drag-handle task-drag-handle" type="button" data-i18n-title="downloads.dragHandleTitle" title="Arrastrar para reordenar" data-i18n-aria="downloads.dragHandleAria" aria-label="Arrastrar para reordenar la tarea">⋮⋮</button>
         <label class="select-check task-select" data-i18n-title="downloads.taskSelectTitle" title="Seleccionar tarea">
           <input class="task-checkbox" type="checkbox" data-i18n-aria="downloads.taskSelectAria" aria-label="Seleccionar tarea" />
         </label>
@@ -1261,6 +1339,11 @@ https://www.gnu.org/licenses/gpl-3.0.html</pre>
             <div class="task-progress-fill"></div>
           </div>
           <div class="task-footer">
+            <select class="priority-select task-priority-select" data-priority="normal" data-i18n-aria="downloads.taskPriorityAria" aria-label="Prioridad de la tarea" data-i18n-title="downloads.priorityTitle" title="Prioridad de la tarea">
+              <option value="high" data-i18n="downloads.priorityHigh">Alta</option>
+              <option value="normal" data-i18n="downloads.priorityNormal">Normal</option>
+              <option value="low" data-i18n="downloads.priorityLow">Baja</option>
+            </select>
             <span class="task-bytes"></span>
             <span class="task-attempts" hidden></span>
             <span class="task-error" hidden></span>
@@ -1286,6 +1369,10 @@ https://www.gnu.org/licenses/gpl-3.0.html</pre>
               <span class="task-folder-label" data-i18n="downloads.groupOpenLabel">Abrir carpeta</span>
             </button>
             <button class="btn btn-ghost btn-tiny task-open-btn" type="button" hidden data-i18n="downloads.taskOpenFile">Abrir archivo</button>
+            <button class="btn btn-ghost btn-tiny task-top-btn" type="button" data-i18n-title="downloads.moveToTopTitle" title="Mover esta tarea al inicio de la cola" data-i18n-aria="downloads.taskMoveTopAria" aria-label="Mover tarea al inicio">
+              <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 19V5" /><path d="m6 11 6-6 6 6" /></svg>
+              <span data-i18n="downloads.moveToTopShort">Al inicio</span>
+            </button>
           <button class="btn btn-ghost btn-tiny task-remove-btn" type="button" data-i18n-aria="downloads.taskRemoveAria" aria-label="Eliminar tarea" data-i18n-title="downloads.taskRemoveTitle" title="Eliminar esta tarea de la cola">
             <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
               <path d="M4 7h16" />

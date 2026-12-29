@@ -706,6 +706,8 @@ fn tasks_for_media(
             youtube_quality: None,
 
             youtube_cookies_browser: None,
+            priority: crate::models::TaskPriority::Normal,
+            queue_order: 0,
         });
     }
 
