@@ -3231,6 +3231,54 @@ async fn reorder_queue(
     ))
 }
 
+fn queue_selection_from_kind(kind: &str, id: &str) -> Result<QueueSelection, String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return Err("El identificador del elemento de la cola está vacío.".to_string());
+    }
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "group" => Ok(QueueSelection::Group(trimmed.to_string())),
+        "task" => Ok(QueueSelection::Tasks(vec![trimmed.to_string()])),
+        _ => Err("Tipo de elemento de cola no válido.".to_string()),
+    }
+}
+
+/// Mueve un lote o tarea justo antes/después de otro usando orden disperso.
+#[tauri::command]
+async fn move_queue_item(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source_kind: String,
+    source_id: String,
+    target_kind: String,
+    target_id: String,
+    after: bool,
+) -> Result<QueueDeltaResponse, String> {
+    let source = queue_selection_from_kind(&source_kind, &source_id)?;
+    let target = queue_selection_from_kind(&target_kind, &target_id)?;
+    let mutation = state
+        .queue
+        .move_relative(source, target, after)
+        .await
+        .map_err(|error| {
+            emit_log(
+                &app,
+                "error",
+                format!("No se pudo guardar la cola: {error}"),
+                None,
+            );
+            error
+        })?;
+    if !mutation.changed.is_empty() {
+        emit_log(&app, "info", "Elemento movido en la cola.", None);
+    }
+    let total_count = state.queue.task_count().await;
+    Ok(QueueDeltaResponse::from_changed(
+        mutation.changed,
+        total_count,
+    ))
+}
+
 /// Detiene todas las descargas activas y en cola, dejándolas pausadas.
 #[tauri::command]
 async fn stop_queue(
@@ -5125,6 +5173,7 @@ fn main() {
             set_task_priority,
             set_batch_priority,
             move_to_top,
+            move_queue_item,
             reorder_queue,
             stop_queue,
             open_folder,

@@ -70,6 +70,8 @@ pub const QUEUE_WAL_FILE_NAME: &str = "queue.wal.jsonl";
 pub const WAL_COMPACT_THRESHOLD_OPS: usize = 500;
 /// Tiempo máximo que un WAL con actividad puede permanecer sin compactarse.
 pub const WAL_COMPACT_INTERVAL: Duration = Duration::from_secs(60);
+/// Espaciado disperso para queue_order: deja huecos para reordenar en O(k).
+pub const QUEUE_ORDER_STEP: u64 = 1024;
 
 /// Entrada incremental del WAL de la cola.
 #[allow(clippy::large_enum_variant)]
@@ -509,6 +511,105 @@ fn upsert_entry(changed: &[DownloadTask]) -> Option<WalEntry> {
     }
 }
 
+/// Resuelve una selección de cola a IDs de tareas existentes.
+fn selection_task_ids(
+    tasks: &[DownloadTask],
+    selection: QueueSelection,
+) -> Result<Vec<String>, String> {
+    match selection {
+        QueueSelection::Tasks(ids) => {
+            let mut out = Vec::new();
+            for raw in ids {
+                let id = raw.trim();
+                if id.is_empty() || out.iter().any(|existing| existing == id) {
+                    continue;
+                }
+                if tasks.iter().any(|task| task.id == id) {
+                    out.push(id.to_string());
+                }
+            }
+            Ok(out)
+        }
+        QueueSelection::Group(group_id) => {
+            let gid = group_id.trim();
+            if gid.is_empty() {
+                return Err("El identificador del lote no es válido.".to_string());
+            }
+            let mut members: Vec<(u64, usize, String)> = tasks
+                .iter()
+                .enumerate()
+                .filter(|(_, task)| task.group_id.trim() == gid)
+                .map(|(index, task)| (task.queue_order, index, task.id.clone()))
+                .collect();
+            members.sort();
+            Ok(members.into_iter().map(|(_, _, id)| id).collect())
+        }
+    }
+}
+
+/// Calcula hasta `count` valores de queue_order estrictamente entre `prev` y `next`.
+/// Devuelve `None` si no hay hueco suficiente y hace falta reindexar.
+fn assign_sparse_orders(prev: Option<u64>, next: Option<u64>, count: usize) -> Option<Vec<u64>> {
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    let count_u64 = count as u64;
+    let mut out = Vec::with_capacity(count);
+    match (prev, next) {
+        (None, Some(next_order)) => {
+            if next_order <= count_u64 {
+                return None;
+            }
+            let step = next_order / (count_u64 + 1);
+            if step == 0 {
+                return None;
+            }
+            for index in 1..=count_u64 {
+                let value = step.checked_mul(index)?;
+                if value == 0 || value >= next_order {
+                    return None;
+                }
+                out.push(value);
+            }
+        }
+        (Some(prev_order), Some(next_order)) => {
+            if next_order <= prev_order {
+                return None;
+            }
+            let gap = next_order - prev_order;
+            if gap <= count_u64 {
+                return None;
+            }
+            let step = gap / (count_u64 + 1);
+            if step == 0 {
+                return None;
+            }
+            for index in 1..=count_u64 {
+                let value = prev_order.checked_add(step.checked_mul(index)?)?;
+                if value <= prev_order || value >= next_order {
+                    return None;
+                }
+                out.push(value);
+            }
+        }
+        (Some(prev_order), None) => {
+            let mut current = prev_order;
+            for _ in 0..count {
+                current = current.checked_add(QUEUE_ORDER_STEP)?;
+                out.push(current);
+            }
+        }
+        (None, None) => {
+            let mut current = 0u64;
+            for _ in 0..count {
+                current = current.checked_add(QUEUE_ORDER_STEP)?;
+                out.push(current);
+            }
+        }
+    }
+    Some(out)
+}
+
 /// Cola en memoria respaldada por queue.json + queue.wal.jsonl.
 pub struct QueueManager {
     store: QueueStore,
@@ -763,7 +864,7 @@ impl QueueManager {
             }
             backfill_group_fields(&mut task);
             if task.queue_order == 0 {
-                next_order = next_order.saturating_add(1);
+                next_order = next_order.saturating_add(QUEUE_ORDER_STEP);
                 task.queue_order = next_order;
             } else if task.queue_order > next_order {
                 next_order = task.queue_order;
@@ -1440,42 +1541,13 @@ impl QueueManager {
     }
 
     /// Mueve al inicio de la cola las tareas indicadas o todo un lote,
-    /// normalizando queue_order de forma determinista desde 1.
+    /// usando queue_order disperso cuando hay hueco antes del primero.
     pub async fn move_to_top(
         &self,
         selection: QueueSelection,
     ) -> Result<QueueDeltaMutation, String> {
         let mut tasks = self.tasks.lock().await;
-        let mut target_ids: Vec<String> = Vec::new();
-        match selection {
-            QueueSelection::Tasks(ids) => {
-                for raw in ids {
-                    let id = raw.trim();
-                    if id.is_empty() {
-                        continue;
-                    }
-                    if tasks.iter().any(|task| task.id == id)
-                        && !target_ids.iter().any(|existing| existing == id)
-                    {
-                        target_ids.push(id.to_string());
-                    }
-                }
-            }
-            QueueSelection::Group(group_id) => {
-                let gid = group_id.trim();
-                if gid.is_empty() {
-                    return Err("El identificador del lote no es válido.".to_string());
-                }
-                let mut members: Vec<(u64, usize, String)> = tasks
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, task)| task.group_id.trim() == gid)
-                    .map(|(index, task)| (task.queue_order, index, task.id.clone()))
-                    .collect();
-                members.sort();
-                target_ids = members.into_iter().map(|(_, _, id)| id).collect();
-            }
-        }
+        let target_ids = selection_task_ids(&tasks, selection)?;
         if target_ids.is_empty() {
             return Ok(QueueDeltaMutation {
                 changed: Vec::new(),
@@ -1489,8 +1561,7 @@ impl QueueManager {
             .map(|(index, task)| (task.queue_order, index, task.id.clone()))
             .collect();
         remaining.sort();
-        let mut ordered_ids = target_ids;
-        ordered_ids.extend(remaining.into_iter().map(|(_, _, id)| id));
+        let next_order = remaining.first().map(|(order, _, _)| *order);
         let index_by_id: HashMap<String, usize> = tasks
             .iter()
             .enumerate()
@@ -1498,15 +1569,153 @@ impl QueueManager {
             .collect();
         let mut changed = Vec::new();
         let mut rollback: Vec<(usize, u64)> = Vec::new();
-        for (position, id) in ordered_ids.iter().enumerate() {
-            let Some(index) = index_by_id.get(id).copied() else {
-                continue;
-            };
-            let desired = position as u64 + 1;
-            if tasks[index].queue_order != desired {
-                rollback.push((index, tasks[index].queue_order));
-                tasks[index].queue_order = desired;
-                changed.push(tasks[index].clone());
+        if let Some(orders) = assign_sparse_orders(None, next_order, target_ids.len()) {
+            for (id, desired) in target_ids.iter().zip(orders) {
+                let Some(&index) = index_by_id.get(id) else {
+                    continue;
+                };
+                if tasks[index].queue_order != desired {
+                    rollback.push((index, tasks[index].queue_order));
+                    tasks[index].queue_order = desired;
+                    changed.push(tasks[index].clone());
+                }
+            }
+        } else {
+            let mut ordered_ids = target_ids;
+            ordered_ids.extend(remaining.into_iter().map(|(_, _, id)| id));
+            for (position, id) in ordered_ids.iter().enumerate() {
+                let Some(&index) = index_by_id.get(id) else {
+                    continue;
+                };
+                let desired = (position as u64 + 1).saturating_mul(QUEUE_ORDER_STEP);
+                if tasks[index].queue_order != desired {
+                    rollback.push((index, tasks[index].queue_order));
+                    tasks[index].queue_order = desired;
+                    changed.push(tasks[index].clone());
+                }
+            }
+        }
+        if !changed.is_empty() {
+            if let Some(entry) = upsert_entry(&changed) {
+                if let Err(error) = self.append_wal_for_tasks(&[entry], &tasks).await {
+                    for (index, previous_order) in rollback.into_iter().rev() {
+                        if let Some(task) = tasks.get_mut(index) {
+                            task.queue_order = previous_order;
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        drop(tasks);
+        if !changed.is_empty() {
+            self.notify.notify_one();
+        }
+        Ok(QueueDeltaMutation { changed })
+    }
+
+    /// Mueve un lote o tarea justo antes/después de otro lote o tarea.
+    /// Con orden disperso solo cambia queue_order de las tareas movidas; si no
+    /// hay hueco suficiente reindexa la cola con paso QUEUE_ORDER_STEP.
+    pub async fn move_relative(
+        &self,
+        source: QueueSelection,
+        target: QueueSelection,
+        after: bool,
+    ) -> Result<QueueDeltaMutation, String> {
+        let mut tasks = self.tasks.lock().await;
+        let mut source_ids = selection_task_ids(&tasks, source)?;
+        let target_ids = selection_task_ids(&tasks, target)?;
+        if source_ids.is_empty() || target_ids.is_empty() {
+            return Ok(QueueDeltaMutation {
+                changed: Vec::new(),
+            });
+        }
+        let source_set: HashSet<String> = source_ids.iter().cloned().collect();
+        if target_ids.iter().any(|id| source_set.contains(id)) {
+            return Ok(QueueDeltaMutation {
+                changed: Vec::new(),
+            });
+        }
+        let order_by_id: HashMap<String, (u64, usize)> = tasks
+            .iter()
+            .enumerate()
+            .map(|(index, task)| (task.id.clone(), (task.queue_order, index)))
+            .collect();
+        source_ids.sort_by_key(|id| {
+            order_by_id
+                .get(id)
+                .copied()
+                .unwrap_or((u64::MAX, usize::MAX))
+        });
+        let target_set: HashSet<String> = target_ids.iter().cloned().collect();
+        let mut remaining: Vec<(u64, usize, String)> = tasks
+            .iter()
+            .enumerate()
+            .filter(|(_, task)| !source_set.contains(&task.id))
+            .map(|(index, task)| (task.queue_order, index, task.id.clone()))
+            .collect();
+        remaining.sort();
+        let insertion_index = if after {
+            remaining
+                .iter()
+                .rposition(|(_, _, id)| target_set.contains(id))
+                .map(|index| index + 1)
+        } else {
+            remaining
+                .iter()
+                .position(|(_, _, id)| target_set.contains(id))
+        };
+        let Some(insert_index) = insertion_index else {
+            return Ok(QueueDeltaMutation {
+                changed: Vec::new(),
+            });
+        };
+        let prev = if insert_index == 0 {
+            None
+        } else {
+            remaining.get(insert_index - 1).map(|(order, _, _)| *order)
+        };
+        let next = remaining.get(insert_index).map(|(order, _, _)| *order);
+        let index_by_id: HashMap<String, usize> = tasks
+            .iter()
+            .enumerate()
+            .map(|(index, task)| (task.id.clone(), index))
+            .collect();
+        let mut changed = Vec::new();
+        let mut rollback: Vec<(usize, u64)> = Vec::new();
+        if let Some(orders) = assign_sparse_orders(prev, next, source_ids.len()) {
+            for (id, desired) in source_ids.iter().zip(orders) {
+                let Some(&index) = index_by_id.get(id) else {
+                    continue;
+                };
+                if tasks[index].queue_order != desired {
+                    rollback.push((index, tasks[index].queue_order));
+                    tasks[index].queue_order = desired;
+                    changed.push(tasks[index].clone());
+                }
+            }
+        } else {
+            let mut desired_ids: Vec<String> = Vec::with_capacity(tasks.len());
+            for (position, (_, _, id)) in remaining.iter().enumerate() {
+                if position == insert_index {
+                    desired_ids.extend(source_ids.iter().cloned());
+                }
+                desired_ids.push(id.clone());
+            }
+            if insert_index >= remaining.len() {
+                desired_ids.extend(source_ids.iter().cloned());
+            }
+            for (position, id) in desired_ids.iter().enumerate() {
+                let Some(&index) = index_by_id.get(id) else {
+                    continue;
+                };
+                let desired = (position as u64 + 1).saturating_mul(QUEUE_ORDER_STEP);
+                if tasks[index].queue_order != desired {
+                    rollback.push((index, tasks[index].queue_order));
+                    tasks[index].queue_order = desired;
+                    changed.push(tasks[index].clone());
+                }
             }
         }
         if !changed.is_empty() {
@@ -1903,7 +2112,7 @@ fn normalize_loaded_tasks(tasks: &mut [DownloadTask]) -> bool {
         .unwrap_or(0);
     for task in tasks.iter_mut() {
         if task.queue_order == 0 {
-            next_order = next_order.saturating_add(1);
+            next_order = next_order.saturating_add(QUEUE_ORDER_STEP);
             task.queue_order = next_order;
             changed = true;
         }
@@ -3096,7 +3305,7 @@ mod tests {
         assert_eq!(snapshot[0].id, task.id);
         assert_eq!(snapshot[0].status, task.status);
         assert_eq!(snapshot[0].priority, TaskPriority::Normal);
-        assert_eq!(snapshot[0].queue_order, 1);
+        assert_eq!(snapshot[0].queue_order, QUEUE_ORDER_STEP);
         assert!(!wal_path.exists());
         let migrated = fs::read(&queue_path).unwrap();
         assert_ne!(migrated, legacy);
@@ -3241,11 +3450,11 @@ mod tests {
 
         manager.add_tasks(vec![n1, h1, h2, n2, l1]).await.unwrap();
         let snapshot = manager.snapshot().await;
-        assert_eq!(order_of(&snapshot, "n1"), 1);
-        assert_eq!(order_of(&snapshot, "h1"), 2);
-        assert_eq!(order_of(&snapshot, "h2"), 3);
-        assert_eq!(order_of(&snapshot, "n2"), 4);
-        assert_eq!(order_of(&snapshot, "l1"), 5);
+        assert_eq!(order_of(&snapshot, "n1"), QUEUE_ORDER_STEP);
+        assert_eq!(order_of(&snapshot, "h1"), QUEUE_ORDER_STEP * 2);
+        assert_eq!(order_of(&snapshot, "h2"), QUEUE_ORDER_STEP * 3);
+        assert_eq!(order_of(&snapshot, "n2"), QUEUE_ORDER_STEP * 4);
+        assert_eq!(order_of(&snapshot, "l1"), QUEUE_ORDER_STEP * 5);
 
         let first = manager.claim_next().await.unwrap();
         assert_eq!(first.id, "h1");
@@ -3366,12 +3575,12 @@ mod tests {
             .move_to_top(QueueSelection::Tasks(vec!["t4".to_string()]))
             .await
             .unwrap();
-        assert_eq!(moved.changed.len(), 4);
+        assert_eq!(moved.changed.len(), 1);
         let moved_state = manager.snapshot().await;
-        assert_eq!(order_of(&moved_state, "t4"), 1);
-        assert_eq!(order_of(&moved_state, "t1"), 2);
-        assert_eq!(order_of(&moved_state, "t2"), 3);
-        assert_eq!(order_of(&moved_state, "t3"), 4);
+        assert_eq!(order_of(&moved_state, "t4"), 512);
+        assert_eq!(order_of(&moved_state, "t1"), QUEUE_ORDER_STEP);
+        assert_eq!(order_of(&moved_state, "t2"), QUEUE_ORDER_STEP * 2);
+        assert_eq!(order_of(&moved_state, "t3"), QUEUE_ORDER_STEP * 3);
         assert!(!queue_path.exists());
         assert!(wal_path.is_file());
 
@@ -3379,12 +3588,12 @@ mod tests {
             .move_to_top(QueueSelection::Group("g2".to_string()))
             .await
             .unwrap();
-        assert_eq!(moved_group.changed.len(), 3);
+        assert_eq!(moved_group.changed.len(), 2);
         let moved_group_state = manager.snapshot().await;
-        assert_eq!(order_of(&moved_group_state, "t4"), 1);
-        assert_eq!(order_of(&moved_group_state, "t3"), 2);
-        assert_eq!(order_of(&moved_group_state, "t1"), 3);
-        assert_eq!(order_of(&moved_group_state, "t2"), 4);
+        assert_eq!(order_of(&moved_group_state, "t4"), 341);
+        assert_eq!(order_of(&moved_group_state, "t3"), 682);
+        assert_eq!(order_of(&moved_group_state, "t1"), QUEUE_ORDER_STEP);
+        assert_eq!(order_of(&moved_group_state, "t2"), QUEUE_ORDER_STEP * 2);
 
         let reordered = manager
             .reorder_queue(&["group:g1".to_string(), "group:g2".to_string()])
@@ -3463,14 +3672,136 @@ mod tests {
         assert_eq!(snapshot.len(), 2);
         assert_eq!(snapshot[0].id, "legacy-1");
         assert_eq!(snapshot[0].priority, TaskPriority::Normal);
-        assert_eq!(snapshot[0].queue_order, 1);
+        assert_eq!(snapshot[0].queue_order, QUEUE_ORDER_STEP);
         assert_eq!(snapshot[1].id, "legacy-2");
         assert_eq!(snapshot[1].priority, TaskPriority::Normal);
-        assert_eq!(snapshot[1].queue_order, 2);
+        assert_eq!(snapshot[1].queue_order, QUEUE_ORDER_STEP * 2);
         assert_eq!(QueueStore::new(&queue_path).load().unwrap(), snapshot);
 
         let legacy_config: AppConfig =
             serde_json::from_str("{\"download_dir\":\"C:/Descargas\"}").unwrap();
         assert_eq!(legacy_config.max_connections_per_download, 4);
+    }
+
+    #[tokio::test]
+    async fn move_relative_sparse_only_changes_moved_batch_and_persists() {
+        let dir = TempDir::new();
+        let queue_path = dir.join("queue.json");
+        let wal_path = dir.join("queue.wal.jsonl");
+        let manager = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+
+        let mut tasks = Vec::new();
+        for index in 0..1000usize {
+            let id = format!("t{index}");
+            let file_name = format!("{id}.jpg");
+            let mut task = make_task(&id, dir.join(&file_name));
+            task.group_id = if index < 2 {
+                "batch-source".to_string()
+            } else if index == 500 {
+                "batch-target".to_string()
+            } else {
+                format!("batch-{}", index % 50)
+            };
+            task.group_title = task.group_id.clone();
+            tasks.push(task);
+        }
+        manager.add_tasks(tasks).await.unwrap();
+        let before = manager.snapshot().await;
+        assert_eq!(order_of(&before, "t0"), QUEUE_ORDER_STEP);
+        assert_eq!(order_of(&before, "t1"), QUEUE_ORDER_STEP * 2);
+        let target_order = order_of(&before, "t500");
+        let next_order = order_of(&before, "t501");
+
+        let moved = manager
+            .move_relative(
+                QueueSelection::Group("batch-source".to_string()),
+                QueueSelection::Tasks(vec!["t500".to_string()]),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(moved.changed.len(), 2);
+        assert!(moved
+            .changed
+            .iter()
+            .all(|task| task.id == "t0" || task.id == "t1"));
+        let after_move = manager.snapshot().await;
+        let t0_order = order_of(&after_move, "t0");
+        let t1_order = order_of(&after_move, "t1");
+        assert!(t0_order > target_order && t0_order < t1_order && t1_order < next_order);
+        assert_eq!(order_of(&after_move, "t2"), QUEUE_ORDER_STEP * 3);
+        assert_eq!(order_of(&after_move, "t500"), target_order);
+        assert!(!queue_path.exists());
+        assert!(wal_path.is_file());
+
+        let reloaded = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+        let persisted = reloaded.snapshot().await;
+        assert_eq!(order_of(&persisted, "t0"), t0_order);
+        assert_eq!(order_of(&persisted, "t1"), t1_order);
+        let persisted_orders: Vec<u64> = persisted.iter().map(|task| task.queue_order).collect();
+        assert!(persisted
+            .iter()
+            .all(|task| persisted_orders.contains(&task.queue_order)));
+        assert!(order_of(&persisted, "t500") < order_of(&persisted, "t0"));
+        assert!(order_of(&persisted, "t0") < order_of(&persisted, "t1"));
+        assert!(order_of(&persisted, "t1") < order_of(&persisted, "t501"));
+        assert_eq!(reloaded.claim_next().await.unwrap().id, "t2");
+    }
+
+    #[tokio::test]
+    async fn move_relative_reindexes_legacy_contiguous_queue_then_becomes_sparse() {
+        let dir = TempDir::new();
+        let queue_path = dir.join("queue.json");
+        let mut tasks = Vec::new();
+        for index in 1..=5usize {
+            let id = format!("legacy-{index}");
+            let file_name = format!("{id}.jpg");
+            let mut task = make_task(&id, dir.join(&file_name));
+            task.group_id = if index <= 2 {
+                "legacy-source".to_string()
+            } else {
+                format!("legacy-target-{index}")
+            };
+            task.queue_order = index as u64;
+            tasks.push(task);
+        }
+        fs::write(&queue_path, serde_json::to_vec_pretty(&tasks).unwrap()).unwrap();
+        let manager = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+
+        let fallback = manager
+            .move_relative(
+                QueueSelection::Group("legacy-source".to_string()),
+                QueueSelection::Tasks(vec!["legacy-5".to_string()]),
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(fallback.changed.len() > 2);
+        let after_fallback = manager.snapshot().await;
+        assert_eq!(order_of(&after_fallback, "legacy-3"), QUEUE_ORDER_STEP);
+        assert_eq!(order_of(&after_fallback, "legacy-4"), QUEUE_ORDER_STEP * 2);
+        assert_eq!(order_of(&after_fallback, "legacy-1"), QUEUE_ORDER_STEP * 3);
+        assert_eq!(order_of(&after_fallback, "legacy-2"), QUEUE_ORDER_STEP * 4);
+        assert_eq!(order_of(&after_fallback, "legacy-5"), QUEUE_ORDER_STEP * 5);
+
+        let sparse = manager
+            .move_relative(
+                QueueSelection::Tasks(vec!["legacy-1".to_string()]),
+                QueueSelection::Tasks(vec!["legacy-2".to_string()]),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(sparse.changed.len(), 1);
+        let after_sparse = manager.snapshot().await;
+        assert!(order_of(&after_sparse, "legacy-2") < order_of(&after_sparse, "legacy-1"));
+        assert!(order_of(&after_sparse, "legacy-1") < order_of(&after_sparse, "legacy-5"));
+
+        let reloaded = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+        let persisted = reloaded.snapshot().await;
+        assert!(order_of(&persisted, "legacy-3") < order_of(&persisted, "legacy-4"));
+        assert!(order_of(&persisted, "legacy-4") < order_of(&persisted, "legacy-2"));
+        assert!(order_of(&persisted, "legacy-2") < order_of(&persisted, "legacy-1"));
+        assert!(order_of(&persisted, "legacy-1") < order_of(&persisted, "legacy-5"));
     }
 }
