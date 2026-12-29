@@ -253,6 +253,8 @@
     accountsXCookiesKey: null,
     accountsXCookiesParams: null,
     accountsXCookiesError: false,
+    accountModalProvider: null,
+    accountModalReturnFocus: null,
     updatingCheck: false,
     updateChannelBusy: false,
     updateInfo: null,
@@ -394,10 +396,14 @@
       "accounts-pixiv-browser-btn",
       "accounts-pixiv-login-btn",
       "accounts-pixiv-login-label",
+      "accounts-pixiv-config-btn",
+      "accounts-pixiv-disconnect-btn",
       "accounts-x-status",
       "accounts-x-login-btn",
       "accounts-x-login-label",
       "accounts-x-forget-btn",
+      "accounts-x-config-btn",
+      "accounts-x-disconnect-btn",
       "accounts-x-login-status",
       "accounts-x-login-status-text",
       "accounts-x-auth-token",
@@ -406,9 +412,16 @@
       "accounts-x-import-cookies-btn",
       "accounts-x-cookies-file",
       "accounts-x-cookies-status",
+      "accounts-youtube-config-btn",
+      "accounts-youtube-cookies-status",
       "accounts-ytdlp-status",
       "accounts-youtube-browser",
       "accounts-ytdlp-version",
+      "accounts-ytdlp-update-btn",
+      "account-config-modal",
+      "account-config-dialog",
+      "account-config-title",
+      "account-config-close",
       "pref-language",
       "pref-max-concurrent",
       "pref-max-connections",
@@ -1088,6 +1101,8 @@
     state.accountsXCookiesKey = null;
     state.accountsXCookiesParams = null;
     state.accountsXCookiesError = false;
+    state.accountModalProvider = null;
+    state.accountModalReturnFocus = null;
     state.taskSpeeds.clear();
     state.selectedTaskIds.clear();
     state.extractionStatus.clear();
@@ -1351,8 +1366,14 @@
     els.forgetTokenBtn.addEventListener("click", handleForgetToken);
     els.accountsPixivBrowserBtn.addEventListener("click", handlePixivBrowserLogin);
     els.accountsPixivLoginBtn.addEventListener("click", handlePixivLogin);
+    if (els.accountsPixivDisconnectBtn) {
+      els.accountsPixivDisconnectBtn.addEventListener("click", handleForgetToken);
+    }
     els.accountsXLoginBtn.addEventListener("click", handleXLogin);
     els.accountsXForgetBtn.addEventListener("click", handleXForget);
+    if (els.accountsXDisconnectBtn) {
+      els.accountsXDisconnectBtn.addEventListener("click", handleXForget);
+    }
     els.accountsXSaveCookiesBtn.addEventListener("click", handleAccountsXSaveCookies);
     els.accountsXImportCookiesBtn.addEventListener("click", () => {
       if (els.accountsXCookiesFile) {
@@ -1363,6 +1384,24 @@
     els.accountsXCookiesFile.addEventListener("change", handleAccountsXImportCookies);
     els.accountsYoutubeBrowser.addEventListener("change", handleYoutubeBrowserChange);
     els.updateYtdlpBtn.addEventListener("click", handleUpdateYtDlp);
+    if (els.accountsYtdlpUpdateBtn) {
+      els.accountsYtdlpUpdateBtn.addEventListener("click", handleUpdateYtDlp);
+    }
+    for (const button of document.querySelectorAll("[data-account-configure]")) {
+      button.addEventListener("click", () => {
+        openAccountConfigModal(button.dataset.accountConfigure || "");
+      });
+    }
+    if (els.accountConfigModal) {
+      els.accountConfigModal.addEventListener("click", (event) => {
+        if (event.target === els.accountConfigModal) {
+          closeAccountConfigModal();
+        }
+      });
+    }
+    if (els.accountConfigClose) {
+      els.accountConfigClose.addEventListener("click", closeAccountConfigModal);
+    }
     if (els.youtubeQuality) {
       els.youtubeQuality.addEventListener("change", () => {
         state.qualityUserOverride = true;
@@ -1672,11 +1711,17 @@
       els.saveTokenBtn,
       els.accountsPixivBrowserBtn,
       els.accountsPixivLoginBtn,
+      els.accountsPixivConfigBtn,
+      els.accountsPixivDisconnectBtn,
       els.accountsXLoginBtn,
       els.accountsXForgetBtn,
+      els.accountsXConfigBtn,
+      els.accountsXDisconnectBtn,
+      els.accountsYoutubeConfigBtn,
       els.accountsXSaveCookiesBtn,
       els.accountsXImportCookiesBtn,
       els.updateYtdlpBtn,
+      els.accountsYtdlpUpdateBtn,
       els.newDownloadBtn,
       els.pauseBtn,
       els.retryBtn,
@@ -1706,6 +1751,9 @@
     if (els.tokenInput) {
       els.tokenInput.disabled = true;
     }
+    for (const button of document.querySelectorAll("[data-account-configure]")) {
+      button.disabled = true;
+    }
     if (els.folderInput) {
       els.folderInput.disabled = true;
     }
@@ -1732,6 +1780,9 @@
     }
     if (state.searchOpen && state.activeView !== view) {
       closeSearchPanel();
+    }
+    if (view !== "accounts" && isAccountConfigModalOpen()) {
+      closeAccountConfigModal();
     }
     const previousView = state.activeView;
     state.activeView = view;
@@ -1762,9 +1813,113 @@
     return true;
   }
 
+  const ACCOUNT_PROVIDER_NAMES = {
+    pixiv: "accounts.pixivName",
+    x: "accounts.xName",
+    youtube: "accounts.youtubeName",
+  };
+
+  function isAccountConfigModalOpen() {
+    return Boolean(els.accountConfigModal) && !els.accountConfigModal.hidden;
+  }
+
+  function clearAccountSensitiveInputs() {
+    if (els.tokenInput) {
+      els.tokenInput.value = "";
+    }
+    if (els.accountsXAuthToken) {
+      els.accountsXAuthToken.value = "";
+    }
+    if (els.accountsXCt0) {
+      els.accountsXCt0.value = "";
+    }
+  }
+
+  function setAccountConfigProvider(provider) {
+    const active = hasOwn(ACCOUNT_PROVIDER_NAMES, provider) ? provider : "";
+    state.accountModalProvider = active || null;
+    for (const section of document.querySelectorAll("[data-account-section]")) {
+      section.hidden = section.dataset.accountSection !== active;
+    }
+    if (els.accountConfigTitle) {
+      els.accountConfigTitle.textContent = active
+        ? t("accounts.modalTitle", { provider: t(ACCOUNT_PROVIDER_NAMES[active]) })
+        : t("accounts.configure");
+    }
+  }
+
+  function focusAccountConfigModal() {
+    const provider = state.accountModalProvider;
+    const section = provider
+      ? document.querySelector('[data-account-section="' + provider + '"]')
+      : null;
+    const target =
+      (section &&
+        section.querySelector(
+          "input:not([type='hidden']):not([disabled]), select:not([disabled]), button:not([hidden]):not([disabled])"
+        )) ||
+      els.accountConfigClose ||
+      els.accountConfigDialog;
+    if (target && typeof target.focus === "function") {
+      target.focus();
+    }
+  }
+
+  function openAccountConfigModal(provider) {
+    if (!els.accountConfigModal || !hasOwn(ACCOUNT_PROVIDER_NAMES, provider)) {
+      return;
+    }
+    state.accountModalReturnFocus =
+      document.activeElement && typeof document.activeElement.focus === "function"
+        ? document.activeElement
+        : null;
+    clearAccountSensitiveInputs();
+    setAccountConfigProvider(provider);
+    els.accountConfigModal.hidden = false;
+    updateAccountsUi();
+    updateAccountConfigModalTitle();
+    window.requestAnimationFrame(() => {
+      focusAccountConfigModal();
+    });
+  }
+
+  function updateAccountConfigModalTitle() {
+    if (!els.accountConfigTitle) {
+      return;
+    }
+    const provider = state.accountModalProvider;
+    els.accountConfigTitle.textContent =
+      provider && hasOwn(ACCOUNT_PROVIDER_NAMES, provider)
+        ? t("accounts.modalTitle", { provider: t(ACCOUNT_PROVIDER_NAMES[provider]) })
+        : t("accounts.configure");
+  }
+
+  function closeAccountConfigModal() {
+    if (!isAccountConfigModalOpen()) {
+      return;
+    }
+    clearAccountSensitiveInputs();
+    els.accountConfigModal.hidden = true;
+    state.accountModalProvider = null;
+    for (const section of document.querySelectorAll("[data-account-section]")) {
+      section.hidden = true;
+    }
+    const returnFocus = state.accountModalReturnFocus;
+    state.accountModalReturnFocus = null;
+    if (
+      returnFocus &&
+      returnFocus.isConnected &&
+      !returnFocus.disabled &&
+      typeof returnFocus.focus === "function"
+    ) {
+      returnFocus.focus();
+    }
+  }
+
   function isModalOpen() {
     return (
       (Boolean(els.newDownloadModal) && !els.newDownloadModal.hidden) ||
+      isAccountConfigModalOpen() ||
       isExtractPasswordModalOpen()
     );
   }
@@ -2275,6 +2430,11 @@
       if (isExtractPasswordModalOpen()) {
         event.preventDefault();
         closeExtractPasswordModal();
+        return;
+      }
+      if (isAccountConfigModalOpen()) {
+        event.preventDefault();
+        closeAccountConfigModal();
         return;
       }
       if (state.searchOpen) {
@@ -4671,10 +4831,14 @@
     const pixivConnected = Boolean(state.config.hasPixivToken);
     setText(
       els.accountsPixivStatus,
-      pixivConnected ? t("accounts.connected") : t("accounts.notConnected")
+      pixivConnected ? t("accounts.connected") : t("accounts.notConfigured")
     );
     setClass(els.accountsPixivStatus, "is-online", pixivConnected);
     setClass(els.accountsPixivStatus, "is-offline", !pixivConnected);
+    if (els.accountsPixivDisconnectBtn) {
+      els.accountsPixivDisconnectBtn.disabled = accountBusy;
+      setHidden(els.accountsPixivDisconnectBtn, !pixivConnected);
+    }
     if (els.accountsPixivBrowserBtn) {
       els.accountsPixivBrowserBtn.disabled = accountBusy;
       els.accountsPixivBrowserBtn.classList.toggle("is-busy", state.pixivBrowserOpening);
@@ -4708,10 +4872,14 @@
     const xConnected = Boolean(state.config.hasXSession);
     setText(
       els.accountsXStatus,
-      xConnected ? t("accounts.connected") : t("accounts.notConnected")
+      xConnected ? t("accounts.connected") : t("accounts.notConfigured")
     );
     setClass(els.accountsXStatus, "is-online", xConnected);
     setClass(els.accountsXStatus, "is-offline", !xConnected);
+    if (els.accountsXDisconnectBtn) {
+      els.accountsXDisconnectBtn.disabled = accountBusy;
+      setHidden(els.accountsXDisconnectBtn, !xConnected);
+    }
     if (els.accountsXLoginBtn) {
       els.accountsXLoginBtn.disabled = accountBusy;
       els.accountsXLoginBtn.classList.toggle("is-busy", state.xLoggingIn);
@@ -4753,8 +4921,29 @@
       setText(els.accountsXCookiesStatus, cookieStatus);
     }
 
+    const browser = state.config.youtubeCookiesBrowser || "";
+    const browserNames = {
+      edge: "Edge",
+      chrome: "Chrome",
+      firefox: "Firefox",
+      brave: "Brave",
+    };
+    const browserName = hasOwn(browserNames, browser) ? browserNames[browser] : "";
+    if (els.accountsYoutubeCookiesStatus) {
+      setText(
+        els.accountsYoutubeCookiesStatus,
+        browserName
+          ? t("accounts.youtubeBrowserActive", { browser: browserName })
+          : t("accounts.noCookies")
+      );
+      setClass(els.accountsYoutubeCookiesStatus, "is-online", Boolean(browserName));
+      setClass(els.accountsYoutubeCookiesStatus, "is-offline", !browserName);
+    }
     if (els.accountsYoutubeBrowser) {
-      els.accountsYoutubeBrowser.value = state.config.youtubeCookiesBrowser || "";
+      els.accountsYoutubeBrowser.value = browser;
+    }
+    if (isAccountConfigModalOpen()) {
+      updateAccountConfigModalTitle();
     }
     updateYtDlpUi();
   }
@@ -4859,26 +5048,32 @@
       : state.ytDlpVersion
         ? t("accounts.ytdlpVersion", { version: state.ytDlpVersion })
         : t("accounts.youtubeNotInstalled");
-    setText(els.configYtdlpVersion, versionText);
-    setText(els.accountsYtdlpVersion, versionText);
+    if (els.configYtdlpVersion) {
+      setText(els.configYtdlpVersion, versionText);
+    }
+    if (els.accountsYtdlpVersion) {
+      setText(els.accountsYtdlpVersion, versionText);
+    }
     if (els.accountsYtdlpStatus) {
       setText(
         els.accountsYtdlpStatus,
         !state.ytDlpVersionLoaded
           ? t("accounts.checkingYtDlp")
           : state.ytDlpVersion
-            ? t("accounts.connected")
-            : t("accounts.notConnected")
+            ? t("accounts.installed")
+            : t("accounts.youtubeNotInstalled")
       );
       setClass(els.accountsYtdlpStatus, "is-online", Boolean(state.ytDlpVersion));
       setClass(els.accountsYtdlpStatus, "is-offline", !state.ytDlpVersion);
     }
-    if (els.updateYtdlpBtn) {
-      els.updateYtdlpBtn.disabled = state.updatingYtDlp;
-      setText(
-        els.updateYtdlpBtn,
-        state.updatingYtDlp ? t("accounts.updatingYtdlp") : t("accounts.updateYtdlp")
-      );
+    const updateLabel = state.updatingYtDlp
+      ? t("accounts.updatingYtdlp")
+      : t("accounts.updateYtdlp");
+    for (const button of [els.updateYtdlpBtn, els.accountsYtdlpUpdateBtn]) {
+      if (button) {
+        button.disabled = state.updatingYtDlp;
+        setText(button, updateLabel);
+      }
     }
   }
 
@@ -6625,6 +6820,9 @@
     }
     if (els.updateYtdlpBtn) {
       els.updateYtdlpBtn.disabled = state.updatingYtDlp;
+    }
+    if (els.accountsYtdlpUpdateBtn) {
+      els.accountsYtdlpUpdateBtn.disabled = state.updatingYtDlp;
     }
     updateYtDlpUi();
     updateAccountsUi();
