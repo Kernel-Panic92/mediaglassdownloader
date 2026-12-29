@@ -6,7 +6,7 @@
 //! se hace flush + sync y se renombra el .part al nombre final.
 
 use std::collections::{HashMap, VecDeque};
-use std::fs::File as StdFile;
+use std::fs::{File as StdFile, OpenOptions as StdOpenOptions};
 use std::io::{BufWriter, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -16,8 +16,11 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use gif::{Encoder as GifEncoder, Frame as GifFrame, Repeat as GifRepeat};
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, CONTENT_RANGE, RANGE};
+use reqwest::header::{
+    HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, CONTENT_RANGE, ETAG, LAST_MODIFIED, RANGE,
+};
 use reqwest::StatusCode;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_notification::NotificationExt;
 use tokio::fs::{self, File, OpenOptions};
@@ -27,13 +30,15 @@ use tokio::task::JoinSet;
 use url::Url;
 use zip::ZipArchive;
 
-use crate::core::queue::{DownloadingProgress, GroupCompletion, QueueControl, QueueManager};
+use crate::core::queue::{
+    write_atomic, DownloadingProgress, GroupCompletion, QueueControl, QueueManager,
+};
 use crate::core::task_delta::queue_task_delta;
 use crate::ffmpeg::ensure_ffmpeg;
 use crate::models::{
-    part_path_for, validate_audio_format, validate_audio_quality, DownloadTask, LogEvent,
-    MetricsUpdatedEvent, PostProcess, QueueUpdatedEvent, TaskProgressEvent, UgoiraFrame, EVENT_LOG,
-    EVENT_METRICS_UPDATED, EVENT_QUEUE_UPDATED, EVENT_TASK_PROGRESS,
+    part_meta_path_for, part_path_for, validate_audio_format, validate_audio_quality, DownloadTask,
+    LogEvent, MetricsUpdatedEvent, PostProcess, QueueUpdatedEvent, TaskProgressEvent, UgoiraFrame,
+    EVENT_LOG, EVENT_METRICS_UPDATED, EVENT_QUEUE_UPDATED, EVENT_TASK_PROGRESS,
 };
 use crate::providers::ytdlp::{
     ensure_yt_dlp, friendly_ytdlp_error, is_browser_cookie_error, is_ytdlp_platform,
@@ -60,8 +65,14 @@ const BYTE_SAMPLE_COALESCE: Duration = Duration::from_millis(100);
 const MIN_SPEED_ELAPSED_SECS: f64 = 0.25;
 /// Umbral para usar ETA por bytes cuando solo queda un archivo grande.
 const LARGE_SINGLE_FILE_THRESHOLD_BYTES: u64 = 5 * 1024 * 1024;
-/// Límite absoluto de descargas simultáneas (AppConfig permite 1..=4).
+/// Límite absoluto de descargas simultáneas (AppConfig permite 1..=8).
 const MAX_CONCURRENT_DOWNLOADS: usize = 8;
+/// Tamaño mínimo para activar la descarga paralela multi-segmento.
+pub(crate) const MULTIPART_MIN_SIZE_BYTES: u64 = 10 * 1024 * 1024;
+/// Límite máximo de conexiones por descarga (AppConfig permite 1..=16).
+const MULTIPART_MAX_CONNECTIONS: u8 = 16;
+/// Intervalo de persistencia periódica del metadato de segmentos.
+const MULTIPART_META_PERSIST_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Preferencia global de notificaciones nativas (sincronizada desde AppConfig).
 static NOTIFICATIONS_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -359,7 +370,11 @@ impl TokenBucket {
     /// Descuenta bytes del bucket y devuelve cuánto hay que esperar.
     fn take(&mut self, bytes: u64, now: Instant) -> Duration {
         if now < self.last_refill {
-            self.last_refill = now;
+            // Ya existe deuda pendiente de otros segmentos concurrentes: este
+            // bloque se agenda después de ella para no rebasar el límite global.
+            let extra = Duration::from_secs_f64(bytes as f64 / self.rate_bps);
+            self.last_refill += extra;
+            return self.last_refill.saturating_duration_since(now);
         }
         self.refill(now);
         self.tokens -= bytes as f64;
@@ -371,6 +386,1178 @@ impl TokenBucket {
         self.last_refill = now + wait;
         wait
     }
+}
+
+/// Rango inclusivo de bytes dentro de una descarga multi-segmento.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SegmentRange {
+    pub start: u64,
+    /// Último byte inclusivo del segmento.
+    pub end: u64,
+    pub downloaded: u64,
+    pub done: bool,
+}
+
+impl SegmentRange {
+    pub(crate) fn byte_len(&self) -> u64 {
+        self.end.saturating_sub(self.start).saturating_add(1)
+    }
+}
+
+/// Metadato persistente de una descarga paralela por rangos.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MultipartMeta {
+    pub total_bytes: u64,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub segments: Vec<SegmentRange>,
+}
+
+fn segments_cover_total(segments: &[SegmentRange], total_bytes: u64) -> bool {
+    if segments.is_empty() || total_bytes == 0 {
+        return false;
+    }
+    let mut expected_start = 0u64;
+    for segment in segments {
+        if segment.start != expected_start || segment.end < segment.start {
+            return false;
+        }
+        let len = segment.byte_len();
+        if segment.downloaded > len {
+            return false;
+        }
+        if segment.done && segment.downloaded != len {
+            return false;
+        }
+        let Some(next_start) = segment.end.checked_add(1) else {
+            return false;
+        };
+        expected_start = next_start;
+    }
+    expected_start == total_bytes
+}
+
+impl MultipartMeta {
+    pub(crate) fn is_valid(&self) -> bool {
+        self.total_bytes > 0 && segments_cover_total(&self.segments, self.total_bytes)
+    }
+
+    pub(crate) fn downloaded_bytes_sum(&self) -> u64 {
+        self.segments
+            .iter()
+            .fold(0u64, |acc, segment| acc.saturating_add(segment.downloaded))
+    }
+}
+
+fn build_segments(total_bytes: u64, connections: usize) -> Vec<SegmentRange> {
+    if total_bytes == 0 {
+        return Vec::new();
+    }
+    let count = connections.max(1).min(total_bytes as usize);
+    let base = total_bytes / count as u64;
+    let extra = total_bytes % count as u64;
+    let mut segments = Vec::with_capacity(count);
+    let mut start = 0u64;
+    for index in 0..count {
+        let len = base + if (index as u64) < extra { 1 } else { 0 };
+        let end = start + len - 1;
+        segments.push(SegmentRange {
+            start,
+            end,
+            downloaded: 0,
+            done: false,
+        });
+        start = end + 1;
+    }
+    segments
+}
+
+fn multipart_connection_count(max_connections_per_download: u8) -> usize {
+    max_connections_per_download.clamp(1, MULTIPART_MAX_CONNECTIONS) as usize
+}
+
+/// Decide si el tamaño y número de conexiones permiten modo multi-segmento.
+fn should_use_multipart(connections: u8, total_bytes: Option<u64>, min_size_bytes: u64) -> bool {
+    if connections.clamp(1, MULTIPART_MAX_CONNECTIONS) <= 1 {
+        return false;
+    }
+    let Some(total) = total_bytes else {
+        return false;
+    };
+    total > 0 && total >= min_size_bytes
+}
+
+fn task_supports_multipart(task: &DownloadTask) -> bool {
+    if is_ytdlp_platform(&task.provider) {
+        return false;
+    }
+    if matches!(task.post_process, Some(PostProcess::UgoiraToGif { .. })) {
+        return false;
+    }
+    Url::parse(&task.url)
+        .map(|url| matches!(url.scheme(), "http" | "https"))
+        .unwrap_or(false)
+}
+
+fn part_meta_tmp_path(meta_path: &Path) -> PathBuf {
+    let mut name = meta_path.as_os_str().to_os_string();
+    name.push(".tmp");
+    PathBuf::from(name)
+}
+
+fn cleanup_multipart_files(part_path: &Path, meta_path: &Path) {
+    let _ = std::fs::remove_file(part_path);
+    let _ = std::fs::remove_file(meta_path);
+    let _ = std::fs::remove_file(part_meta_tmp_path(meta_path));
+}
+
+fn persist_multipart_meta(meta_path: &Path, meta: &MultipartMeta) -> Result<(), String> {
+    let bytes = serde_json::to_vec(meta)
+        .map_err(|error| format!("No se pudo serializar el metadato de segmentos: {error}"))?;
+    write_atomic(meta_path, &bytes)
+}
+
+fn header_text(headers: &HeaderMap, name: reqwest::header::HeaderName) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn metadata_matches(meta: &MultipartMeta, etag: Option<&str>, last_modified: Option<&str>) -> bool {
+    if let Some(etag) = etag {
+        if meta.etag.as_deref() != Some(etag) {
+            return false;
+        }
+    }
+    if let Some(last_modified) = last_modified {
+        if meta.last_modified.as_deref() != Some(last_modified) {
+            return false;
+        }
+    }
+    true
+}
+
+fn prepare_multipart_meta(
+    part_path: &Path,
+    meta_path: &Path,
+    total_bytes: u64,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    connections: usize,
+) -> Result<(MultipartMeta, bool), DownloadError> {
+    if meta_path.is_file() {
+        let parsed = std::fs::read_to_string(meta_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<MultipartMeta>(&raw).ok());
+        let part_matches = std::fs::metadata(part_path)
+            .ok()
+            .is_some_and(|metadata| metadata.is_file() && metadata.len() == total_bytes);
+        if let Some(mut meta) = parsed {
+            if part_matches
+                && meta.total_bytes == total_bytes
+                && meta.is_valid()
+                && metadata_matches(&meta, etag.as_deref(), last_modified.as_deref())
+            {
+                for segment in meta.segments.iter_mut() {
+                    if !segment.done && segment.downloaded >= segment.byte_len() {
+                        segment.done = true;
+                    }
+                }
+                return Ok((meta, true));
+            }
+        }
+    }
+    cleanup_multipart_files(part_path, meta_path);
+    Ok((
+        MultipartMeta {
+            total_bytes,
+            etag,
+            last_modified,
+            segments: build_segments(total_bytes, connections),
+        },
+        false,
+    ))
+}
+
+fn parse_probe_total(value: &str) -> Option<u64> {
+    let rest = value.trim().strip_prefix("bytes ")?;
+    let (interval, total) = rest.split_once('/')?;
+    if interval.trim() != "0-0" {
+        return None;
+    }
+    total.trim().parse::<u64>().ok()
+}
+
+#[derive(Debug, Clone)]
+struct RangeProbe {
+    total_bytes: u64,
+    etag: Option<String>,
+    last_modified: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestAbort {
+    Paused,
+    Stopped,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MultipartRunOutcome {
+    Completed { downloaded_bytes: u64 },
+    Paused,
+    Stopped,
+    Cancelled,
+    Fallback,
+}
+
+impl From<RequestAbort> for MultipartRunOutcome {
+    fn from(value: RequestAbort) -> Self {
+        match value {
+            RequestAbort::Paused => MultipartRunOutcome::Paused,
+            RequestAbort::Stopped => MultipartRunOutcome::Stopped,
+            RequestAbort::Cancelled => MultipartRunOutcome::Cancelled,
+        }
+    }
+}
+
+fn request_abort_from_non_running(control: &watch::Receiver<QueueControl>) -> Option<RequestAbort> {
+    match *control.borrow() {
+        QueueControl::Running => None,
+        QueueControl::Paused => Some(RequestAbort::Paused),
+        QueueControl::Stopped => Some(RequestAbort::Stopped),
+    }
+}
+
+async fn send_request_interruptible(
+    request: reqwest::RequestBuilder,
+    control: &mut watch::Receiver<QueueControl>,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<Result<reqwest::Response, reqwest::Error>, RequestAbort> {
+    let request_future = request.send();
+    tokio::pin!(request_future);
+    loop {
+        if *cancel.borrow() {
+            return Err(RequestAbort::Cancelled);
+        }
+        if let Some(abort) = request_abort_from_non_running(control) {
+            return Err(abort);
+        }
+        tokio::select! {
+            biased;
+            changed = cancel.changed() => {
+                if changed.is_err() || *cancel.borrow() {
+                    return Err(RequestAbort::Cancelled);
+                }
+            }
+            changed = control.changed() => {
+                if changed.is_err() {
+                    return Err(RequestAbort::Stopped);
+                }
+                let state = *control.borrow_and_update();
+                match state {
+                    QueueControl::Paused => return Err(RequestAbort::Paused),
+                    QueueControl::Stopped => return Err(RequestAbort::Stopped),
+                    QueueControl::Running => {}
+                }
+            }
+            result = &mut request_future => return Ok(result),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum ProbeOutcome {
+    Supported(RangeProbe),
+    Unsupported,
+    Aborted(MultipartRunOutcome),
+}
+
+async fn probe_multipart_support(
+    client: &reqwest::Client,
+    task: &DownloadTask,
+    base_headers: &HeaderMap,
+    control: &mut watch::Receiver<QueueControl>,
+    cancel: &mut watch::Receiver<bool>,
+    connections: u8,
+    min_size_bytes: u64,
+) -> ProbeOutcome {
+    let mut headers = base_headers.clone();
+    headers.insert(RANGE, HeaderValue::from_static("bytes=0-0"));
+    let response =
+        match send_request_interruptible(client.get(&task.url).headers(headers), control, cancel)
+            .await
+        {
+            Ok(Ok(response)) => response,
+            Ok(Err(_)) => return ProbeOutcome::Unsupported,
+            Err(abort) => return ProbeOutcome::Aborted(abort.into()),
+        };
+    if response.status() != StatusCode::PARTIAL_CONTENT {
+        return ProbeOutcome::Unsupported;
+    }
+    let Some(total) = response
+        .headers()
+        .get(CONTENT_RANGE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_probe_total)
+    else {
+        return ProbeOutcome::Unsupported;
+    };
+    if total == 0 || !should_use_multipart(connections, Some(total), min_size_bytes) {
+        return ProbeOutcome::Unsupported;
+    }
+    ProbeOutcome::Supported(RangeProbe {
+        total_bytes: total,
+        etag: header_text(response.headers(), ETAG),
+        last_modified: header_text(response.headers(), LAST_MODIFIED),
+    })
+}
+
+#[derive(Debug)]
+struct MultipartLimiterState {
+    configured_kbps: u64,
+    bucket: Option<TokenBucket>,
+}
+
+/// Limitador compartido por todos los segmentos de una misma descarga.
+#[derive(Debug)]
+struct MultipartLimiter {
+    state: StdMutex<MultipartLimiterState>,
+}
+
+impl MultipartLimiter {
+    fn new(limit_kbps: u64) -> Self {
+        Self {
+            state: StdMutex::new(MultipartLimiterState {
+                configured_kbps: limit_kbps,
+                bucket: TokenBucket::new(limit_kbps, Instant::now()),
+            }),
+        }
+    }
+
+    fn take(&self, bytes: u64, current_limit_kbps: u64) -> Duration {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if current_limit_kbps != state.configured_kbps {
+            state.configured_kbps = current_limit_kbps;
+            state.bucket = TokenBucket::new(current_limit_kbps, Instant::now());
+        }
+        state
+            .bucket
+            .as_mut()
+            .map(|bucket| bucket.take(bytes, Instant::now()))
+            .unwrap_or(Duration::ZERO)
+    }
+}
+
+/// Escribe bytes en una posición exacta sin compartir cursor entre hilos.
+fn write_all_at(file: &StdFile, mut bytes: &[u8], mut offset: u64) -> std::io::Result<()> {
+    while !bytes.is_empty() {
+        #[cfg(windows)]
+        let written = {
+            use std::os::windows::fs::FileExt;
+            file.seek_write(bytes, offset)?
+        };
+        #[cfg(unix)]
+        let written = {
+            use std::os::unix::fs::FileExt;
+            file.write_at(bytes, offset)?
+        };
+        #[cfg(not(any(windows, unix)))]
+        let written = {
+            use std::io::{Seek, SeekFrom};
+            let mut cloned = file.try_clone()?;
+            cloned.seek(SeekFrom::Start(offset))?;
+            cloned.write(bytes)?
+        };
+        if written == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "no se pudieron escribir bytes en el archivo temporal",
+            ));
+        }
+        bytes = &bytes[written..];
+        offset = offset.saturating_add(written as u64);
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SegmentExit {
+    Completed,
+    Paused,
+    Stopped,
+    Cancelled,
+    RangeUnsupported,
+}
+
+impl From<Outcome> for SegmentExit {
+    fn from(value: Outcome) -> Self {
+        match value {
+            Outcome::Paused => SegmentExit::Paused,
+            Outcome::Stopped => SegmentExit::Stopped,
+            Outcome::Cancelled => SegmentExit::Cancelled,
+            _ => SegmentExit::Completed,
+        }
+    }
+}
+
+async fn wait_segment_delay(
+    delay: Duration,
+    control: &mut watch::Receiver<QueueControl>,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<(), SegmentExit> {
+    let sleep = tokio::time::sleep(delay);
+    tokio::pin!(sleep);
+    loop {
+        if *cancel.borrow() {
+            return Err(SegmentExit::Cancelled);
+        }
+        if let Some(outcome) = non_running_outcome(control) {
+            return Err(SegmentExit::from(outcome));
+        }
+        tokio::select! {
+            biased;
+            changed = cancel.changed() => {
+                if changed.is_err() || *cancel.borrow() {
+                    return Err(SegmentExit::Cancelled);
+                }
+            }
+            changed = control.changed() => {
+                if changed.is_err() {
+                    return Err(SegmentExit::Stopped);
+                }
+                let state = *control.borrow_and_update();
+                if state != QueueControl::Running {
+                    return Err(if state == QueueControl::Paused {
+                        SegmentExit::Paused
+                    } else {
+                        SegmentExit::Stopped
+                    });
+                }
+            }
+            _ = &mut sleep => return Ok(()),
+        }
+    }
+}
+
+async fn retry_segment_or_fail(
+    error: DownloadError,
+    retries_done: &mut u32,
+    control: &mut watch::Receiver<QueueControl>,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<Option<SegmentExit>, DownloadError> {
+    if *cancel.borrow() {
+        return Ok(Some(SegmentExit::Cancelled));
+    }
+    if let Some(outcome) = non_running_outcome(control) {
+        return Ok(Some(SegmentExit::from(outcome)));
+    }
+    if !error.retryable || *retries_done >= MAX_RETRIES {
+        return Err(error);
+    }
+    *retries_done += 1;
+    let delay = retry_backoff(*retries_done);
+    match wait_backoff(delay, control, cancel).await {
+        BackoffOutcome::Running => Ok(None),
+        BackoffOutcome::Paused => Ok(Some(SegmentExit::Paused)),
+        BackoffOutcome::Stopped => Ok(Some(SegmentExit::Stopped)),
+        BackoffOutcome::Cancelled => Ok(Some(SegmentExit::Cancelled)),
+    }
+}
+
+impl From<Outcome> for MultipartRunOutcome {
+    fn from(value: Outcome) -> Self {
+        match value {
+            Outcome::Paused => MultipartRunOutcome::Paused,
+            Outcome::Stopped => MultipartRunOutcome::Stopped,
+            Outcome::Cancelled => MultipartRunOutcome::Cancelled,
+            _ => MultipartRunOutcome::Fallback,
+        }
+    }
+}
+
+fn snapshot_multipart_meta(shared: &Arc<StdMutex<MultipartMeta>>) -> MultipartMeta {
+    shared
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+fn validate_segment_response_headers(
+    headers: &HeaderMap,
+    expected_total: u64,
+    expected_start: u64,
+    meta: &MultipartMeta,
+) -> Result<(), DownloadError> {
+    let (start, total) = headers
+        .get(CONTENT_RANGE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_content_range)
+        .ok_or_else(|| {
+            DownloadError::retryable(
+                "El servidor devolvió un segmento sin Content-Range válido.".to_string(),
+            )
+        })?;
+    if start != expected_start {
+        return Err(DownloadError::retryable(format!(
+            "Rango inconsistente del servidor (se esperaba {expected_start}, llegó {start})."
+        )));
+    }
+    match total {
+        Some(total) if total == expected_total => {}
+        Some(_) => {
+            return Err(DownloadError::retryable(
+                "El tamaño del archivo cambió durante la descarga.".to_string(),
+            ));
+        }
+        None => {
+            return Err(DownloadError::retryable(
+                "El servidor no indicó el tamaño total en Content-Range.".to_string(),
+            ));
+        }
+    }
+    if let Some(etag) = header_text(headers, ETAG) {
+        if meta.etag.as_deref() != Some(etag.as_str()) {
+            return Err(DownloadError::retryable(
+                "El ETag del archivo cambió durante la descarga.".to_string(),
+            ));
+        }
+    }
+    if let Some(last_modified) = header_text(headers, LAST_MODIFIED) {
+        if meta.last_modified.as_deref() != Some(last_modified.as_str()) {
+            return Err(DownloadError::retryable(
+                "El archivo cambió durante la descarga.".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Descarga un segmento con reintentos propios y escritura posicional.
+#[allow(clippy::too_many_arguments)]
+async fn run_multipart_segment(
+    client: reqwest::Client,
+    task_url: String,
+    base_headers: HeaderMap,
+    file: Arc<StdFile>,
+    shared_meta: Arc<StdMutex<MultipartMeta>>,
+    segment_index: usize,
+    mut control: watch::Receiver<QueueControl>,
+    mut cancel: watch::Receiver<bool>,
+    speed_limit_kbps: Arc<AtomicU64>,
+    limiter: Arc<MultipartLimiter>,
+) -> Result<SegmentExit, DownloadError> {
+    let mut retries_done = 0u32;
+    loop {
+        if *cancel.borrow() {
+            return Ok(SegmentExit::Cancelled);
+        }
+        if let Some(outcome) = non_running_outcome(&control) {
+            return Ok(SegmentExit::from(outcome));
+        }
+        let (segment_start, segment_end, mut segment_downloaded) = {
+            let meta = shared_meta
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let segment = &meta.segments[segment_index];
+            (segment.start, segment.end, segment.downloaded)
+        };
+        let segment_len = segment_end.saturating_sub(segment_start).saturating_add(1);
+        if segment_downloaded >= segment_len {
+            let mut meta = shared_meta
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let segment = &mut meta.segments[segment_index];
+            segment.downloaded = segment_len;
+            segment.done = true;
+            return Ok(SegmentExit::Completed);
+        }
+
+        let request_start = segment_start.saturating_add(segment_downloaded);
+        let range_value = format!("bytes={request_start}-{segment_end}");
+        let mut headers = base_headers.clone();
+        let range_header = HeaderValue::from_str(&range_value).map_err(|error| {
+            DownloadError::fatal(format!("No se pudo construir la cabecera Range: {error}"))
+        })?;
+        headers.insert(RANGE, range_header);
+
+        let response = match send_request_interruptible(
+            client.get(&task_url).headers(headers),
+            &mut control,
+            &mut cancel,
+        )
+        .await
+        {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) => {
+                let error = DownloadError::retryable(format!(
+                    "No se pudo conectar con el servidor: {}",
+                    reqwest_error_text(error)
+                ));
+                if let Some(exit) =
+                    retry_segment_or_fail(error, &mut retries_done, &mut control, &mut cancel)
+                        .await?
+                {
+                    return Ok(exit);
+                }
+                continue;
+            }
+            Err(abort) => {
+                return Ok(match abort {
+                    RequestAbort::Paused => SegmentExit::Paused,
+                    RequestAbort::Stopped => SegmentExit::Stopped,
+                    RequestAbort::Cancelled => SegmentExit::Cancelled,
+                });
+            }
+        };
+
+        let status = response.status();
+        if status == StatusCode::OK {
+            return Ok(SegmentExit::RangeUnsupported);
+        }
+        if status != StatusCode::PARTIAL_CONTENT {
+            let message = format!(
+                "El servidor respondió HTTP {}{} en un segmento.",
+                status.as_u16(),
+                status
+                    .canonical_reason()
+                    .map(|reason| format!(" ({reason})"))
+                    .unwrap_or_default()
+            );
+            let error = if is_retryable_status(status) {
+                DownloadError::retryable(message)
+            } else {
+                DownloadError::fatal(message)
+            };
+            if let Some(exit) =
+                retry_segment_or_fail(error, &mut retries_done, &mut control, &mut cancel).await?
+            {
+                return Ok(exit);
+            }
+            continue;
+        }
+
+        let meta_snapshot = {
+            shared_meta
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        };
+        if let Err(error) = validate_segment_response_headers(
+            response.headers(),
+            meta_snapshot.total_bytes,
+            request_start,
+            &meta_snapshot,
+        ) {
+            if let Some(exit) =
+                retry_segment_or_fail(error, &mut retries_done, &mut control, &mut cancel).await?
+            {
+                return Ok(exit);
+            }
+            continue;
+        }
+
+        let mut stream = response.bytes_stream();
+        let stream_failure = loop {
+            if *cancel.borrow() {
+                return Ok(SegmentExit::Cancelled);
+            }
+            if let Some(outcome) = non_running_outcome(&control) {
+                return Ok(SegmentExit::from(outcome));
+            }
+            let next_chunk = tokio::select! {
+                biased;
+                changed = cancel.changed() => {
+                    if changed.is_err() || *cancel.borrow() {
+                        return Ok(SegmentExit::Cancelled);
+                    }
+                    continue;
+                }
+                changed = control.changed() => {
+                    if changed.is_err() {
+                        return Ok(SegmentExit::Stopped);
+                    }
+                    let state = *control.borrow_and_update();
+                    if state != QueueControl::Running {
+                        return Ok(if state == QueueControl::Paused {
+                            SegmentExit::Paused
+                        } else {
+                            SegmentExit::Stopped
+                        });
+                    }
+                    continue;
+                }
+                next = stream.next() => next,
+            };
+
+            match next_chunk {
+                Some(Ok(chunk)) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    let remaining = segment_len.saturating_sub(segment_downloaded);
+                    if remaining == 0 {
+                        return Ok(SegmentExit::Completed);
+                    }
+                    let write_len = (chunk.len() as u64).min(remaining);
+                    let offset = segment_start.saturating_add(segment_downloaded);
+                    if let Err(error) = write_all_at(&file, &chunk[..write_len as usize], offset) {
+                        return Err(DownloadError::fatal(format!(
+                            "No se pudo escribir el archivo temporal: {error}"
+                        )));
+                    }
+                    segment_downloaded = segment_downloaded.saturating_add(write_len);
+                    let done = segment_downloaded >= segment_len;
+                    {
+                        let mut meta = shared_meta
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let segment = &mut meta.segments[segment_index];
+                        segment.downloaded = segment_downloaded;
+                        if done {
+                            segment.done = true;
+                        }
+                    }
+                    let wait = limiter.take(write_len, speed_limit_kbps.load(Ordering::Relaxed));
+                    if !wait.is_zero() {
+                        if let Err(exit) = wait_segment_delay(wait, &mut control, &mut cancel).await
+                        {
+                            return Ok(exit);
+                        }
+                    }
+                    if done {
+                        return Ok(SegmentExit::Completed);
+                    }
+                }
+                Some(Err(error)) => {
+                    break DownloadError::retryable(format!(
+                        "Corte de red durante la descarga: {}",
+                        reqwest_error_text(error)
+                    ));
+                }
+                None => {
+                    if segment_downloaded >= segment_len {
+                        return Ok(SegmentExit::Completed);
+                    }
+                    break DownloadError::retryable(format!(
+                        "El segmento se cortó antes de completarse ({segment_downloaded}/{segment_len} bytes)."
+                    ));
+                }
+            }
+        };
+
+        if let Some(exit) =
+            retry_segment_or_fail(stream_failure, &mut retries_done, &mut control, &mut cancel)
+                .await?
+        {
+            return Ok(exit);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn report_multipart_progress(
+    queue: Option<&QueueManager>,
+    app: Option<&AppHandle>,
+    metrics: Option<&Arc<StdMutex<MetricsTracker>>>,
+    task_id: &str,
+    aggregate: u64,
+    total: u64,
+    last_recorded: &mut u64,
+    last_emit: &mut Instant,
+    force_emit: bool,
+) {
+    if aggregate > *last_recorded {
+        let delta = aggregate.saturating_sub(*last_recorded);
+        if let Some(metrics) = metrics {
+            lock_metrics(metrics).record_bytes(delta, Instant::now());
+        }
+        *last_recorded = aggregate;
+    }
+    let Some(queue) = queue else {
+        return;
+    };
+    let Some(updated) = queue.update_progress(task_id, aggregate, Some(total)).await else {
+        return;
+    };
+    let Some(app) = app else {
+        return;
+    };
+    if force_emit || last_emit.elapsed() >= PROGRESS_INTERVAL {
+        let speed_bps = metrics
+            .map(|metrics| lock_metrics(metrics).speed_bps_at(Instant::now()))
+            .unwrap_or(0);
+        emit_progress_with_speed(app, &updated, speed_bps);
+        *last_emit = Instant::now();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_multipart_transfer(
+    client: &reqwest::Client,
+    queue: Option<&QueueManager>,
+    app: Option<&AppHandle>,
+    metrics: Option<&Arc<StdMutex<MetricsTracker>>>,
+    task: &DownloadTask,
+    control: &mut watch::Receiver<QueueControl>,
+    cancel: &mut watch::Receiver<bool>,
+    speed_limit_kbps: &Arc<AtomicU64>,
+    final_path: &Path,
+    part_path: &Path,
+    meta_path: &Path,
+    base_headers: &HeaderMap,
+    probe: RangeProbe,
+    connections: usize,
+) -> Result<MultipartRunOutcome, DownloadError> {
+    let (meta, resumed) = prepare_multipart_meta(
+        part_path,
+        meta_path,
+        probe.total_bytes,
+        probe.etag.clone(),
+        probe.last_modified.clone(),
+        connections,
+    )?;
+    let mut options = StdOpenOptions::new();
+    options.create(true).read(true).write(true);
+    if !resumed {
+        options.truncate(true);
+    }
+    let std_file = options.open(part_path).map_err(|error| {
+        DownloadError::fatal(format!(
+            "No se pudo abrir '{}': {error}",
+            part_path.display()
+        ))
+    })?;
+    if !resumed {
+        std_file.set_len(0).map_err(|error| {
+            DownloadError::fatal(format!(
+                "No se pudo preparar '{}': {error}",
+                part_path.display()
+            ))
+        })?;
+    }
+    std_file.set_len(probe.total_bytes).map_err(|error| {
+        DownloadError::fatal(format!(
+            "No se pudo preasignar '{}': {error}",
+            part_path.display()
+        ))
+    })?;
+
+    let shared_meta = Arc::new(StdMutex::new(meta));
+    let initial_snapshot = snapshot_multipart_meta(&shared_meta);
+    persist_multipart_meta(meta_path, &initial_snapshot).map_err(|error| {
+        DownloadError::fatal(format!(
+            "No se pudo guardar '{}': {error}",
+            meta_path.display()
+        ))
+    })?;
+
+    let file = Arc::new(std_file);
+    let limiter = Arc::new(MultipartLimiter::new(
+        speed_limit_kbps.load(Ordering::Relaxed),
+    ));
+    let initial_aggregate = initial_snapshot.downloaded_bytes_sum();
+    let mut last_recorded = initial_aggregate;
+    let mut last_emit = Instant::now();
+    report_multipart_progress(
+        queue,
+        app,
+        metrics,
+        &task.id,
+        initial_aggregate,
+        probe.total_bytes,
+        &mut last_recorded,
+        &mut last_emit,
+        true,
+    )
+    .await;
+
+    if initial_aggregate >= probe.total_bytes {
+        if *cancel.borrow() {
+            return Ok(MultipartRunOutcome::Cancelled);
+        }
+        if let Some(outcome) = non_running_outcome(control) {
+            return Ok(MultipartRunOutcome::from(outcome));
+        }
+        file.sync_all().map_err(|error| {
+            DownloadError::fatal(format!(
+                "No se pudo sincronizar '{}': {error}",
+                part_path.display()
+            ))
+        })?;
+        drop(file);
+        finalize_part(part_path, final_path)
+            .await
+            .map_err(DownloadError::fatal)?;
+        let _ = std::fs::remove_file(meta_path);
+        let _ = std::fs::remove_file(part_meta_tmp_path(meta_path));
+        return Ok(MultipartRunOutcome::Completed {
+            downloaded_bytes: probe.total_bytes,
+        });
+    }
+
+    let mut join_set: JoinSet<Result<SegmentExit, DownloadError>> = JoinSet::new();
+    for (index, segment) in initial_snapshot.segments.iter().enumerate() {
+        if segment.done || segment.downloaded >= segment.byte_len() {
+            continue;
+        }
+        join_set.spawn(run_multipart_segment(
+            client.clone(),
+            task.url.clone(),
+            base_headers.clone(),
+            Arc::clone(&file),
+            Arc::clone(&shared_meta),
+            index,
+            control.clone(),
+            cancel.clone(),
+            Arc::clone(speed_limit_kbps),
+            Arc::clone(&limiter),
+        ));
+    }
+
+    let mut terminal: Option<MultipartRunOutcome> = None;
+    let mut failure: Option<DownloadError> = None;
+    let mut need_fallback = false;
+    let mut last_persisted_total = initial_aggregate;
+    let mut last_meta_persist = Instant::now();
+    let mut ticker = tokio::time::interval(PROGRESS_INTERVAL);
+    ticker.tick().await;
+
+    while !join_set.is_empty() {
+        tokio::select! {
+            biased;
+            joined = join_set.join_next() => {
+                match joined {
+                    Some(Ok(Ok(SegmentExit::Completed))) => {
+                        let snapshot = snapshot_multipart_meta(&shared_meta);
+                        let aggregate = snapshot.downloaded_bytes_sum();
+                        if let Err(error) = persist_multipart_meta(meta_path, &snapshot) {
+                            failure = Some(DownloadError::fatal(format!(
+                                "No se pudo guardar '{}': {error}",
+                                meta_path.display()
+                            )));
+                            break;
+                        }
+                        last_meta_persist = Instant::now();
+                        last_persisted_total = aggregate;
+                        report_multipart_progress(
+                            queue,
+                            app,
+                            metrics,
+                            &task.id,
+                            aggregate,
+                            probe.total_bytes,
+                            &mut last_recorded,
+                            &mut last_emit,
+                            true,
+                        )
+                        .await;
+                    }
+                    Some(Ok(Ok(SegmentExit::Paused))) => {
+                        terminal = Some(MultipartRunOutcome::Paused);
+                        break;
+                    }
+                    Some(Ok(Ok(SegmentExit::Stopped))) => {
+                        terminal = Some(MultipartRunOutcome::Stopped);
+                        break;
+                    }
+                    Some(Ok(Ok(SegmentExit::Cancelled))) => {
+                        terminal = Some(MultipartRunOutcome::Cancelled);
+                        break;
+                    }
+                    Some(Ok(Ok(SegmentExit::RangeUnsupported))) => {
+                        need_fallback = true;
+                        break;
+                    }
+                    Some(Ok(Err(error))) => {
+                        failure = Some(error);
+                        break;
+                    }
+                    Some(Err(join_error)) => {
+                        failure = Some(DownloadError::retryable(format!(
+                            "Un segmento terminó inesperadamente: {join_error}"
+                        )));
+                        break;
+                    }
+                    None => break,
+                }
+            }
+            _ = ticker.tick() => {
+                let snapshot = snapshot_multipart_meta(&shared_meta);
+                let aggregate = snapshot.downloaded_bytes_sum();
+                report_multipart_progress(
+                    queue,
+                    app,
+                    metrics,
+                    &task.id,
+                    aggregate,
+                    probe.total_bytes,
+                    &mut last_recorded,
+                    &mut last_emit,
+                    false,
+                )
+                .await;
+                if aggregate != last_persisted_total
+                    && last_meta_persist.elapsed() >= MULTIPART_META_PERSIST_INTERVAL
+                {
+                    if let Err(error) = persist_multipart_meta(meta_path, &snapshot) {
+                        failure = Some(DownloadError::fatal(format!(
+                            "No se pudo guardar '{}': {error}",
+                            meta_path.display()
+                        )));
+                        break;
+                    }
+                    last_meta_persist = Instant::now();
+                    last_persisted_total = aggregate;
+                }
+            }
+        }
+    }
+
+    if !join_set.is_empty() {
+        join_set.abort_all();
+        while join_set.join_next().await.is_some() {}
+    }
+
+    let final_snapshot = snapshot_multipart_meta(&shared_meta);
+    let final_aggregate = final_snapshot.downloaded_bytes_sum();
+    if !need_fallback {
+        if let Err(error) = persist_multipart_meta(meta_path, &final_snapshot) {
+            if failure.is_none() {
+                failure = Some(DownloadError::fatal(format!(
+                    "No se pudo guardar '{}': {error}",
+                    meta_path.display()
+                )));
+            }
+        }
+        report_multipart_progress(
+            queue,
+            app,
+            metrics,
+            &task.id,
+            final_aggregate,
+            probe.total_bytes,
+            &mut last_recorded,
+            &mut last_emit,
+            true,
+        )
+        .await;
+    }
+
+    if let Some(error) = failure {
+        drop(file);
+        return Err(error);
+    }
+    if need_fallback {
+        drop(file);
+        cleanup_multipart_files(part_path, meta_path);
+        return Ok(MultipartRunOutcome::Fallback);
+    }
+    if let Some(outcome) = terminal {
+        drop(file);
+        return Ok(outcome);
+    }
+    if final_aggregate < probe.total_bytes {
+        drop(file);
+        return Err(DownloadError::retryable(format!(
+            "La descarga multi-segmento quedó incompleta ({final_aggregate} de {} bytes).",
+            probe.total_bytes
+        )));
+    }
+    if *cancel.borrow() {
+        drop(file);
+        return Ok(MultipartRunOutcome::Cancelled);
+    }
+    if let Some(outcome) = non_running_outcome(control) {
+        drop(file);
+        return Ok(MultipartRunOutcome::from(outcome));
+    }
+    file.sync_all().map_err(|error| {
+        DownloadError::fatal(format!(
+            "No se pudo sincronizar '{}': {error}",
+            part_path.display()
+        ))
+    })?;
+    drop(file);
+    finalize_part(part_path, final_path)
+        .await
+        .map_err(DownloadError::fatal)?;
+    let _ = std::fs::remove_file(meta_path);
+    let _ = std::fs::remove_file(part_meta_tmp_path(meta_path));
+    Ok(MultipartRunOutcome::Completed {
+        downloaded_bytes: final_aggregate,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_multipart_download(
+    client: &reqwest::Client,
+    queue: Option<&QueueManager>,
+    app: Option<&AppHandle>,
+    metrics: Option<&Arc<StdMutex<MetricsTracker>>>,
+    task: &DownloadTask,
+    control: &mut watch::Receiver<QueueControl>,
+    cancel: &mut watch::Receiver<bool>,
+    final_path: &Path,
+    base_headers: &HeaderMap,
+    speed_limit_kbps: &Arc<AtomicU64>,
+    max_connections_per_download: u8,
+    min_size_bytes: u64,
+) -> Result<Option<MultipartRunOutcome>, DownloadError> {
+    let connections = multipart_connection_count(max_connections_per_download);
+    if connections <= 1 || !task_supports_multipart(task) {
+        return Ok(None);
+    }
+    let part_path = part_path_for(final_path);
+    let meta_path = part_meta_path_for(final_path);
+    if !meta_path.is_file()
+        && std::fs::metadata(&part_path)
+            .map(|metadata| metadata.is_file() && metadata.len() > 0)
+            .unwrap_or(false)
+    {
+        // Un .part previo sin metadatos pertenece al flujo secuencial clásico:
+        // se deja que ese flujo lo reanude sin convertirlo a multi-segmento.
+        return Ok(None);
+    }
+    let probe = match probe_multipart_support(
+        client,
+        task,
+        base_headers,
+        control,
+        cancel,
+        max_connections_per_download,
+        min_size_bytes,
+    )
+    .await
+    {
+        ProbeOutcome::Supported(probe) => probe,
+        ProbeOutcome::Unsupported => return Ok(Some(MultipartRunOutcome::Fallback)),
+        ProbeOutcome::Aborted(outcome) => return Ok(Some(outcome)),
+    };
+    let outcome = execute_multipart_transfer(
+        client,
+        queue,
+        app,
+        metrics,
+        task,
+        control,
+        cancel,
+        speed_limit_kbps,
+        final_path,
+        &part_path,
+        &meta_path,
+        base_headers,
+        probe,
+        connections,
+    )
+    .await?;
+    Ok(Some(outcome))
 }
 
 /// Pausa de cortesía por host para evitar rate-limit (por ejemplo Pixiv).
@@ -593,11 +1780,19 @@ fn cancellation_requested(cancel: &watch::Receiver<bool>) -> bool {
     *cancel.borrow()
 }
 
-/// Detiene una descarga cancelada: elimina el .part pendiente y lo registra.
+/// Detiene una descarga cancelada: elimina el .part, metadatos pendientes y lo registra.
 async fn cancel_task_cleanup(task: &DownloadTask, app: &AppHandle) -> Outcome {
-    let part_path = part_path_for(Path::new(&task.dest_path));
+    cancel_task_cleanup_opt(task, Some(app)).await
+}
+
+async fn cancel_task_cleanup_opt(task: &DownloadTask, app: Option<&AppHandle>) -> Outcome {
+    let final_path = PathBuf::from(&task.dest_path);
+    let part_path = part_path_for(&final_path);
+    let meta_path = part_meta_path_for(&final_path);
     let _ = fs::remove_file(&part_path).await;
-    emit_log(
+    let _ = fs::remove_file(&meta_path).await;
+    let _ = fs::remove_file(part_meta_tmp_path(&meta_path)).await;
+    emit_log_opt(
         app,
         "info",
         format!("Descarga cancelada: {}", task.file_name),
@@ -606,18 +1801,86 @@ async fn cancel_task_cleanup(task: &DownloadTask, app: &AppHandle) -> Outcome {
     Outcome::Cancelled
 }
 
-/// Limpia archivos ya finalizados de una tarea cancelada (p. ej. ZIP/GIF Ugoira).
-async fn cancel_finalized_paths(paths: &[&Path], task: &DownloadTask, app: &AppHandle) -> Outcome {
+async fn cancel_finalized_paths_opt(
+    paths: &[&Path],
+    task: &DownloadTask,
+    app: Option<&AppHandle>,
+) -> Outcome {
     for path in paths {
         let _ = fs::remove_file(path).await;
     }
-    emit_log(
+    emit_log_opt(
         app,
         "info",
         format!("Descarga cancelada: {}", task.file_name),
         Some(&task.id),
     );
     Outcome::Cancelled
+}
+
+fn emit_log_opt(
+    app: Option<&AppHandle>,
+    level: &str,
+    message: impl Into<String>,
+    task_id: Option<&str>,
+) {
+    if let Some(app) = app {
+        emit_log(app, level, message, task_id);
+    }
+}
+
+fn emit_progress_opt(app: Option<&AppHandle>, task: &DownloadTask) {
+    if let Some(app) = app {
+        emit_progress(app, task);
+    }
+}
+
+fn emit_progress_with_speed_opt(app: Option<&AppHandle>, task: &DownloadTask, speed_bps: u64) {
+    if let Some(app) = app {
+        emit_progress_with_speed(app, task, speed_bps);
+    }
+}
+
+fn record_metrics_bytes(metrics: Option<&Arc<StdMutex<MetricsTracker>>>, bytes: u64) {
+    if let Some(metrics) = metrics {
+        lock_metrics(metrics).record_bytes(bytes, Instant::now());
+    }
+}
+
+async fn update_progress_opt(
+    queue: Option<&QueueManager>,
+    task_id: &str,
+    downloaded: u64,
+    total: Option<u64>,
+) -> Option<DownloadTask> {
+    match queue {
+        Some(queue) => queue.update_progress(task_id, downloaded, total).await,
+        None => None,
+    }
+}
+
+async fn pause_and_persist_opt(
+    queue: Option<&QueueManager>,
+    task_id: &str,
+    outcome: Outcome,
+    app: Option<&AppHandle>,
+) -> Result<Outcome, DownloadError> {
+    match (queue, app) {
+        (Some(queue), Some(app)) => pause_and_persist(queue, task_id, outcome, app).await,
+        _ => Ok(outcome),
+    }
+}
+
+async fn finish_completed_opt(
+    queue: Option<&QueueManager>,
+    task: &DownloadTask,
+    downloaded: u64,
+    total: Option<u64>,
+    app: Option<&AppHandle>,
+) {
+    if let (Some(queue), Some(app)) = (queue, app) {
+        finish_completed(queue, task, downloaded, total, app).await;
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -638,6 +1901,7 @@ pub async fn run_download_worker(
     control: watch::Receiver<QueueControl>,
     app: AppHandle,
     max_concurrency: watch::Receiver<u8>,
+    max_connections_per_download: watch::Receiver<u8>,
     speed_limit_kbps: Arc<AtomicU64>,
 ) {
     let metrics = Arc::new(StdMutex::new(MetricsTracker::new()));
@@ -653,6 +1917,7 @@ pub async fn run_download_worker(
         app,
         metrics,
         max_concurrency,
+        max_connections_per_download,
         speed_limit_kbps,
     )
     .await;
@@ -665,6 +1930,7 @@ async fn run_download_loop(
     app: AppHandle,
     metrics: Arc<StdMutex<MetricsTracker>>,
     mut max_concurrency: watch::Receiver<u8>,
+    max_connections_per_download: watch::Receiver<u8>,
     speed_limit_kbps: Arc<AtomicU64>,
 ) {
     let client = build_http_client();
@@ -719,6 +1985,7 @@ async fn run_download_loop(
                 let task_client = client.clone();
                 let task_host_gate = Arc::clone(&host_gate);
                 let task_speed_limit = Arc::clone(&speed_limit_kbps);
+                let task_connections = (*max_connections_per_download.borrow()).clamp(1, 16);
                 let mut task_control = control.clone();
                 tasks.spawn(async move {
                     let _permit = permit;
@@ -732,6 +1999,7 @@ async fn run_download_loop(
                         &task_app,
                         &task_metrics,
                         &task_speed_limit,
+                        task_connections,
                     )
                     .await;
                     task_queue.clear_cancellation(&task.id).await;
@@ -839,6 +2107,7 @@ async fn run_task_with_retries(
     app: &AppHandle,
     metrics: &Arc<StdMutex<MetricsTracker>>,
     speed_limit_kbps: &Arc<AtomicU64>,
+    max_connections_per_download: u8,
 ) -> Outcome {
     let mut retries_done = 0u32;
 
@@ -860,6 +2129,7 @@ async fn run_task_with_retries(
             app,
             metrics,
             speed_limit_kbps,
+            max_connections_per_download,
         )
         .await
         {
@@ -967,7 +2237,7 @@ async fn wait_backoff(
     }
 }
 
-/// Realiza un solo intento de descarga (sin reintentos).
+/// Realiza un solo intento de descarga HTTP/HTTPS directa (sin reintentos).
 #[allow(clippy::too_many_arguments)]
 async fn download_once(
     client: &reqwest::Client,
@@ -978,6 +2248,7 @@ async fn download_once(
     app: &AppHandle,
     metrics: &Arc<StdMutex<MetricsTracker>>,
     speed_limit_kbps: &Arc<AtomicU64>,
+    max_connections_per_download: u8,
 ) -> Result<Outcome, DownloadError> {
     if cancellation_requested(cancel) {
         return Ok(cancel_task_cleanup(task, app).await);
@@ -1014,7 +2285,86 @@ async fn download_once(
             .await;
     }
 
+    download_direct_file(
+        client,
+        Some(queue),
+        Some(app),
+        Some(metrics),
+        task,
+        control,
+        cancel,
+        speed_limit_kbps,
+        max_connections_per_download,
+        MULTIPART_MIN_SIZE_BYTES,
+    )
+    .await
+}
+
+/// Descarga directa HTTP/HTTPS con motor multi-segmento opcional y fallback
+/// transparente al flujo secuencial clásico.
+#[allow(clippy::too_many_arguments)]
+async fn download_direct_file(
+    client: &reqwest::Client,
+    queue: Option<&QueueManager>,
+    app: Option<&AppHandle>,
+    metrics: Option<&Arc<StdMutex<MetricsTracker>>>,
+    task: &DownloadTask,
+    control: &mut watch::Receiver<QueueControl>,
+    cancel: &mut watch::Receiver<bool>,
+    speed_limit_kbps: &Arc<AtomicU64>,
+    max_connections_per_download: u8,
+    multipart_min_size_bytes: u64,
+) -> Result<Outcome, DownloadError> {
+    let final_path = PathBuf::from(&task.dest_path);
     let part_path = part_path_for(&final_path);
+    let meta_path = part_meta_path_for(&final_path);
+    let mut base_headers = build_headers(task)?;
+    if !base_headers.contains_key(ACCEPT_ENCODING) {
+        // Evita compresión transparente para que Range y los bytes coincidan.
+        base_headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
+    }
+
+    if let Some(multipart_outcome) = try_multipart_download(
+        client,
+        queue,
+        app,
+        metrics,
+        task,
+        control,
+        cancel,
+        &final_path,
+        &base_headers,
+        speed_limit_kbps,
+        max_connections_per_download,
+        multipart_min_size_bytes,
+    )
+    .await?
+    {
+        match multipart_outcome {
+            MultipartRunOutcome::Completed { downloaded_bytes } => {
+                finish_completed_opt(queue, task, downloaded_bytes, Some(downloaded_bytes), app)
+                    .await;
+                return Ok(Outcome::Completed);
+            }
+            MultipartRunOutcome::Paused => {
+                return pause_and_persist_opt(queue, &task.id, Outcome::Paused, app).await;
+            }
+            MultipartRunOutcome::Stopped => {
+                return pause_and_persist_opt(queue, &task.id, Outcome::Stopped, app).await;
+            }
+            MultipartRunOutcome::Cancelled => {
+                return Ok(cancel_task_cleanup_opt(task, app).await);
+            }
+            MultipartRunOutcome::Fallback => {
+                if meta_path.is_file() {
+                    cleanup_multipart_files(&part_path, &meta_path);
+                }
+            }
+        }
+    } else if meta_path.is_file() {
+        cleanup_multipart_files(&part_path, &meta_path);
+    }
+
     let existing = match fs::metadata(&part_path).await {
         Ok(metadata) if metadata.is_file() => metadata.len(),
         Ok(_) => {
@@ -1032,11 +2382,7 @@ async fn download_once(
         }
     };
 
-    let mut headers = build_headers(task)?;
-    if !headers.contains_key(ACCEPT_ENCODING) {
-        // Evita compresión transparente para que Range y los bytes coincidan.
-        headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-    }
+    let mut headers = base_headers;
     if existing > 0 {
         let range = HeaderValue::from_str(&format!("bytes={existing}-")).map_err(|error| {
             DownloadError::fatal(format!("No se pudo construir la cabecera Range: {error}"))
@@ -1047,21 +2393,21 @@ async fn download_once(
     // Enviar la petición, cancelándola limpiamente si llega una pausa o cancelación.
     let response = loop {
         if cancellation_requested(cancel) {
-            return Ok(cancel_task_cleanup(task, app).await);
+            return Ok(cancel_task_cleanup_opt(task, app).await);
         }
         if let Some(outcome) = non_running_outcome(control) {
-            return pause_and_persist(queue, &task.id, outcome, app).await;
+            return pause_and_persist_opt(queue, &task.id, outcome, app).await;
         }
         tokio::select! {
             biased;
             changed = control.changed() => {
                 if changed.is_err() {
-                    return pause_and_persist(queue, &task.id, Outcome::Stopped, app).await;
+                    return pause_and_persist_opt(queue, &task.id, Outcome::Stopped, app).await;
                 }
             }
             changed = cancel.changed() => {
                 if changed.is_err() || *cancel.borrow() {
-                    return Ok(cancel_task_cleanup(task, app).await);
+                    return Ok(cancel_task_cleanup_opt(task, app).await);
                 }
             }
             result = client.get(&task.url).headers(headers.clone()).send() => {
@@ -1116,14 +2462,14 @@ async fn download_once(
                 .and_then(parse_unsatisfied_total);
             if remote_total == Some(existing) {
                 if cancellation_requested(cancel) {
-                    return Ok(cancel_task_cleanup(task, app).await);
+                    return Ok(cancel_task_cleanup_opt(task, app).await);
                 }
                 // El .part ya contiene el archivo completo (corte justo antes
                 // de renombrar): se finaliza sin volver a descargar.
                 finalize_part(&part_path, &final_path)
                     .await
                     .map_err(DownloadError::fatal)?;
-                finish_completed(queue, task, existing, Some(existing), app).await;
+                finish_completed_opt(queue, task, existing, Some(existing), app).await;
                 return Ok(Outcome::Completed);
             }
             let _ = fs::remove_file(&part_path).await;
@@ -1149,11 +2495,11 @@ async fn download_once(
     };
 
     if cancellation_requested(cancel) {
-        return Ok(cancel_task_cleanup(task, app).await);
+        return Ok(cancel_task_cleanup_opt(task, app).await);
     }
     // No truncar un .part existente si la pausa ya está solicitada.
     if let Some(outcome) = non_running_outcome(control) {
-        return pause_and_persist(queue, &task.id, outcome, app).await;
+        return pause_and_persist_opt(queue, &task.id, outcome, app).await;
     }
 
     let mut options = OpenOptions::new();
@@ -1171,8 +2517,8 @@ async fn download_once(
     })?;
 
     let mut downloaded = offset;
-    if let Some(updated) = queue.update_progress(&task.id, downloaded, total).await {
-        emit_progress(app, &updated);
+    if let Some(updated) = update_progress_opt(queue, &task.id, downloaded, total).await {
+        emit_progress_opt(app, &updated);
     }
 
     let mut stream = response.bytes_stream();
@@ -1184,18 +2530,18 @@ async fn download_once(
         if cancellation_requested(cancel) {
             let _ = file.flush().await;
             drop(file);
-            return Ok(cancel_task_cleanup(task, app).await);
+            return Ok(cancel_task_cleanup_opt(task, app).await);
         }
         if let Some(outcome) = non_running_outcome(control) {
             let flush_result = file.flush().await;
-            queue.update_progress(&task.id, downloaded, total).await;
+            update_progress_opt(queue, &task.id, downloaded, total).await;
             if let Err(error) = flush_result {
                 return Err(DownloadError::fatal(format!(
                     "No se pudo volcar '{}': {error}",
                     part_path.display()
                 )));
             }
-            return pause_and_persist(queue, &task.id, outcome, app).await;
+            return pause_and_persist_opt(queue, &task.id, outcome, app).await;
         }
 
         tokio::select! {
@@ -1204,20 +2550,20 @@ async fn download_once(
                 if changed.is_err() || *cancel.borrow() {
                     let _ = file.flush().await;
                     drop(file);
-                    return Ok(cancel_task_cleanup(task, app).await);
+                    return Ok(cancel_task_cleanup_opt(task, app).await);
                 }
             }
             changed = control.changed() => {
                 if changed.is_err() {
                     let flush_result = file.flush().await;
-                    queue.update_progress(&task.id, downloaded, total).await;
+                    update_progress_opt(queue, &task.id, downloaded, total).await;
                     if let Err(error) = flush_result {
                         return Err(DownloadError::fatal(format!(
                             "No se pudo volcar '{}': {error}",
                             part_path.display()
                         )));
                     }
-                    return pause_and_persist(queue, &task.id, Outcome::Stopped, app).await;
+                    return pause_and_persist_opt(queue, &task.id, Outcome::Stopped, app).await;
                 }
             }
             next_chunk = stream.next() => {
@@ -1228,7 +2574,7 @@ async fn download_once(
                         }
                         if let Err(error) = file.write_all(&chunk).await {
                             let _ = file.flush().await;
-                            queue.update_progress(&task.id, downloaded, total).await;
+                            update_progress_opt(queue, &task.id, downloaded, total).await;
                             return Err(DownloadError::fatal(format!(
                                 "No se pudo escribir '{}': {error}",
                                 part_path.display()
@@ -1258,20 +2604,20 @@ async fn download_once(
                                         if changed.is_err() || *cancel.borrow() {
                                             let _ = file.flush().await;
                                             drop(file);
-                                            return Ok(cancel_task_cleanup(task, app).await);
+                                            return Ok(cancel_task_cleanup_opt(task, app).await);
                                         }
                                     }
                                     changed = control.changed() => {
                                         if changed.is_err() {
                                             let flush_result = file.flush().await;
-                                            queue.update_progress(&task.id, downloaded, total).await;
+                                            update_progress_opt(queue, &task.id, downloaded, total).await;
                                             if let Err(error) = flush_result {
                                                 return Err(DownloadError::fatal(format!(
                                                     "No se pudo volcar '{}': {error}",
                                                     part_path.display()
                                                 )));
                                             }
-                                            return pause_and_persist(
+                                            return pause_and_persist_opt(
                                                 queue,
                                                 &task.id,
                                                 Outcome::Stopped,
@@ -1282,7 +2628,7 @@ async fn download_once(
                                         let state = *control.borrow_and_update();
                                         if state != QueueControl::Running {
                                             let flush_result = file.flush().await;
-                                            queue.update_progress(&task.id, downloaded, total).await;
+                                            update_progress_opt(queue, &task.id, downloaded, total).await;
                                             if let Err(error) = flush_result {
                                                 return Err(DownloadError::fatal(format!(
                                                     "No se pudo volcar '{}': {error}",
@@ -1294,7 +2640,7 @@ async fn download_once(
                                             } else {
                                                 Outcome::Stopped
                                             };
-                                            return pause_and_persist(
+                                            return pause_and_persist_opt(
                                                 queue,
                                                 &task.id,
                                                 outcome,
@@ -1308,21 +2654,22 @@ async fn download_once(
                             }
                         }
 
-                        lock_metrics(metrics).record_bytes(chunk.len() as u64, Instant::now());
-                        if let Some(updated) = queue.update_progress(&task.id, downloaded, total).await {
+                        record_metrics_bytes(metrics, chunk.len() as u64);
+                        if let Some(updated) = update_progress_opt(queue, &task.id, downloaded, total).await {
                             // Máximo un evento cada ~120 ms, además del inicio y el final.
                             if last_emit.elapsed() >= PROGRESS_INTERVAL {
-                                let speed_bps =
-                                    lock_metrics(metrics).speed_bps_at(Instant::now());
-                                emit_progress_with_speed(app, &updated, speed_bps);
+                                let speed_bps = metrics
+                                    .map(|metrics| lock_metrics(metrics).speed_bps_at(Instant::now()))
+                                    .unwrap_or(0);
+                                emit_progress_with_speed_opt(app, &updated, speed_bps);
                                 last_emit = Instant::now();
                             }
                         }
                     }
                     Some(Err(error)) => {
                         let _ = file.flush().await;
-                        if let Some(updated) = queue.update_progress(&task.id, downloaded, total).await {
-                            emit_progress(app, &updated);
+                        if let Some(updated) = update_progress_opt(queue, &task.id, downloaded, total).await {
+                            emit_progress_opt(app, &updated);
                         }
                         return Err(DownloadError::retryable(format!(
                             "Corte de red durante la descarga: {}",
@@ -1338,14 +2685,14 @@ async fn download_once(
     if cancellation_requested(cancel) {
         let _ = file.flush().await;
         drop(file);
-        return Ok(cancel_task_cleanup(task, app).await);
+        return Ok(cancel_task_cleanup_opt(task, app).await);
     }
 
     if let Some(expected) = total {
         if downloaded < expected {
             let _ = file.flush().await;
-            if let Some(updated) = queue.update_progress(&task.id, downloaded, total).await {
-                emit_progress(app, &updated);
+            if let Some(updated) = update_progress_opt(queue, &task.id, downloaded, total).await {
+                emit_progress_opt(app, &updated);
             }
             return Err(DownloadError::retryable(format!(
                 "La conexión se cortó antes de completar la descarga ({downloaded} de {expected} bytes)."
@@ -1372,7 +2719,7 @@ async fn download_once(
         .map_err(DownloadError::fatal)?;
 
     if cancellation_requested(cancel) {
-        return Ok(cancel_finalized_paths(&[final_path.as_path()], task, app).await);
+        return Ok(cancel_finalized_paths_opt(&[final_path.as_path()], task, app).await);
     }
 
     // Postprocesamiento opcional: ensamblar los frames Ugoira en un GIF animado.
@@ -1382,16 +2729,15 @@ async fn download_once(
     }) = &task.post_process
     {
         if cancellation_requested(cancel) {
-            return Ok(cancel_finalized_paths(&[final_path.as_path()], task, app).await);
+            return Ok(cancel_finalized_paths_opt(&[final_path.as_path()], task, app).await);
         }
 
-        if let Some(updated) = queue
-            .update_progress(&task.id, downloaded, Some(downloaded))
-            .await
+        if let Some(updated) =
+            update_progress_opt(queue, &task.id, downloaded, Some(downloaded)).await
         {
-            emit_progress(app, &updated);
+            emit_progress_opt(app, &updated);
         }
-        emit_log(
+        emit_log_opt(
             app,
             "info",
             "🎞️ Ensamblando Ugoira a GIF...",
@@ -1413,7 +2759,7 @@ async fn download_once(
         })?;
 
         if cancellation_requested(cancel) {
-            return Ok(cancel_finalized_paths(
+            return Ok(cancel_finalized_paths_opt(
                 &[gif_path.as_path(), final_path.as_path()],
                 task,
                 app,
@@ -1427,10 +2773,9 @@ async fn download_once(
         }
     }
 
-    finish_completed(queue, task, downloaded, total, app).await;
+    finish_completed_opt(queue, task, downloaded, total, app).await;
     Ok(Outcome::Completed)
 }
-
 /// Persiste y notifica el paso a Paused (o Stopped) conservando el .part.
 /// Descarga una tarea de YouTube con yt-dlp y aplica fallback automático si
 /// las cookies del navegador no se pueden leer (Chrome/Edge abiertos, DPAPI...).
@@ -2483,5 +3828,632 @@ mod tests {
             (next_wait.as_secs_f64() - 0.5).abs() < 0.02,
             "espera inesperada: {next_wait:?}"
         );
+    }
+
+    use crate::models::{TaskPriority, TaskStatus};
+    use sha2::{Digest, Sha256};
+    use std::net::SocketAddr;
+    use tokio::io::AsyncReadExt as _;
+    use tokio::net::TcpStream;
+
+    const TEST_MULTIPART_LEN: usize = 64 * 1024;
+    const TEST_SEGMENT_LEN: u64 = (TEST_MULTIPART_LEN / 4) as u64;
+
+    struct TestTempDir {
+        path: PathBuf,
+    }
+
+    impl TestTempDir {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "mediaglass-multipart-test-{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+
+        fn join(&self, name: &str) -> PathBuf {
+            self.path.join(name)
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[derive(Clone)]
+    struct TestHttpConfig {
+        payload: Vec<u8>,
+        etag: String,
+        last_modified: String,
+        ignore_range: bool,
+        slow_range_from: Option<u64>,
+        slow_delay: Duration,
+    }
+
+    impl TestHttpConfig {
+        fn new(payload: Vec<u8>, etag: &str) -> Self {
+            Self {
+                payload,
+                etag: etag.to_string(),
+                last_modified: "Wed, 01 Jan 2025 00:00:00 GMT".to_string(),
+                ignore_range: false,
+                slow_range_from: None,
+                slow_delay: Duration::ZERO,
+            }
+        }
+    }
+
+    struct TestHttpState {
+        config: StdMutex<TestHttpConfig>,
+        requests: StdMutex<Vec<Option<(u64, u64)>>>,
+        completed: StdMutex<Vec<(u64, u64)>>,
+    }
+
+    struct TestHttpServer {
+        addr: SocketAddr,
+        state: Arc<TestHttpState>,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl TestHttpServer {
+        async fn start(config: TestHttpConfig) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let state = Arc::new(TestHttpState {
+                config: StdMutex::new(config),
+                requests: StdMutex::new(Vec::new()),
+                completed: StdMutex::new(Vec::new()),
+            });
+            let loop_state = Arc::clone(&state);
+            let handle = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let connection_state = Arc::clone(&loop_state);
+                    tokio::spawn(async move {
+                        handle_test_http_connection(stream, connection_state).await;
+                    });
+                }
+            });
+            Self {
+                addr,
+                state,
+                handle,
+            }
+        }
+
+        fn url(&self) -> String {
+            let addr = self.addr.port();
+            format!("{}://127.0.0.1:{addr}/file", "http")
+        }
+
+        fn update_config(&self, update: impl FnOnce(&mut TestHttpConfig)) {
+            let mut config = self
+                .state
+                .config
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            update(&mut config);
+        }
+
+        fn reset_requests(&self) {
+            self.state
+                .requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+            self.state
+                .completed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+        }
+
+        fn requested_ranges(&self) -> Vec<(u64, u64)> {
+            self.state
+                .requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .filter_map(|range| *range)
+                .filter(|(start, end)| !(*start == 0 && *end == 0))
+                .collect()
+        }
+
+        fn all_requests(&self) -> Vec<Option<(u64, u64)>> {
+            self.state
+                .requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        }
+    }
+
+    impl Drop for TestHttpServer {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    fn parse_test_range(value: &str) -> Option<(u64, u64)> {
+        let rest = value.trim().strip_prefix("bytes=")?;
+        let (start, end) = rest.split_once('-')?;
+        if end.trim().is_empty() {
+            return None;
+        }
+        Some((
+            start.trim().parse::<u64>().ok()?,
+            end.trim().parse::<u64>().ok()?,
+        ))
+    }
+
+    async fn handle_test_http_connection(mut stream: TcpStream, state: Arc<TestHttpState>) {
+        let mut buffer = Vec::new();
+        let mut temp = [0u8; 1024];
+        loop {
+            match stream.read(&mut temp).await {
+                Ok(0) => break,
+                Ok(read) => {
+                    buffer.extend_from_slice(&temp[..read]);
+                    if buffer.windows(4).any(|window| window == b"\r\n\r\n")
+                        || buffer.len() > 65_536
+                    {
+                        break;
+                    }
+                }
+                Err(_) => return,
+            }
+        }
+        let request = String::from_utf8_lossy(&buffer);
+        let mut lines = request.split("\r\n");
+        let Some(request_line) = lines.next() else {
+            return;
+        };
+        let method = request_line
+            .split_whitespace()
+            .next()
+            .unwrap_or("GET")
+            .to_string();
+        let mut range_header = None;
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':') {
+                if name.trim().eq_ignore_ascii_case("range") {
+                    range_header = Some(value.trim().to_string());
+                }
+            }
+        }
+        let parsed_range = range_header.as_deref().and_then(parse_test_range);
+        let config = state
+            .config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        state
+            .requests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(parsed_range);
+        let total = config.payload.len() as u64;
+
+        if method == "HEAD" {
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nAccept-Ranges: bytes\r\nETag: {}\r\nLast-Modified: {}\r\nConnection: close\r\n\r\n",
+                config.etag, config.last_modified
+            );
+            let _ = stream.write_all(header.as_bytes()).await;
+            let _ = stream.shutdown().await;
+            return;
+        }
+
+        if config.ignore_range || parsed_range.is_none() {
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nETag: {}\r\nLast-Modified: {}\r\nConnection: close\r\n\r\n",
+                config.etag, config.last_modified
+            );
+            if stream.write_all(header.as_bytes()).await.is_err() {
+                return;
+            }
+            if stream.write_all(&config.payload).await.is_err() {
+                return;
+            }
+            let _ = stream.shutdown().await;
+            return;
+        }
+
+        let (request_start, request_end) = parsed_range.unwrap();
+        if request_start >= total {
+            let response = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+            return;
+        }
+        let end = request_end.min(total - 1);
+        let body = &config.payload[request_start as usize..=end as usize];
+        let header = format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {request_start}-{end}/{total}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nETag: {}\r\nLast-Modified: {}\r\nConnection: close\r\n\r\n",
+            body.len(),
+            config.etag,
+            config.last_modified
+        );
+        if stream.write_all(header.as_bytes()).await.is_err() {
+            return;
+        }
+        let slow = config
+            .slow_range_from
+            .map(|threshold| request_start >= threshold)
+            .unwrap_or(false)
+            && !config.slow_delay.is_zero();
+        if slow {
+            for chunk in body.chunks(1024) {
+                if stream.write_all(chunk).await.is_err() {
+                    return;
+                }
+                let _ = stream.flush().await;
+                tokio::time::sleep(config.slow_delay).await;
+            }
+        } else if stream.write_all(body).await.is_err() {
+            return;
+        }
+        state
+            .completed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push((request_start, end));
+        let _ = stream.shutdown().await;
+    }
+
+    fn test_payload(len: usize, seed: u8) -> Vec<u8> {
+        (0..len)
+            .map(|index| ((index * 37 + usize::from(seed) * 13 + index / 251) % 256) as u8)
+            .collect()
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    fn multipart_test_task(server: &TestHttpServer, dest: &Path) -> DownloadTask {
+        DownloadTask {
+            id: "multipart-test".to_string(),
+            provider: "Directo".to_string(),
+            url: server.url(),
+            title: "Archivo multiparte".to_string(),
+            page: 1,
+            page_count: 1,
+            file_name: dest
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "archivo.bin".to_string()),
+            dest_path: dest.to_string_lossy().into_owned(),
+            headers: std::collections::HashMap::new(),
+            status: TaskStatus::Queued,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            error: None,
+            attempts: 0,
+            courtesy_delay_ms: 0,
+            created_at: 0,
+            group_id: "multipart-group".to_string(),
+            group_title: "Multipart".to_string(),
+            group_dir: String::new(),
+            post_process: None,
+            thumbnail_url: None,
+            thumbnail_cache_key: None,
+            audio_only: false,
+            audio_format: None,
+            audio_quality: None,
+            embed_metadata: true,
+            embed_thumbnail: true,
+            youtube_quality: None,
+            youtube_cookies_browser: None,
+            priority: TaskPriority::Normal,
+            queue_order: 1,
+        }
+    }
+
+    async fn pause_multipart_halfway(
+        server: &TestHttpServer,
+        task: &DownloadTask,
+        dest: &Path,
+    ) -> (
+        Outcome,
+        MultipartMeta,
+        watch::Sender<QueueControl>,
+        watch::Receiver<QueueControl>,
+        watch::Sender<bool>,
+        watch::Receiver<bool>,
+        Arc<AtomicU64>,
+    ) {
+        let client = build_http_client();
+        let (control_tx, mut control_rx) = watch::channel(QueueControl::Running);
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let speed_limit = Arc::new(AtomicU64::new(0));
+        let pause_state = Arc::clone(&server.state);
+        let pause_control = control_tx.clone();
+        let pause_task = tokio::spawn(async move {
+            let first_three = [
+                (0u64, TEST_SEGMENT_LEN - 1),
+                (TEST_SEGMENT_LEN, TEST_SEGMENT_LEN * 2 - 1),
+                (TEST_SEGMENT_LEN * 2, TEST_SEGMENT_LEN * 3 - 1),
+            ];
+            loop {
+                let ready = {
+                    let completed = pause_state
+                        .completed
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    first_three
+                        .iter()
+                        .all(|expected| completed.contains(expected))
+                };
+                if ready {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            pause_control.send_replace(QueueControl::Paused);
+        });
+        let outcome = download_direct_file(
+            &client,
+            None,
+            None,
+            None,
+            task,
+            &mut control_rx,
+            &mut cancel_rx,
+            &speed_limit,
+            4,
+            1024,
+        )
+        .await
+        .unwrap();
+        pause_task.await.unwrap();
+        let meta_path = part_meta_path_for(dest);
+        let meta: MultipartMeta =
+            serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
+        (
+            outcome,
+            meta,
+            control_tx,
+            control_rx,
+            cancel_tx,
+            cancel_rx,
+            speed_limit,
+        )
+    }
+
+    #[tokio::test]
+    async fn test_multipart_download_merges_segments_and_matches_sha256() {
+        let payload = test_payload(TEST_MULTIPART_LEN, 7);
+        let expected_hash = sha256_hex(&payload);
+        let server =
+            TestHttpServer::start(TestHttpConfig::new(payload.clone(), "\"etag-1\"")).await;
+        let dir = TestTempDir::new();
+        let dest = dir.join("video.bin");
+        let task = multipart_test_task(&server, &dest);
+        let client = build_http_client();
+        let (_control_tx, mut control_rx) = watch::channel(QueueControl::Running);
+        let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+        let speed_limit = Arc::new(AtomicU64::new(0));
+
+        let outcome = download_direct_file(
+            &client,
+            None,
+            None,
+            None,
+            &task,
+            &mut control_rx,
+            &mut cancel_rx,
+            &speed_limit,
+            4,
+            1024,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome, Outcome::Completed);
+        let bytes = std::fs::read(&dest).unwrap();
+        assert_eq!(bytes, payload);
+        assert_eq!(sha256_hex(&bytes), expected_hash);
+        assert!(!part_path_for(&dest).exists());
+        let meta_path = part_meta_path_for(&dest);
+        assert!(!meta_path.exists());
+        assert!(!part_meta_tmp_path(&meta_path).exists());
+        let ranges = server.requested_ranges();
+        assert!(
+            ranges.len() >= 4,
+            "se esperaban al menos 4 rangos de segmento, llegaron {ranges:?}"
+        );
+        assert!(ranges.contains(&(0, TEST_SEGMENT_LEN - 1)));
+        assert!(ranges.contains(&(TEST_SEGMENT_LEN, TEST_SEGMENT_LEN * 2 - 1)));
+        assert!(ranges.contains(&(TEST_SEGMENT_LEN * 2, TEST_SEGMENT_LEN * 3 - 1)));
+        assert!(ranges.contains(&(TEST_SEGMENT_LEN * 3, TEST_SEGMENT_LEN * 4 - 1)));
+    }
+
+    #[tokio::test]
+    async fn test_multipart_fallback_when_server_ignores_range() {
+        let payload = test_payload(TEST_MULTIPART_LEN, 9);
+        let expected_hash = sha256_hex(&payload);
+        let mut config = TestHttpConfig::new(payload.clone(), "\"etag-fallback\"");
+        config.ignore_range = true;
+        let server = TestHttpServer::start(config).await;
+        let dir = TestTempDir::new();
+        let dest = dir.join("fallback.bin");
+        let task = multipart_test_task(&server, &dest);
+        let client = build_http_client();
+        let (_control_tx, mut control_rx) = watch::channel(QueueControl::Running);
+        let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+        let speed_limit = Arc::new(AtomicU64::new(0));
+
+        let outcome = download_direct_file(
+            &client,
+            None,
+            None,
+            None,
+            &task,
+            &mut control_rx,
+            &mut cancel_rx,
+            &speed_limit,
+            4,
+            1024,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome, Outcome::Completed);
+        let bytes = std::fs::read(&dest).unwrap();
+        assert_eq!(bytes, payload);
+        assert_eq!(sha256_hex(&bytes), expected_hash);
+        assert!(!part_path_for(&dest).exists());
+        assert!(!part_meta_path_for(&dest).exists());
+        assert!(
+            server.all_requests().iter().any(Option::is_none),
+            "debe caer al flujo secuencial GET sin Range"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_multipart_pause_resume_persists_completed_ranges() {
+        let payload = test_payload(TEST_MULTIPART_LEN, 11);
+        let expected_hash = sha256_hex(&payload);
+        let mut config = TestHttpConfig::new(payload.clone(), "\"etag-pause\"");
+        config.slow_range_from = Some(TEST_SEGMENT_LEN * 3);
+        config.slow_delay = Duration::from_millis(30);
+        let server = TestHttpServer::start(config).await;
+        let dir = TestTempDir::new();
+        let dest = dir.join("paused.bin");
+        let task = multipart_test_task(&server, &dest);
+
+        let (outcome, meta, control_tx, mut control_rx, _cancel_tx, mut cancel_rx, speed_limit) =
+            pause_multipart_halfway(&server, &task, &dest).await;
+        assert_eq!(outcome, Outcome::Paused);
+        assert_eq!(meta.total_bytes, TEST_MULTIPART_LEN as u64);
+        assert_eq!(meta.segments.len(), 4);
+        assert!(meta.segments[0].done);
+        assert!(meta.segments[1].done);
+        assert!(meta.segments[2].done);
+        let last = &meta.segments[3];
+        assert!(!last.done);
+        assert!(last.downloaded > 0);
+        assert!(last.downloaded < last.byte_len());
+        let last_start = last.start;
+        let last_end = last.end;
+        let saved_resume_start = last.start + last.downloaded;
+        let completed_starts: Vec<u64> = meta
+            .segments
+            .iter()
+            .filter(|segment| segment.done)
+            .map(|segment| segment.start)
+            .collect();
+        assert!(part_path_for(&dest).is_file());
+        assert!(part_meta_path_for(&dest).is_file());
+
+        server.reset_requests();
+        server.update_config(|config| {
+            config.slow_range_from = None;
+            config.slow_delay = Duration::ZERO;
+        });
+        control_tx.send_replace(QueueControl::Running);
+        let client = build_http_client();
+        let resumed = download_direct_file(
+            &client,
+            None,
+            None,
+            None,
+            &task,
+            &mut control_rx,
+            &mut cancel_rx,
+            &speed_limit,
+            4,
+            1024,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(resumed, Outcome::Completed);
+        let bytes = std::fs::read(&dest).unwrap();
+        assert_eq!(bytes, payload);
+        assert_eq!(sha256_hex(&bytes), expected_hash);
+        assert!(!part_path_for(&dest).exists());
+        assert!(!part_meta_path_for(&dest).exists());
+        let resumed_ranges = server.requested_ranges();
+        assert!(!resumed_ranges.is_empty());
+        assert!(
+            resumed_ranges
+                .iter()
+                .all(|(start, _end)| !completed_starts.contains(start)),
+            "no deben repetirse segmentos ya completados: {resumed_ranges:?}"
+        );
+        assert!(
+            resumed_ranges.contains(&(saved_resume_start, last_end)),
+            "debe reanudarse solo el rango pendiente ({saved_resume_start}-{last_end}), llegaron {resumed_ranges:?}"
+        );
+        assert!(last_start < saved_resume_start);
+    }
+
+    #[tokio::test]
+    async fn test_multipart_restarts_cleanly_if_etag_changes() {
+        let old_payload = test_payload(TEST_MULTIPART_LEN, 13);
+        let new_payload = test_payload(TEST_MULTIPART_LEN, 29);
+        assert_ne!(sha256_hex(&old_payload), sha256_hex(&new_payload));
+        let mut config = TestHttpConfig::new(old_payload, "\"etag-old\"");
+        config.slow_range_from = Some(TEST_SEGMENT_LEN * 3);
+        config.slow_delay = Duration::from_millis(30);
+        let server = TestHttpServer::start(config).await;
+        let dir = TestTempDir::new();
+        let dest = dir.join("etag.bin");
+        let task = multipart_test_task(&server, &dest);
+
+        let (outcome, meta, control_tx, mut control_rx, _cancel_tx, mut cancel_rx, speed_limit) =
+            pause_multipart_halfway(&server, &task, &dest).await;
+        assert_eq!(outcome, Outcome::Paused);
+        assert_eq!(meta.etag.as_deref(), Some("\"etag-old\""));
+        assert!(part_meta_path_for(&dest).is_file());
+
+        server.reset_requests();
+        server.update_config(|config| {
+            config.payload = new_payload.clone();
+            config.etag = "\"etag-new\"".to_string();
+            config.slow_range_from = None;
+            config.slow_delay = Duration::ZERO;
+        });
+        control_tx.send_replace(QueueControl::Running);
+        let client = build_http_client();
+        let resumed = download_direct_file(
+            &client,
+            None,
+            None,
+            None,
+            &task,
+            &mut control_rx,
+            &mut cancel_rx,
+            &speed_limit,
+            4,
+            1024,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(resumed, Outcome::Completed);
+        let bytes = std::fs::read(&dest).unwrap();
+        assert_eq!(bytes, new_payload);
+        assert_eq!(sha256_hex(&bytes), sha256_hex(&new_payload));
+        assert!(!part_path_for(&dest).exists());
+        assert!(!part_meta_path_for(&dest).exists());
+        let ranges = server.requested_ranges();
+        assert!(
+            ranges.contains(&(0, TEST_SEGMENT_LEN - 1)),
+            "al cambiar ETag debe reiniciar desde cero: {ranges:?}"
+        );
+        assert!(ranges.len() >= 4);
     }
 }

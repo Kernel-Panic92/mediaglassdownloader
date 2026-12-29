@@ -44,6 +44,15 @@ pub fn part_path_for(final_path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Devuelve la ruta del metadato de descarga multi-segmento asociado a un destino.
+///
+/// Para `foto.jpg` devuelve `foto.jpg.part.meta.json` (junto a `foto.jpg.part`).
+pub fn part_meta_path_for(final_path: &Path) -> PathBuf {
+    let mut name = final_path.as_os_str().to_os_string();
+    name.push(".part.meta.json");
+    PathBuf::from(name)
+}
+
 /// Estado del ciclo de vida de una tarea de descarga.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "state", content = "reason", rename_all = "snake_case")]

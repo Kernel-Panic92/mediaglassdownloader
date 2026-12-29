@@ -213,6 +213,7 @@ struct AppState {
     registry: ProviderRegistry,
     control_tx: watch::Sender<QueueControl>,
     concurrency_tx: watch::Sender<u8>,
+    max_connections_tx: watch::Sender<u8>,
     speed_limit_kbps: Arc<AtomicU64>,
     minimize_to_tray: AtomicBool,
     clipboard_enabled: AtomicBool,
@@ -457,6 +458,11 @@ fn sync_runtime_preferences(app: &AppHandle, state: &AppState, config: &AppConfi
     state
         .concurrency_tx
         .send_replace(normalize_max_concurrent(config.max_concurrent_downloads));
+    state
+        .max_connections_tx
+        .send_replace(normalize_max_connections(
+            config.max_connections_per_download,
+        ));
     state
         .speed_limit_kbps
         .store(config.speed_limit_kbps.unwrap_or(0), Ordering::Relaxed);
@@ -4440,6 +4446,8 @@ fn main() {
             }
 
             let startup_concurrency = config.max_concurrent_downloads;
+            let startup_connections =
+                normalize_max_connections(config.max_connections_per_download);
             let startup_speed_limit = config.speed_limit_kbps.unwrap_or(0);
             let startup_clipboard = config.clipboard_monitor;
             let startup_clipboard_auto = config.clipboard_auto_enqueue;
@@ -4458,6 +4466,7 @@ fn main() {
             );
             let (control_tx, control_rx) = watch::channel(QueueControl::Running);
             let (concurrency_tx, concurrency_rx) = watch::channel(startup_concurrency);
+            let (max_connections_tx, max_connections_rx) = watch::channel(startup_connections);
             let speed_limit_kbps = Arc::new(AtomicU64::new(startup_speed_limit));
             app.manage(AppState {
                 queue: Arc::clone(&queue),
@@ -4467,6 +4476,7 @@ fn main() {
                 registry: ProviderRegistry::with_defaults(),
                 control_tx,
                 concurrency_tx,
+                max_connections_tx,
                 speed_limit_kbps: Arc::clone(&speed_limit_kbps),
                 minimize_to_tray: AtomicBool::new(config.minimize_to_tray),
                 clipboard_enabled: AtomicBool::new(startup_clipboard),
@@ -4492,6 +4502,7 @@ fn main() {
                     control_rx,
                     app_handle,
                     concurrency_rx,
+                    max_connections_rx,
                     speed_limit_kbps,
                 )
                 .await;
