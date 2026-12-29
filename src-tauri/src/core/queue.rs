@@ -678,6 +678,20 @@ impl QueueManager {
         self.tasks.lock().await.len()
     }
 
+    /// Devuelve una copia de una sola tarea por ID (sin clonar toda la cola).
+    pub async fn get_task(&self, id: &str) -> Option<DownloadTask> {
+        let target = id.trim();
+        if target.is_empty() {
+            return None;
+        }
+        self.tasks
+            .lock()
+            .await
+            .iter()
+            .find(|task| task.id == target)
+            .cloned()
+    }
+
     fn should_compact(io: &WalIoState) -> bool {
         io.wal_ops >= WAL_COMPACT_THRESHOLD_OPS
             || (io.wal_ops > 0 && io.last_compact.elapsed() >= WAL_COMPACT_INTERVAL)
