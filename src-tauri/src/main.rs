@@ -33,7 +33,8 @@ use crate::core::extractor::{
     ExtractOptions, ExtractionDeduper, ExtractionResult,
 };
 use crate::core::library::{
-    media_info_for_path, resolve_library_file, scan_download_dir, LibraryItem,
+    media_info_for_path, resolve_library_file, scan_download_dir_with_meta, LibraryItem,
+    LibraryMetaStore,
 };
 use crate::core::linkgrabber::{LinkGrabberManager, LinkGrabberStore, LinkPackage};
 use crate::core::queue::{ConfigStore, QueueControl, QueueManager, QueueSelection, QueueStore};
@@ -2847,13 +2848,35 @@ async fn clear_completed(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<DownloadTask>, String> {
-    let completed_count = state
-        .queue
-        .snapshot()
-        .await
-        .iter()
+    let queue_snapshot = state.queue.snapshot().await;
+    let completed_tasks: Vec<DownloadTask> = queue_snapshot
+        .into_iter()
         .filter(|task| matches!(task.status, TaskStatus::Completed))
-        .count();
+        .collect();
+    let completed_count = completed_tasks.len();
+    if !completed_tasks.is_empty() {
+        let download_dir = state.config.lock().await.download_dir.clone();
+        let meta_result = tokio::task::spawn_blocking(move || {
+            LibraryMetaStore::default_store()
+                .record_completed_tasks(&download_dir, &completed_tasks)
+        })
+        .await;
+        match meta_result {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => emit_log(
+                &app,
+                "warn",
+                format!("No se pudo guardar library_meta.json: {error}"),
+                None,
+            ),
+            Err(_) => emit_log(
+                &app,
+                "warn",
+                "No se pudo guardar library_meta.json en segundo plano.".to_string(),
+                None,
+            ),
+        }
+    }
     let tasks = state.queue.clear_completed().await.map_err(|error| {
         emit_log(
             &app,
@@ -4031,6 +4054,30 @@ fn same_archive_path(left: &Path, right: &Path) -> bool {
         .eq_ignore_ascii_case(&right.to_string_lossy().replace('\\', "/"))
 }
 
+/// Registra de forma no bloqueante los metadatos de una descarga completada.
+pub(crate) async fn record_library_metadata_for_completed_task(
+    app: &AppHandle,
+    task: &DownloadTask,
+) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let download_dir = state.config.lock().await.download_dir.clone();
+    let completed = task.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        LibraryMetaStore::default_store().record_completed_tasks(&download_dir, &[completed])
+    })
+    .await;
+    if let Ok(Err(error)) = result {
+        emit_log(
+            app,
+            "warn",
+            format!("No se pudo guardar library_meta.json: {error}"),
+            None,
+        );
+    }
+}
+
 /// Programa la extracción automática en segundo plano cuando una descarga termina.
 pub(crate) async fn on_download_completed_for_extraction(app: &AppHandle, task: &DownloadTask) {
     let Some(state) = app.try_state::<AppState>() else {
@@ -4990,9 +5037,12 @@ async fn get_playable_media(
 #[tauri::command]
 async fn scan_library_folder(state: State<'_, AppState>) -> Result<Vec<LibraryItem>, String> {
     let download_dir = state.config.lock().await.download_dir.clone();
-    tokio::task::spawn_blocking(move || scan_download_dir(&download_dir))
-        .await
-        .map_err(|error| format!("No se pudo escanear la carpeta de descargas: {error}"))?
+    tokio::task::spawn_blocking(move || {
+        let meta = LibraryMetaStore::default_store().load();
+        scan_download_dir_with_meta(&download_dir, &meta)
+    })
+    .await
+    .map_err(|error| format!("No se pudo escanear la carpeta de descargas: {error}"))?
 }
 
 #[tauri::command]
