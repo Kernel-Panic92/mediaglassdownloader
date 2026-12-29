@@ -19,7 +19,10 @@ use tokio::sync::{watch, Mutex, Notify};
 use uuid::Uuid;
 
 use crate::core::downloader::MultipartMeta;
-use crate::core::secrets::{SecretStore, PIXIV_REFRESH_TOKEN_KEY, X_AUTH_TOKEN_KEY, X_CT0_KEY};
+use crate::core::secrets::{
+    clear_archive_passwords, load_archive_passwords, save_archive_passwords, SecretStore,
+    PIXIV_REFRESH_TOKEN_KEY, X_AUTH_TOKEN_KEY, X_CT0_KEY,
+};
 use crate::models::{
     part_meta_path_for, part_path_for, AppConfig, DownloadTask, PostProcess, TaskPriority,
     TaskStatus,
@@ -426,6 +429,21 @@ impl ConfigStore {
     /// Guarda solo preferencias/estado en config.json sin tocar el SecretStore.
     pub fn save_settings(&self, config: &AppConfig) -> Result<(), String> {
         self.write_config_file(config)
+    }
+
+    /// Devuelve la lista de contraseñas frecuentes de archivos desde el vault.
+    pub fn archive_passwords(&self) -> Result<Vec<String>, String> {
+        load_archive_passwords(self.secrets.as_ref())
+    }
+
+    /// Reemplaza la lista de contraseñas frecuentes en el vault.
+    pub fn set_archive_passwords(&self, passwords: &[String]) -> Result<usize, String> {
+        save_archive_passwords(self.secrets.as_ref(), passwords)
+    }
+
+    /// Limpia todas las contraseñas frecuentes del vault.
+    pub fn clear_archive_passwords(&self) -> Result<(), String> {
+        clear_archive_passwords(self.secrets.as_ref())
     }
 }
 

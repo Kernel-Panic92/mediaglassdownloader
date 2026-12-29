@@ -25,6 +25,8 @@ pub const EVENT_CONFIG_UPDATED: &str = "config-updated";
 pub const EVENT_QUEUE_CONTROL_UPDATED: &str = "queue-control-updated";
 /// Evento emitido al ocultar o mostrar la ventana principal (por ejemplo, bandeja).
 pub const EVENT_WINDOW_VISIBILITY_CHANGED: &str = "window-visibility-changed";
+/// Evento emitido con el estado de extracción de archivos comprimidos.
+pub const EVENT_EXTRACTION_PROGRESS: &str = "extraction-progress";
 
 /// Devuelve la marca de tiempo actual en segundos desde la época UNIX.
 pub fn now_unix_secs() -> u64 {
@@ -54,6 +56,25 @@ pub fn part_meta_path_for(final_path: &Path) -> PathBuf {
 }
 
 /// Estado del ciclo de vida de una tarea de descarga.
+/// Estado de la extracción automática o manual de un archivo comprimido.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ExtractionStatus {
+    Extracting { percent: u8 },
+    NeedsPassword,
+    Extracted { output_dir: String },
+    Error { message: String },
+}
+
+/// Evento extraction-progress asociado a una tarea de descarga concreta.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtractionProgressEvent {
+    pub task_id: String,
+    pub file_name: String,
+    pub status: ExtractionStatus,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "state", content = "reason", rename_all = "snake_case")]
 pub enum TaskStatus {
@@ -426,6 +447,18 @@ pub struct AppConfig {
     /// Si la ventana principal estaba maximizada al cerrar u ocultar.
     #[serde(default)]
     pub window_maximized: bool,
+    /// Extraer automáticamente archivos comprimidos al completar su descarga.
+    #[serde(default)]
+    pub auto_extract: bool,
+    /// Eliminar los volúmenes del archivo tras una extracción verificada.
+    #[serde(default)]
+    pub delete_after_extract: bool,
+    /// Crear una subcarpeta con el nombre del archivo para la extracción.
+    #[serde(default = "default_true")]
+    pub create_extract_subfolder: bool,
+    /// Límite máximo de bytes extraídos en GB (1..=256).
+    #[serde(default = "default_max_extract_size_gb")]
+    pub max_extract_size_gb: u16,
 }
 
 /// Tamaño lógico predeterminado y mínimos seguros de la ventana principal.
@@ -534,6 +567,10 @@ pub fn default_max_connections() -> u8 {
     4
 }
 
+pub fn default_max_extract_size_gb() -> u16 {
+    16
+}
+
 pub fn default_true() -> bool {
     true
 }
@@ -618,6 +655,10 @@ impl Default for AppConfig {
             window_width: default_window_width(),
             window_height: default_window_height(),
             window_maximized: false,
+            auto_extract: false,
+            delete_after_extract: false,
+            create_extract_subfolder: true,
+            max_extract_size_gb: default_max_extract_size_gb(),
         }
     }
 }
