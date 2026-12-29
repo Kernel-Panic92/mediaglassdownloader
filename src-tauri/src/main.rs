@@ -32,12 +32,17 @@ use crate::core::extractor::{
     archive_set_key, detect_archive_set, detect_archive_set_in_queue, extract_archive_set,
     ExtractOptions, ExtractionDeduper, ExtractionResult,
 };
+use crate::core::library::{
+    media_info_for_path, resolve_library_file, scan_download_dir, LibraryItem,
+};
 use crate::core::linkgrabber::{LinkGrabberManager, LinkGrabberStore, LinkPackage};
 use crate::core::queue::{ConfigStore, QueueControl, QueueManager, QueueSelection, QueueStore};
 use crate::core::resolve_progress::{emit_resolve_progress, ResolvePhase, ResolveTargetView};
 use crate::core::secrets::default_secret_store;
 use crate::core::task_delta::{queue_queue_snapshot, queue_task_delta};
-use crate::core::thumbnails::{validate_local_image_task, ThumbnailCache};
+use crate::core::thumbnails::{
+    validate_local_image_path, validate_local_image_task, ThumbnailCache,
+};
 use crate::models::{
     default_audio_format, default_audio_quality, normalize_update_channel, normalize_window_size,
     now_unix_secs, validate_audio_format, validate_audio_quality, validate_update_channel,
@@ -4940,13 +4945,13 @@ async fn get_playable_media(
     if task_id.is_empty() {
         return Err("La tarea multimedia no es válida.".to_string());
     }
-    let tasks = state.queue.snapshot().await;
-    let task = tasks
-        .iter()
-        .find(|candidate| candidate.id == task_id)
+    let task = state
+        .queue
+        .get_task(task_id)
+        .await
         .ok_or_else(|| "La tarea multimedia no existe en la cola.".to_string())?;
     let download_dir = state.config.lock().await.download_dir.clone();
-    let validated = validate_playable_media_task(task, &download_dir)?;
+    let validated = validate_playable_media_task(&task, &download_dir)?;
 
     app.asset_protocol_scope()
         .allow_file(&validated.path)
@@ -4980,6 +4985,105 @@ async fn get_playable_media(
         size_bytes: validated.size_bytes,
         url,
     })
+}
+
+#[tauri::command]
+async fn scan_library_folder(state: State<'_, AppState>) -> Result<Vec<LibraryItem>, String> {
+    let download_dir = state.config.lock().await.download_dir.clone();
+    tokio::task::spawn_blocking(move || scan_download_dir(&download_dir))
+        .await
+        .map_err(|error| format!("No se pudo escanear la carpeta de descargas: {error}"))?
+}
+
+#[tauri::command]
+async fn get_library_item_thumbnail(
+    state: State<'_, AppState>,
+    relative_path: String,
+) -> Result<Option<String>, String> {
+    let download_dir = state.config.lock().await.download_dir.clone();
+    let Ok(path) = resolve_library_file(&download_dir, &relative_path) else {
+        return Ok(None);
+    };
+    let key_hint = format!("library:{}", relative_path.trim().replace('\\', "/"));
+    let Ok(validated) = validate_local_image_path(&path, &download_dir, &key_hint) else {
+        return Ok(None);
+    };
+    let cache = ThumbnailCache::default_cache();
+    let result =
+        tokio::task::spawn_blocking(move || cache.get_or_generate_local_data_uri(&validated))
+            .await
+            .ok()
+            .flatten();
+    Ok(result)
+}
+
+#[tauri::command]
+async fn read_library_media_preview(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    relative_path: String,
+) -> Result<PlayableMediaInfo, String> {
+    let download_dir = state.config.lock().await.download_dir.clone();
+    let path = resolve_library_file(&download_dir, &relative_path)?;
+    let (media_type, mime) =
+        media_info_for_path(&path).ok_or_else(|| "Formato multimedia no permitido.".to_string())?;
+    app.asset_protocol_scope()
+        .allow_file(&path)
+        .map_err(|error| {
+            format!("No se pudo habilitar el acceso seguro al archivo multimedia: {error}")
+        })?;
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "La ventana principal no está disponible.".to_string())?;
+    let url = window
+        .convert_file_src(&path, None)
+        .map_err(|error| format!("No se pudo preparar el recurso multimedia: {error}"))?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_string)
+        .unwrap_or_default();
+    let title = path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(file_name.as_str())
+        .to_string();
+    let normalized_relative = relative_path.trim().replace('\\', "/");
+    let size_bytes = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+    Ok(PlayableMediaInfo {
+        task_id: format!("library:{normalized_relative}"),
+        title,
+        file_name,
+        media_kind: media_type.as_str().to_string(),
+        mime: mime.to_string(),
+        size_bytes,
+        url,
+    })
+}
+
+#[tauri::command]
+async fn open_library_item_folder(
+    state: State<'_, AppState>,
+    relative_path: String,
+) -> Result<(), String> {
+    let download_dir = state.config.lock().await.download_dir.clone();
+    let path = resolve_library_file(&download_dir, &relative_path)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| "No se pudo localizar la carpeta del archivo.".to_string())?;
+    open_folder_with_system(parent).map_err(|error| format!("No se pudo abrir la carpeta: {error}"))
+}
+
+#[tauri::command]
+async fn open_library_item_file(
+    state: State<'_, AppState>,
+    relative_path: String,
+) -> Result<(), String> {
+    let download_dir = state.config.lock().await.download_dir.clone();
+    let path = resolve_library_file(&download_dir, &relative_path)?;
+    open_file_with_system(&path).map_err(|error| format!("No se pudo abrir el archivo: {error}"))
 }
 
 #[tauri::command]
@@ -5236,6 +5340,11 @@ fn main() {
             quit_app,
             copy_diagnostic_info,
             open_file,
+            scan_library_folder,
+            get_library_item_thumbnail,
+            read_library_media_preview,
+            open_library_item_folder,
+            open_library_item_file,
             get_playable_media,
             cancel_resolve_job
         ])

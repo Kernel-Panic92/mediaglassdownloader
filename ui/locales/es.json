@@ -820,6 +820,15 @@
     "playAria": "Reproducir {name}",
     "previewAria": "Ver {name}",
     "playlistFallbackTitle": "Playlist",
-    "playlistTrackCount": "{count} pistas"
+    "playlistTrackCount": "{count} pistas",
+    "refresh": "Actualizar",
+    "refreshing": "Actualizando...",
+    "refreshTitle": "Volver a escanear la carpeta de descargas",
+    "refreshAria": "Actualizar la biblioteca escaneando la carpeta de descargas",
+    "openFolder": "Abrir carpeta",
+    "openFolderAria": "Abrir carpeta de {name}",
+    "scanFailedLog": "No se pudo escanear la carpeta de descargas: {error}",
+    "scanningTitle": "Escaneando la carpeta de descargas...",
+    "scanningText": "Los archivos multimedia aparecerán aquí en unos instantes."
   }
 }

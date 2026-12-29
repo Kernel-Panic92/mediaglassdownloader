@@ -820,6 +820,15 @@
     "playAria": "Play {name}",
     "previewAria": "View {name}",
     "playlistFallbackTitle": "Playlist",
-    "playlistTrackCount": "{count} tracks"
+    "playlistTrackCount": "{count} tracks",
+    "refresh": "Refresh",
+    "refreshing": "Refreshing...",
+    "refreshTitle": "Rescan the downloads folder",
+    "refreshAria": "Refresh the library by scanning the downloads folder",
+    "openFolder": "Open folder",
+    "openFolderAria": "Open folder for {name}",
+    "scanFailedLog": "Could not scan the downloads folder: {error}",
+    "scanningTitle": "Scanning the downloads folder...",
+    "scanningText": "Your media files will appear here shortly."
   }
 }

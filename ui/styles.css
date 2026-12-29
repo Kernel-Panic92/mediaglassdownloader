@@ -9842,3 +9842,40 @@ body.is-reorder-dragging .drag-handle {
     display: none;
   }
 }
+
+/* ==========================================================================
+   Issue #55: Biblioteca persistente desde download_dir
+   ========================================================================== */
+
+.library-refresh-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
+  height: 28px;
+  padding: 0 9px;
+  font-size: 10.5px;
+}
+
+.library-refresh-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  line-height: 1;
+  color: var(--text-faint);
+}
+
+.library-refresh-btn.is-busy .library-refresh-icon {
+  opacity: 0.55;
+}
+
+.library-card-folder-btn,
+.library-playlist-folder-btn {
+  color: var(--text-faint);
+}
+
+.library-card-folder-btn:hover:not(:disabled),
+.library-playlist-folder-btn:hover:not(:disabled) {
+  color: var(--text);
+}

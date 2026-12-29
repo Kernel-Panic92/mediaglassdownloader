@@ -3,6 +3,7 @@
 pub mod clipboard;
 pub mod downloader;
 pub mod extractor;
+pub mod library;
 pub mod linkgrabber;
 pub mod queue;
 pub mod resolve_progress;
