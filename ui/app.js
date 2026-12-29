@@ -57,8 +57,10 @@
   const TASK_PRIORITIES = ["high", "normal", "low"];
   const THEME_STORAGE_KEY = "mediaglass.theme";
   const AUTO_UPDATE_CHECK_DELAY_MS = 5000;
-  const AUTO_UPDATE_CHECK_INTERVAL_MS = 12 * 60 * 60 * 1000;
+  const AUTO_UPDATE_CHECK_BETA_INTERVAL_MS = 30 * 60 * 1000;
+  const AUTO_UPDATE_CHECK_STABLE_INTERVAL_MS = 4 * 60 * 60 * 1000;
   const LAST_UPDATE_CHECK_KEY = "mediaglass.lastUpdateCheck";
+  const LAST_UPDATE_CHECK_VERSION_KEY = "mediaglass.lastUpdateCheckVersion";
   const DISMISSED_UPDATE_KEY = "dismissed_update_version";
   const HOSTER_CLASS_MAP = {
     mediafire: "mediafire",
@@ -241,6 +243,9 @@
     searchResults: [],
     dismissedUpdateVersion: "",
     autoUpdateTimer: null,
+    autoUpdateInterval: null,
+    autoUpdateInFlight: false,
+    autoUpdateSeq: 0,
     pixivBrowserOpening: false,
     pixivLoggingIn: false,
     pixivLoginSaving: false,
@@ -633,7 +638,7 @@
     updateAllUi();
     refreshYtDlpVersion();
     refreshFfmpegStatus();
-    scheduleStartupUpdateCheck();
+    scheduleAutoUpdateCheck();
   }
 
   async function attachBackendListeners() {
@@ -1807,6 +1812,9 @@
       renderLibrary();
     } else if (previousView === "library") {
       teardownLibraryView();
+    }
+    if (view === "about") {
+      updateAboutUi();
     }
     if (view === "log") {
       scrollLogsToBottom();
@@ -3957,6 +3965,7 @@
       return false;
     }
     const prefs = readPreferenceControls();
+    const previousAutoCheckUpdates = state.config.autoCheckUpdates !== false;
 
     state.savingConfig = true;
     updateConfigControls();
@@ -3994,6 +4003,14 @@
       els.folderInput.value = state.config.downloadDir;
       syncPreferencesInputs();
       syncRuntimeLimitControls();
+      const nextAutoCheckUpdates = state.config.autoCheckUpdates !== false;
+      if (nextAutoCheckUpdates !== previousAutoCheckUpdates) {
+        if (nextAutoCheckUpdates) {
+          scheduleAutoUpdateCheck();
+        } else {
+          clearAutoUpdateTimers();
+        }
+      }
       if (!silent) {
         showToast(t("toast.configSaved"), "success");
       }
@@ -6732,6 +6749,7 @@
     updateAboutUi();
     try {
       await invoke("install_live_update");
+      clearLastUpdateCheck();
       state.liveUpdateStage = "restarting";
       state.liveUpdatePercent = 100;
       updateLiveUpdateProgressUi();
@@ -6773,13 +6791,59 @@
     showToast(t("updater.dismissedToast", { version }), "info");
   }
 
+  function currentAppVersionLabel() {
+    const versionEl = document.querySelector(".sidebar-version");
+    const raw = versionEl && versionEl.textContent ? versionEl.textContent.trim() : "";
+    return raw.replace(/^MediaGlass\s+/i, "").trim();
+  }
+
+  function clearLastUpdateCheck() {
+    try {
+      window.localStorage.removeItem(LAST_UPDATE_CHECK_KEY);
+      window.localStorage.removeItem(LAST_UPDATE_CHECK_VERSION_KEY);
+    } catch (_error) {
+      // localStorage puede no estar disponible; la marca en memoria se ignora.
+    }
+  }
+
   function readLastUpdateCheck() {
+    const currentVersion = currentAppVersionLabel();
+    const storedVersion = readStorageValue(LAST_UPDATE_CHECK_VERSION_KEY) || "";
+    if (currentVersion && storedVersion && storedVersion !== currentVersion) {
+      // Se acaba de instalar una versión nueva: reinicia el cooldown.
+      clearLastUpdateCheck();
+      return 0;
+    }
     const value = Number(readStorageValue(LAST_UPDATE_CHECK_KEY));
     return Number.isFinite(value) && value > 0 ? value : 0;
   }
 
   function markUpdateCheckNow() {
     writeStorageValue(LAST_UPDATE_CHECK_KEY, String(Date.now()));
+    const version = currentAppVersionLabel();
+    if (version) {
+      writeStorageValue(LAST_UPDATE_CHECK_VERSION_KEY, version);
+    }
+  }
+
+  function autoUpdateCheckIntervalMs(channel) {
+    const normalized = normalizeUpdateChannel(
+      channel === undefined ? state.config.updateChannel : channel
+    );
+    return normalized === "beta"
+      ? AUTO_UPDATE_CHECK_BETA_INTERVAL_MS
+      : AUTO_UPDATE_CHECK_STABLE_INTERVAL_MS;
+  }
+
+  function clearAutoUpdateTimers() {
+    if (state.autoUpdateTimer !== null) {
+      window.clearTimeout(state.autoUpdateTimer);
+      state.autoUpdateTimer = null;
+    }
+    if (state.autoUpdateInterval !== null) {
+      window.clearInterval(state.autoUpdateInterval);
+      state.autoUpdateInterval = null;
+    }
   }
 
   async function fetchLiveUpdateInfo() {
@@ -6807,35 +6871,69 @@
   }
 
   async function performAutoUpdateCheck() {
+    state.autoUpdateInFlight = true;
+    state.autoUpdateSeq += 1;
+    const seq = state.autoUpdateSeq;
     try {
       const info = await fetchUpdateInfo();
+      if (seq !== state.autoUpdateSeq) {
+        return;
+      }
       state.updateInfo = info;
+      state.updateError = null;
       applyUpdateNotification(info);
       if (state.activeView === "about") {
         updateAboutUi();
       }
-    } catch (_error) {
-      // Los fallos de red o de la API se ignoran silenciosamente en segundo plano.
+    } catch (error) {
+      if (seq !== state.autoUpdateSeq) {
+        return;
+      }
+      // Fallo silencioso en segundo plano: solo un aviso discreto en Registro.
+      appendLog({
+        level: "warn",
+        message: t("updater.autoCheckFailedLog", { error: normalizeError(error) }),
+        timestamp: Date.now(),
+      });
+    } finally {
+      if (seq === state.autoUpdateSeq) {
+        state.autoUpdateInFlight = false;
+      }
     }
   }
 
-  function scheduleStartupUpdateCheck() {
+  function triggerAutoUpdateCheck() {
+    markUpdateCheckNow();
+    void performAutoUpdateCheck();
+  }
+
+  function scheduleAutoUpdateCheck(options) {
+    const settings = options && typeof options === "object" ? options : {};
+    clearAutoUpdateTimers();
     if (!state.config.autoCheckUpdates) {
       return;
     }
+    const intervalMs = autoUpdateCheckIntervalMs();
     const now = Date.now();
     const lastCheck = readLastUpdateCheck();
-    if (lastCheck > 0 && now - lastCheck < AUTO_UPDATE_CHECK_INTERVAL_MS) {
-      return;
+    const due =
+      Boolean(settings.immediate) || lastCheck <= 0 || now - lastCheck >= intervalMs;
+    if (due) {
+      const delay = settings.immediate ? 0 : AUTO_UPDATE_CHECK_DELAY_MS;
+      state.autoUpdateTimer = window.setTimeout(() => {
+        state.autoUpdateTimer = null;
+        if (!state.config.autoCheckUpdates) {
+          return;
+        }
+        triggerAutoUpdateCheck();
+      }, delay);
     }
-    state.autoUpdateTimer = window.setTimeout(() => {
-      state.autoUpdateTimer = null;
+    state.autoUpdateInterval = window.setInterval(() => {
       if (!state.config.autoCheckUpdates) {
         return;
       }
-      markUpdateCheckNow();
-      void performAutoUpdateCheck();
-    }, AUTO_UPDATE_CHECK_DELAY_MS);
+      triggerAutoUpdateCheck();
+    }, intervalMs);
   }
 
   async function handleUpdateChannelChange(channel) {
@@ -6855,6 +6953,12 @@
       state.liveUpdate = null;
       state.updateError = null;
       applyUpdateNotification(null);
+      clearLastUpdateCheck();
+      if (state.config.autoCheckUpdates) {
+        scheduleAutoUpdateCheck({ immediate: true });
+      } else {
+        triggerAutoUpdateCheck();
+      }
       showToast(
         t("toast.updateChannelChanged", {
           channel: t(
