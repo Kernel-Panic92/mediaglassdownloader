@@ -71,6 +71,18 @@
             <span id="nav-downloads-count" class="nav-badge" hidden>0</span>
           </button>
 
+          <button class="nav-item" type="button" data-view="library" data-i18n-aria="nav.library" aria-label="Biblioteca" data-i18n-title="nav.library" title="Biblioteca">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H19v16H6.5A2.5 2.5 0 0 0 4 21.5Z" />
+              <path d="M4 5.5v16" />
+              <path d="M9 8v6" />
+              <circle cx="9" cy="16" r="1.5" />
+              <path d="M15 7v7" />
+              <circle cx="15" cy="16" r="1.5" />
+            </svg>
+            <span class="nav-label" data-i18n="nav.library">Biblioteca</span>
+          </button>
+
           <button class="nav-item" type="button" data-view="log" data-i18n-aria="nav.log" aria-label="Registro" data-i18n-title="nav.log" title="Registro">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
               <path d="m5 7 5 5-5 5" />
@@ -409,6 +421,16 @@
                     <input id="select-all-checkbox" type="checkbox" />
                     <span data-i18n="downloads.selectAll">Seleccionar todos los filtrados</span>
                   </label>
+                  <label class="downloads-type-filter-wrap" for="downloads-type-filter">
+                    <span class="downloads-sort-label" data-i18n="downloads.typeFilterLabel">Tipo</span>
+                    <select id="downloads-type-filter" class="sort-select downloads-type-select" data-i18n-title="downloads.typeFilterTitle" title="Filtrar descargas por tipo de contenido">
+                      <option value="all" data-i18n="downloads.typeAll">Todos</option>
+                      <option value="audio" data-i18n="downloads.typeAudio">Audio</option>
+                      <option value="video" data-i18n="downloads.typeVideo">Video</option>
+                      <option value="image" data-i18n="downloads.typeImage">Imágenes</option>
+                      <option value="other" data-i18n="downloads.typeOther">Archivos</option>
+                    </select>
+                  </label>
                   <div class="downloads-sort-controls" role="group" data-i18n-aria="downloads.sortGroupAria" aria-label="Ordenar descargas">
                     <label class="downloads-sort-label" for="downloads-sort-select" data-i18n="downloads.sortBy">Ordenar por</label>
                     <select id="downloads-sort-select" class="sort-select" data-i18n-title="downloads.sortSelectTitle" title="Criterio de ordenamiento de las descargas">
@@ -452,6 +474,56 @@
                     <button id="downloads-next-page" class="btn btn-glass btn-tiny" type="button" data-i18n="common.paginationNext">Siguiente</button>
                   </div>
                 </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Vista: Biblioteca -->
+          <section id="view-library" class="view view-library" data-view-panel="library" data-i18n-aria="nav.library" aria-label="Biblioteca" hidden>
+            <div class="library-surface glass">
+              <div class="library-toolbar">
+                <div id="library-tabs" class="library-tabs" role="tablist" data-i18n-aria="library.tabsAria" aria-label="Filtrar biblioteca por tipo de contenido">
+                  <button class="filter-pill library-tab is-active" type="button" data-library-tab="all" role="tab" aria-selected="true" data-i18n="library.tabAll">Todo</button>
+                  <button class="filter-pill library-tab" type="button" data-library-tab="audio" role="tab" aria-selected="false" data-i18n="library.tabAudio">Audio</button>
+                  <button class="filter-pill library-tab" type="button" data-library-tab="playlists" role="tab" aria-selected="false" data-i18n="library.tabPlaylists">Playlists</button>
+                  <button class="filter-pill library-tab" type="button" data-library-tab="video" role="tab" aria-selected="false" data-i18n="library.tabVideo">Video</button>
+                  <button class="filter-pill library-tab" type="button" data-library-tab="images" role="tab" aria-selected="false" data-i18n="library.tabImages">Imágenes</button>
+                </div>
+                <label class="queue-search library-search" for="library-search-input">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                    <circle cx="11" cy="11" r="7" />
+                    <path d="m20 20-3.5-3.5" />
+                  </svg>
+                  <input id="library-search-input" type="search" data-i18n-placeholder="library.searchPlaceholder" placeholder="Buscar en tu biblioteca..." data-i18n-aria="library.searchAria" aria-label="Buscar archivos multimedia en la biblioteca" autocomplete="off" spellcheck="false" />
+                  <button id="library-search-clear" class="queue-search-clear" type="button" data-i18n-aria="library.searchClear" aria-label="Limpiar búsqueda de la biblioteca" data-i18n-title="library.searchClear" title="Limpiar búsqueda de la biblioteca" hidden>×</button>
+                </label>
+              </div>
+              <div id="library-audio-header" class="library-audio-header glass" hidden>
+                <div class="library-audio-copy">
+                  <p class="eyebrow" data-i18n="library.audioEyebrow">Audio</p>
+                  <h3 id="library-audio-title" data-i18n="library.audioTitle">Pistas de audio</h3>
+                </div>
+                <div class="library-audio-actions">
+                  <button id="library-play-all-btn" class="btn btn-primary btn-tiny" type="button" data-i18n="library.playAll">Reproducir todo</button>
+                  <button id="library-shuffle-all-btn" class="btn btn-glass btn-tiny" type="button" data-i18n="library.shuffle">Aleatorio</button>
+                </div>
+              </div>
+              <div id="library-content" class="library-content" data-i18n-aria="library.contentAria" aria-label="Archivos multimedia descargados"></div>
+              <div id="library-empty" class="empty-state library-empty" hidden>
+                <div class="empty-art" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" focusable="false">
+                    <path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H19v16H6.5A2.5 2.5 0 0 0 4 21.5Z" />
+                    <path d="M9 8v6" />
+                    <circle cx="9" cy="16" r="1.5" />
+                  </svg>
+                </div>
+                <p id="library-empty-title" class="empty-title" data-i18n="library.emptyTitle">Tu biblioteca está vacía</p>
+                <p id="library-empty-text" class="empty-text" data-i18n="library.emptyText">Los archivos multimedia completados aparecerán aquí automáticamente.</p>
+              </div>
+              <div id="library-pagination" class="pagination-bar" hidden>
+                <button id="library-prev-page" class="btn btn-glass btn-tiny" type="button" data-i18n="common.paginationPrev">Anterior</button>
+                <span id="library-page-info" class="pagination-info" aria-live="polite"></span>
+                <button id="library-next-page" class="btn btn-glass btn-tiny" type="button" data-i18n="common.paginationNext">Siguiente</button>
               </div>
             </div>
           </section>
@@ -1261,6 +1333,24 @@ https://www.gnu.org/licenses/gpl-3.0.html</pre>
               <path d="M18 5v14" />
               <path d="m6 6 9 6-9 6V6Z" />
             </svg>
+          </button>
+          <button id="mini-player-shuffle" class="mini-player-btn mini-player-mode-btn" type="button" aria-pressed="false" data-i18n-aria="player.shuffleOffTitle" aria-label="Activar reproducción aleatoria" data-i18n-title="player.shuffleOffTitle" title="Activar reproducción aleatoria">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="M16 3h5v5" />
+              <path d="M4 20 21 3" />
+              <path d="M21 16v5h-5" />
+              <path d="m15 15 6 6" />
+              <path d="m4 4 5 5" />
+            </svg>
+          </button>
+          <button id="mini-player-repeat" class="mini-player-btn mini-player-mode-btn" type="button" data-repeat="none" data-i18n-aria="player.repeatNoneTitle" aria-label="Repetir: desactivado" data-i18n-title="player.repeatNoneTitle" title="Repetir: desactivado">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+              <path d="m17 2 4 4-4 4" />
+              <path d="M3 11v-1a4 4 0 0 1 4-4h14" />
+              <path d="m7 22-4-4 4-4" />
+              <path d="M21 13v1a4 4 0 0 1-4 4H3" />
+            </svg>
+            <span id="mini-player-repeat-one" class="mini-player-repeat-one" hidden>1</span>
           </button>
           <span id="mini-player-current" class="mini-player-time">0:00</span>
           <input id="mini-player-seek" class="mini-player-range" type="range" min="0" max="1000" step="1" value="0" data-i18n-aria="player.seekAria" aria-label="Progreso de reproducción" />
