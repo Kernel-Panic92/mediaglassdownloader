@@ -182,6 +182,9 @@
     libraryPageCount: 1,
     libraryAudioIds: [],
     libraryRenderedKey: "",
+    libraryRevision: 0,
+    thumbnailDataCache: new Map(),
+    thumbnailPending: new Map(),
     extractionStatus: new Map(),
     extractPasswordTaskId: null,
     archivePasswordsBusy: false,
@@ -3526,9 +3529,7 @@
     updateControls();
     updateDashboard();
     updateDashboardRecent();
-    if (state.activeView === "library") {
-      renderLibrary();
-    }
+    refreshLibraryIfChanged();
   }
 
   function applyQueueMutationResponse(response, refresh = true) {
@@ -3563,7 +3564,11 @@
         needsResync = true;
         continue;
       }
+      const wasLibraryCompleted = isCompletedLibraryTask(existing);
       Object.assign(existing, raw);
+      if (isCompletedLibraryTask(existing) !== wasLibraryCompleted) {
+        markLibraryDataChanged();
+      }
       state.taskStatusKeys.set(existing.id, statusInfo(existing.status).key);
       if (statusInfo(existing.status).key !== "downloading") {
         state.taskSpeeds.delete(existing.id);
@@ -3578,7 +3583,11 @@
         needsResync = true;
         continue;
       }
+      const wasLibraryCompleted = isCompletedLibraryTask(existing);
       applyQueueTaskPatch(existing, patch);
+      if (isCompletedLibraryTask(existing) !== wasLibraryCompleted) {
+        markLibraryDataChanged();
+      }
       state.taskStatusKeys.set(existing.id, statusInfo(existing.status).key);
       if (statusInfo(existing.status).key !== "downloading") {
         state.taskSpeeds.delete(existing.id);
@@ -3665,21 +3674,15 @@
         }
       }
 
-      const remaining = fullIds.filter((id) => !dragIds.includes(id));
-      const positions = targetIds
-        .map((id) => remaining.indexOf(id))
-        .filter((index) => index >= 0);
-      if (positions.length === 0) {
-        return;
-      }
-      const insertAt = after ? Math.max(...positions) + 1 : Math.min(...positions);
-      const nextVisualOrder = remaining.slice();
-      nextVisualOrder.splice(insertAt, 0, ...dragIds);
-      const orderedKeys = nextVisualOrder.map((id) => "task:" + id);
-      if (state.downloadsSortDirection === "desc") {
-        orderedKeys.reverse();
-      }
-      const result = await invoke("reorder_queue", { orderedKeys });
+      const backendAfter =
+        state.downloadsSortDirection === "desc" ? !Boolean(after) : Boolean(after);
+      const result = await invoke("move_queue_item", {
+        sourceKind: dragInfo.kind,
+        sourceId: dragInfo.id,
+        targetKind: targetInfo.kind,
+        targetId: targetInfo.id,
+        after: backendAfter,
+      });
       applyQueueMutationResponse(result);
     } catch (error) {
       showToast(normalizeError(error), "error");
@@ -4311,15 +4314,59 @@
     }
   }
 
+  function fetchThumbnailData(url) {
+    const cached = state.thumbnailDataCache.get(url);
+    if (isValidThumbnailDataUri(cached)) {
+      return Promise.resolve(cached);
+    }
+    const pending = state.thumbnailPending.get(url);
+    if (pending) {
+      return pending;
+    }
+    const request = invoke("get_thumbnail_data", { url })
+      .then((dataUri) => {
+        if (!isValidThumbnailDataUri(dataUri)) {
+          return null;
+        }
+        const trimmedUri = dataUri.trim();
+        state.thumbnailDataCache.set(url, trimmedUri);
+        if (state.thumbnailDataCache.size > 400) {
+          const oldest = state.thumbnailDataCache.keys().next().value;
+          if (oldest !== undefined) {
+            state.thumbnailDataCache.delete(oldest);
+          }
+        }
+        return trimmedUri;
+      })
+      .catch(() => null)
+      .finally(() => {
+        state.thumbnailPending.delete(url);
+      });
+    state.thumbnailPending.set(url, request);
+    return request;
+  }
+
   async function loadThumbnailData(thumbEl, url) {
+    const cached = state.thumbnailDataCache.get(url);
+    if (isValidThumbnailDataUri(cached)) {
+      const container = thumbEl.parentElement;
+      thumbEl.dataset.thumbState = "loaded";
+      thumbEl.hidden = false;
+      thumbEl.classList.add("is-loaded");
+      if (container) {
+        container.classList.add("has-thumb");
+      }
+      thumbEl.src = cached;
+      return;
+    }
     const controller = new AbortController();
     thumbnailLoadState.set(thumbEl, { controller, url });
     try {
-      const dataUri = await invoke("get_thumbnail_data", { url });
+      const trimmedUri = await fetchThumbnailData(url);
       if (thumbnailLoadState.get(thumbEl)?.controller !== controller) {
         return;
       }
-      if (!isValidThumbnailDataUri(dataUri)) {
+      if (!isValidThumbnailDataUri(trimmedUri)) {
         thumbnailLoadState.delete(thumbEl);
         thumbEl.dataset.thumbState = "failed";
         return;
@@ -4353,7 +4400,7 @@
         { once: true, signal: controller.signal }
       );
       thumbEl.hidden = false;
-      thumbEl.src = dataUri.trim();
+      thumbEl.src = trimmedUri;
     } catch (_error) {
       if (thumbnailLoadState.get(thumbEl)?.controller === controller) {
         thumbnailLoadState.delete(thumbEl);
@@ -4396,6 +4443,8 @@
     button.disabled = true;
     try {
       const removed = await invoke("clear_thumbnail_cache");
+      state.thumbnailDataCache.clear();
+      state.thumbnailPending.clear();
       const count = Number(removed) || 0;
       showToast(t("toast.thumbnailCacheCleared", { count }), "success");
     } catch (error) {
@@ -6533,6 +6582,41 @@
     return card;
   }
 
+  function isCompletedLibraryTask(task) {
+    if (!task) {
+      return false;
+    }
+    const type = classifyTaskMediaType(task);
+    if (type !== "audio" && type !== "video" && type !== "image") {
+      return false;
+    }
+    return statusInfo(task.status).key === "completed";
+  }
+
+  function markLibraryDataChanged() {
+    state.libraryRevision = (state.libraryRevision || 0) + 1;
+  }
+
+  function libraryRenderKey() {
+    return [
+      activeLocale(),
+      state.libraryTab,
+      state.libraryRevision || 0,
+      state.librarySearchQuery,
+      state.libraryPage,
+    ].join("|");
+  }
+
+  function refreshLibraryIfChanged() {
+    if (state.activeView !== "library" || !els.libraryContent) {
+      return;
+    }
+    if (state.libraryRenderedKey === libraryRenderKey()) {
+      return;
+    }
+    renderLibrary();
+  }
+
   function syncLibraryTabs() {
     const current = LIBRARY_TABS.includes(state.libraryTab) ? state.libraryTab : "all";
     state.libraryTab = current;
@@ -6590,6 +6674,10 @@
 
   function renderLibrary() {
     if (!els.libraryContent) {
+      return;
+    }
+    const requestedKey = libraryRenderKey();
+    if (state.libraryRenderedKey === requestedKey) {
       return;
     }
     syncLibraryTabs();
@@ -6695,8 +6783,8 @@
         }
       }
       els.libraryContent.appendChild(fragment);
-      state.libraryRenderedKey = "library:" + activeLocale() + ":" + tab + ":" + state.libraryPage;
     }
+    state.libraryRenderedKey = libraryRenderKey();
     if (els.libraryPagination) {
       const showPagination = totalItems > LIBRARY_PAGE_SIZE;
       setHidden(els.libraryPagination, !showPagination);
@@ -7608,6 +7696,7 @@
         state.taskSpeeds.delete(taskId);
       }
     }
+    markLibraryDataChanged();
   }
 
   function groupStats(group) {
@@ -8373,9 +8462,7 @@
     updateFilterCounts();
     updateDashboard();
     updateControls();
-    if (state.activeView === "library") {
-      renderLibrary();
-    }
+    refreshLibraryIfChanged();
   }
 
   function readStoredFilter() {
@@ -9391,7 +9478,11 @@
       const previousGroupId = taskGroupId(existing);
       const previousPriority = existing.priority;
       const previousOrder = existing.queue_order;
+      const wasLibraryCompleted = isCompletedLibraryTask(existing);
       Object.assign(existing, raw);
+      if (isCompletedLibraryTask(existing) !== wasLibraryCompleted) {
+        markLibraryDataChanged();
+      }
       const nextGroupId = taskGroupId(existing);
       if (previousGroupId !== nextGroupId) {
         needsResync = true;
@@ -9438,6 +9529,7 @@
     if (currentTerminal && incomingEarlier) {
       return;
     }
+    const wasLibraryCompleted = isCompletedLibraryTask(task);
 
     if (typeof payload.downloaded_bytes === "number" && Number.isFinite(payload.downloaded_bytes)) {
       task.downloaded_bytes = payload.downloaded_bytes;
@@ -9453,6 +9545,9 @@
     }
     if (hasOwn(payload, "error")) {
       task.error = typeof payload.error === "string" ? payload.error : null;
+    }
+    if (isCompletedLibraryTask(task) !== wasLibraryCompleted) {
+      markLibraryDataChanged();
     }
 
     const newKey = statusInfo(task.status).key;
@@ -9535,9 +9630,7 @@
       updateQueueSummary();
       updateFilterCounts();
       updateControls();
-      if (state.activeView === "library") {
-        renderLibrary();
-      }
+      refreshLibraryIfChanged();
     }
   }
 
