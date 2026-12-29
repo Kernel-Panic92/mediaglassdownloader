@@ -568,7 +568,10 @@
     "archivePasswordsHelp": "Stored encrypted in Windows Credential Manager and never shown back or written to config.json.",
     "archivePasswordRequired": "Enter a password before adding it.",
     "archivePasswordSaved": "Password stored securely.",
-    "archivePasswordsCleared": "Frequent passwords cleared."
+    "archivePasswordsCleared": "Frequent passwords cleared.",
+    "themeLabel": "Theme",
+    "themeSystem": "System",
+    "themeHelp": "The theme applies instantly and stays in sync with the sidebar footer button."
   },
   "about": {
     "description": "Ultralight desktop downloader with a Liquid Glass interface, multiple providers and full control over your queue.",

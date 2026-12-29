@@ -124,6 +124,7 @@
 
   const state = {
     initialized: false,
+    themePreference: "system",
     pendingEvents: [],
     tasks: [],
     linkPackages: [],
@@ -423,6 +424,7 @@
       "account-config-dialog",
       "account-config-title",
       "account-config-close",
+      "pref-theme",
       "pref-language",
       "pref-max-concurrent",
       "pref-max-connections",
@@ -1562,6 +1564,9 @@
     if (els.themeToggle) {
       els.themeToggle.addEventListener("click", handleThemeToggle);
     }
+    if (els.prefTheme) {
+      els.prefTheme.addEventListener("change", handleThemePreferenceChange);
+    }
     if (els.downloadsPrevPage) {
       els.downloadsPrevPage.addEventListener("click", () => changeDownloadsPage(-1));
     }
@@ -1578,6 +1583,10 @@
     initTheme();
   }
 
+  function normalizeThemePreference(value) {
+    return value === "light" || value === "dark" ? value : "system";
+  }
+
   function getSystemTheme() {
     if (typeof window.matchMedia !== "function") {
       return "light";
@@ -1585,9 +1594,13 @@
     return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
   }
 
-  function getStoredTheme() {
-    const raw = readStorageValue(THEME_STORAGE_KEY);
-    return raw === "light" || raw === "dark" ? raw : null;
+  function getStoredThemePreference() {
+    return normalizeThemePreference(readStorageValue(THEME_STORAGE_KEY));
+  }
+
+  function resolveThemePreference(preference) {
+    const normalized = normalizeThemePreference(preference);
+    return normalized === "system" ? getSystemTheme() : normalized;
   }
 
   function currentTheme() {
@@ -1601,20 +1614,35 @@
     return normalized;
   }
 
+  function applyThemePreference(preference, persist) {
+    const normalized = normalizeThemePreference(preference);
+    state.themePreference = normalized;
+    if (persist) {
+      writeStorageValue(THEME_STORAGE_KEY, normalized);
+    }
+    applyTheme(resolveThemePreference(normalized));
+  }
+
   function handleThemeToggle() {
     const next = currentTheme() === "dark" ? "light" : "dark";
-    writeStorageValue(THEME_STORAGE_KEY, next);
-    applyTheme(next);
+    applyThemePreference(next, true);
+  }
+
+  function handleThemePreferenceChange() {
+    if (!els.prefTheme) {
+      return;
+    }
+    applyThemePreference(els.prefTheme.value, true);
   }
 
   function initTheme() {
-    applyTheme(getStoredTheme() || getSystemTheme());
+    applyThemePreference(getStoredThemePreference(), false);
     if (typeof window.matchMedia !== "function") {
       return;
     }
     const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
     const handleSystemChange = () => {
-      if (!getStoredTheme()) {
+      if (state.themePreference === "system") {
         applyTheme(getSystemTheme());
       }
     };
@@ -1626,16 +1654,22 @@
   }
 
   function updateThemeLabel() {
-    if (!els.themeLabel) {
-      return;
-    }
     const dark = currentTheme() === "dark";
     const label = dark ? t("common.dark") : t("common.light");
-    els.themeLabel.textContent = label;
+    if (els.themeLabel) {
+      els.themeLabel.textContent = label;
+    }
     if (els.themeToggle) {
       els.themeToggle.setAttribute("aria-pressed", dark ? "true" : "false");
       els.themeToggle.setAttribute("title", t("common.themeToggle"));
       els.themeToggle.setAttribute("aria-label", t("common.themeToggleAria", { theme: label }));
+      els.themeToggle.dataset.theme = currentTheme();
+    }
+    if (els.prefTheme) {
+      const preference = normalizeThemePreference(state.themePreference);
+      if (els.prefTheme.value !== preference) {
+        els.prefTheme.value = preference;
+      }
     }
   }
 
