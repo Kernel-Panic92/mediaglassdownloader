@@ -830,9 +830,11 @@ fn parse_semver_parts(value: &str) -> Option<SemverParts> {
         None => (without_build, None),
     };
     let core = parse_semver(core_text)?;
-    let prerelease = prerelease_text
-        .map(|text| text.split('.').map(str::to_string).collect())
-        .unwrap_or_default();
+    let prerelease = match prerelease_text {
+        Some(text) if !text.is_empty() => text.split('.').map(str::to_string).collect(),
+        Some(_) => return None,
+        None => Vec::new(),
+    };
     Some(SemverParts { core, prerelease })
 }
 
@@ -4487,7 +4489,7 @@ async fn check_for_updates(
         });
     };
     let latest_version = update.version.trim_start_matches(['v', 'V']).to_string();
-    if parse_semver(&latest_version).is_none() {
+    if parse_semver_parts(&latest_version).is_none() {
         return Err(format!(
             "El actualizador devolvió una versión no válida: {}",
             update.version
@@ -5236,6 +5238,27 @@ mod tests {
         assert!(is_update_available("0.3.0", "v0.4.0"));
         assert!(!is_update_available("0.4.0", "v0.4.0"));
         assert!(!is_update_available("0.4.0", "0.3.9"));
+    }
+
+    #[test]
+    fn check_for_updates_accepts_beta_prerelease_versions() {
+        let beta = parse_semver_parts("1.3.0-beta.2")
+            .expect("parse_semver_parts debe aceptar pre-releases -beta.N");
+        assert_eq!(beta.core, (1, 3, 0));
+        assert_eq!(beta.prerelease, vec!["beta".to_string(), "2".to_string()]);
+        assert!(parse_semver_parts("v1.3.0-beta.2").is_some());
+        assert!(parse_semver_parts("1.3.0-beta.2+build.7").is_some());
+        assert!(parse_semver_parts("1.3.0-beta").is_some());
+        assert!(parse_semver_parts("1.3.0-").is_none());
+        assert!(parse_semver_parts("no-version").is_none());
+
+        // 1.3.0-beta.1 < 1.3.0-beta.2 < 1.3.0
+        assert!(is_update_available("1.3.0-beta.1", "1.3.0-beta.2"));
+        assert!(!is_update_available("1.3.0-beta.2", "1.3.0-beta.2"));
+        assert!(!is_update_available("1.3.0-beta.2", "1.3.0-beta.1"));
+        assert!(is_update_available("1.3.0-beta.2", "1.3.0"));
+        assert!(!is_update_available("1.3.0", "1.3.0-beta.2"));
+        assert!(is_update_available("1.2.0", "1.3.0-beta.2"));
     }
 
     #[test]

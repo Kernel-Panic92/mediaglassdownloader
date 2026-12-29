@@ -629,7 +629,8 @@
     "stageRestarting": "Restarting MediaGlass...",
     "progressAria": "Update progress",
     "installErrorPrefix": "Could not install the update: {error}",
-    "invalidResponse": "Invalid update response."
+    "invalidResponse": "Invalid update response.",
+    "autoCheckFailedLog": "Background update check failed: {error}. It will retry in the next cycle."
   },
   "toast": {
     "importEmpty": "The file contains no links.",

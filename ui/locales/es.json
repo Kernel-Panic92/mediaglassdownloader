@@ -629,7 +629,8 @@
     "stageRestarting": "Reiniciando MediaGlass...",
     "progressAria": "Progreso de la actualización",
     "installErrorPrefix": "No se pudo instalar la actualización: {error}",
-    "invalidResponse": "Respuesta de actualizaciones inválida."
+    "invalidResponse": "Respuesta de actualizaciones inválida.",
+    "autoCheckFailedLog": "No se pudo comprobar actualizaciones en segundo plano: {error}. Se reintentará en el próximo ciclo."
   },
   "toast": {
     "importEmpty": "El archivo no contiene enlaces.",
