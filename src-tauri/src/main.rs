@@ -1099,10 +1099,27 @@ fn setup_system_tray(
             }
             TRAY_CLIPBOARD_ID => toggle_clipboard_from_tray(app),
             TRAY_QUIT_ID => {
-                let state = app.state::<AppState>();
-                state.exit_requested.store(true, Ordering::Relaxed);
-                emit_log(app, "info", "MediaGlass cerrado desde la bandeja.", None);
-                exit_application_cleanly(app);
+                let app = app.clone();
+                {
+                    let state = app.state::<AppState>();
+                    state.exit_requested.store(true, Ordering::Relaxed);
+                }
+                emit_log(&app, "info", "MediaGlass cerrado desde la bandeja.", None);
+                tauri::async_runtime::spawn(async move {
+                    let queue = {
+                        let state = app.state::<AppState>();
+                        Arc::clone(&state.queue)
+                    };
+                    if let Err(error) = queue.flush().await {
+                        emit_log(
+                            &app,
+                            "warn",
+                            format!("No se pudo compactar la cola antes de salir: {error}"),
+                            None,
+                        );
+                    }
+                    exit_application_cleanly(&app);
+                });
             }
             _ => {}
         })
@@ -3901,6 +3918,14 @@ async fn open_external_link(app: AppHandle, url: String) -> Result<(), String> {
 async fn quit_app(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     state.exit_requested.store(true, Ordering::Relaxed);
     emit_log(&app, "info", "MediaGlass cerrado desde Acerca de.", None);
+    if let Err(error) = state.queue.flush().await {
+        emit_log(
+            &app,
+            "warn",
+            format!("No se pudo compactar la cola antes de salir: {error}"),
+            None,
+        );
+    }
     exit_application_cleanly(&app);
     Ok(())
 }
@@ -4003,7 +4028,7 @@ fn open_file(path: String) -> Result<(), String> {
 }
 
 fn main() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         // Debe registrarse antes que el resto de plugins: una segunda instancia
         // restaura y enfoca la ventana existente en lugar de crear otro proceso/ícono.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -4218,8 +4243,23 @@ fn main() {
             get_playable_media,
             cancel_resolve_job
         ])
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .expect("error al iniciar MediaGlass");
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            if let Some(state) = app_handle.try_state::<AppState>() {
+                let queue = Arc::clone(&state.queue);
+                if let Err(error) = tauri::async_runtime::block_on(queue.flush()) {
+                    emit_log(
+                        app_handle,
+                        "warn",
+                        format!("No se pudo compactar la cola al salir: {error}"),
+                        None,
+                    );
+                }
+            }
+        }
+    });
 }
 
 #[cfg(test)]
