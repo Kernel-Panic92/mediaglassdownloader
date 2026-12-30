@@ -281,6 +281,8 @@
     liveUpdateTotal: null,
     liveUpdatePercent: 0,
     liveUpdateError: "",
+    updateModalOpen: false,
+    updateModalReturnFocus: null,
     detectSeq: 0,
     detectTimer: null,
   };
@@ -562,6 +564,22 @@
       "update-banner-install",
       "update-banner-dismiss",
       "about-install-update-btn",
+      "update-pill-btn",
+      "update-pill-text",
+      "update-modal",
+      "update-modal-dialog",
+      "update-modal-close",
+      "update-modal-title",
+      "update-modal-subtitle",
+      "update-current-version",
+      "update-new-version",
+      "update-size-chip",
+      "update-notes-container",
+      "update-modal-progress",
+      "update-modal-error",
+      "update-modal-github",
+      "update-modal-later",
+      "update-modal-install",
     ];
     for (const id of ids) {
       els[camel(id)] = document.getElementById(id);
@@ -672,6 +690,9 @@
     });
     await listen("update-progress", (event) => {
       routeBackendEvent({ type: "update-progress", payload: event ? event.payload : null });
+    });
+    await listen("app-update-progress", (event) => {
+      routeBackendEvent({ type: "app-update-progress", payload: event ? event.payload : null });
     });
     await listen("clipboard-url-detected", (event) => {
       routeBackendEvent({ type: "clipboard-url-detected", payload: event ? event.payload : null });
@@ -1042,6 +1063,10 @@
       handleUpdateProgress(event.payload);
       return;
     }
+    if (event.type === "app-update-progress") {
+      handleAppUpdateProgress(event.payload);
+      return;
+    }
     if (event.type === "clipboard-url-detected") {
       handleClipboardUrlDetected(event.payload);
       return;
@@ -1376,6 +1401,28 @@
     }
     if (els.aboutInstallUpdateBtn) {
       els.aboutInstallUpdateBtn.addEventListener("click", handleInstallLiveUpdate);
+    }
+    if (els.updatePillBtn) {
+      els.updatePillBtn.addEventListener("click", openUpdateModal);
+    }
+    if (els.updateModalClose) {
+      els.updateModalClose.addEventListener("click", closeUpdateModal);
+    }
+    if (els.updateModalLater) {
+      els.updateModalLater.addEventListener("click", closeUpdateModal);
+    }
+    if (els.updateModalGithub) {
+      els.updateModalGithub.addEventListener("click", handleOpenUpdateRelease);
+    }
+    if (els.updateModalInstall) {
+      els.updateModalInstall.addEventListener("click", handleInstallLiveUpdate);
+    }
+    if (els.updateModal) {
+      els.updateModal.addEventListener("click", (event) => {
+        if (event.target === els.updateModal) {
+          closeUpdateModal();
+        }
+      });
     }
     if (els.aboutOpenGplLink) {
       els.aboutOpenGplLink.addEventListener("click", (event) => {
@@ -2486,6 +2533,11 @@
         player.closePreviewIfOpen()
       ) {
         event.preventDefault();
+        return;
+      }
+      if (state.updateModalOpen) {
+        event.preventDefault();
+        closeUpdateModal();
         return;
       }
       if (els.deleteModal && !els.deleteModal.hidden) {
@@ -7451,7 +7503,22 @@
         els.updateBannerDismiss.disabled = state.liveUpdateInstalling;
       }
     }
+    if (els.updatePillBtn) {
+      const versionLabel = available ? normalizeUpdateVersionLabel(info.latestVersion) : "";
+      const showPill = available && Boolean(versionLabel);
+      setHidden(els.updatePillBtn, !showPill);
+      if (showPill) {
+        setText(els.updatePillText, t("updater.pillInstall", { version: versionLabel }));
+        setAttr(
+          els.updatePillBtn,
+          "aria-label",
+          t("updater.pillAria", { version: versionLabel })
+        );
+      }
+      els.updatePillBtn.disabled = state.liveUpdateInstalling;
+    }
     updateLiveUpdateProgressUi();
+    updateUpdateModalContent();
   }
 
   function updateLiveUpdateProgressUi() {
@@ -7459,9 +7526,11 @@
       return;
     }
     const labels = {
-      downloading: t("updater.stageDownloading"),
-      verifying: t("updater.stageVerifying"),
-      restarting: t("updater.stageRestarting"),
+      downloading: t("updater.modalStageDownloading"),
+      verifying: t("updater.modalStageVerifying"),
+      installing: t("updater.modalStageInstalling"),
+      restarting: t("updater.modalStageInstalling"),
+      error: t("updater.modalStageError"),
     };
     const visible = state.liveUpdateInstalling;
     const stageLabel = labels[state.liveUpdateStage] || labels.downloading;
@@ -7480,13 +7549,27 @@
         fill.style.transform = "scaleX(" + (percentValue / 100).toFixed(4) + ")";
       }
     }
+    if (els.updateModalError) {
+      const errorText = state.liveUpdateError || "";
+      setHidden(els.updateModalError, !errorText);
+      if (errorText) {
+        setText(els.updateModalError, errorText);
+      }
+    }
+    if (els.updateModalProgress) {
+      setHidden(els.updateModalProgress, !visible);
+    }
   }
 
   function handleUpdateProgress(payload) {
     if (!payload || typeof payload !== "object") {
       return;
     }
-    const stage = typeof payload.stage === "string" ? payload.stage : "downloading";
+    const rawStage = typeof payload.stage === "string" ? payload.stage : "downloading";
+    const stage = rawStage === "restarting" ? "installing" : rawStage;
+    if (stage === "error") {
+      return;
+    }
     const downloaded = Number(payload.downloadedBytes);
     const total = payload.totalBytes === null || payload.totalBytes === undefined
       ? null
@@ -7498,10 +7581,46 @@
           ? (downloaded / total) * 100
           : 0;
     }
-    if (stage === "verifying" || stage === "restarting") {
+    if (stage === "verifying" || stage === "installing") {
       percent = 100;
     }
     state.liveUpdateStage = stage;
+    state.liveUpdateDownloaded = Number.isFinite(downloaded) ? downloaded : 0;
+    state.liveUpdateTotal = Number.isFinite(total) && total > 0 ? total : null;
+    state.liveUpdatePercent = Math.max(0, Math.min(100, percent));
+    if (state.liveUpdateInstalling) {
+      updateLiveUpdateProgressUi();
+    }
+  }
+
+  function handleAppUpdateProgress(payload) {
+    if (!payload || typeof payload !== "object") {
+      return;
+    }
+    const phase = typeof payload.phase === "string" ? payload.phase : "downloading";
+    const downloaded = Number(payload.downloaded);
+    const total = payload.total === null || payload.total === undefined
+      ? null
+      : Number(payload.total);
+    if (phase === "error") {
+      state.liveUpdateInstalling = false;
+      state.liveUpdateStage = "error";
+      state.liveUpdateError =
+        typeof payload.message === "string" && payload.message.trim()
+          ? payload.message.trim()
+          : t("updater.modalStageError");
+      updateUpdateModalContent();
+      updateLiveUpdateProgressUi();
+      return;
+    }
+    let percent =
+      Number.isFinite(total) && total > 0 && Number.isFinite(downloaded)
+        ? (downloaded / total) * 100
+        : 0;
+    if (phase === "verifying" || phase === "installing") {
+      percent = 100;
+    }
+    state.liveUpdateStage = phase;
     state.liveUpdateDownloaded = Number.isFinite(downloaded) ? downloaded : 0;
     state.liveUpdateTotal = Number.isFinite(total) && total > 0 ? total : null;
     state.liveUpdatePercent = Math.max(0, Math.min(100, percent));
@@ -7516,7 +7635,13 @@
     }
     const live = state.liveUpdate;
     if (!state.updateInfo || !state.updateInfo.updateAvailable || !live || !live.canInstall) {
-      showToast(t("updater.liveUnavailable"), "info");
+      const message = t("updater.liveUnavailable");
+      if (state.updateModalOpen) {
+        state.liveUpdateError = message;
+        updateUpdateModalContent();
+        updateLiveUpdateProgressUi();
+      }
+      showToast(message, "info");
       return;
     }
     state.liveUpdateInstalling = true;
@@ -7526,30 +7651,276 @@
     state.liveUpdateTotal = null;
     state.liveUpdatePercent = 0;
     updateAboutUi();
+    updateUpdateModalContent();
+    updateLiveUpdateProgressUi();
     try {
       await invoke("install_live_update");
       clearLastUpdateCheck();
-      state.liveUpdateStage = "restarting";
+      state.liveUpdateStage = "installing";
       state.liveUpdatePercent = 100;
       updateLiveUpdateProgressUi();
     } catch (error) {
       state.liveUpdateInstalling = false;
-      state.liveUpdateStage = "";
+      state.liveUpdateStage = "error";
       state.liveUpdatePercent = 0;
       state.liveUpdateError = normalizeError(error);
       updateAboutUi();
+      updateUpdateModalContent();
+      updateLiveUpdateProgressUi();
       showToast(state.liveUpdateError, "error");
     }
   }
 
   function updateReleaseUrl() {
-    const url =
-      state.updateInfo &&
-      typeof state.updateInfo.releaseUrl === "string" &&
-      state.updateInfo.releaseUrl.trim()
-        ? state.updateInfo.releaseUrl.trim()
-        : GITHUB_RELEASES_URL;
-    return url;
+    const allowedPrefix = "https://github.com/Kernel-Panic92/mediaglassdownloader/";
+    for (const candidate of [
+      state.liveUpdate && state.liveUpdate.releaseUrl,
+      state.updateInfo && state.updateInfo.releaseUrl,
+    ]) {
+      if (typeof candidate === "string" && candidate.trim().startsWith(allowedPrefix)) {
+        return candidate.trim();
+      }
+    }
+    return GITHUB_RELEASES_URL;
+  }
+
+  function selectLocalizedReleaseNotes(markdown, locale) {
+    const source = String(markdown || "").replace(/\r\n?/g, "\n").trim();
+    if (!source) {
+      return "";
+    }
+    const lines = source.split("\n");
+    const languageFromHeading = (line) => {
+      if (!/^#{1,3}\s+/.test(line)) {
+        return null;
+      }
+      const title = line.replace(/^#{1,3}\s+/, "").trim().toLowerCase();
+      const hasEs = /español|espanol|spanish|🇪🇸/.test(title);
+      const hasEn = /english|inglés|ingles|🇺🇸|🇬🇧/.test(title);
+      if (hasEs && !hasEn) {
+        return "es";
+      }
+      if (hasEn && !hasEs) {
+        return "en";
+      }
+      return null;
+    };
+    const sections = [];
+    let current = { lang: null, lines: [] };
+    for (const line of lines) {
+      const lang = languageFromHeading(line);
+      if (lang) {
+        sections.push(current);
+        current = { lang, lines: [] };
+        continue;
+      }
+      current.lines.push(line);
+    }
+    sections.push(current);
+    const localized = sections.filter((section) => section.lang);
+    if (localized.length > 0) {
+      const selected = localized.find((section) => section.lang === locale) || localized[0];
+      return selected.lines.join("\n").trim();
+    }
+    return source;
+  }
+
+  function localizeReleaseNoteHeading(rawTitle) {
+    const lower = rawTitle.toLowerCase();
+    if (/(nuevas funciones|new features)/.test(lower)) {
+      return t("updater.notesFeatures");
+    }
+    if (/(correcciones|fixes|bug fixes)/.test(lower)) {
+      return t("updater.notesFixes");
+    }
+    if (/(mejoras|improvements)/.test(lower)) {
+      return t("updater.notesImprovements");
+    }
+    if (/(novedades|highlights)/.test(lower)) {
+      return t("updater.notesHighlights");
+    }
+    return rawTitle;
+  }
+
+  function parseReleaseNotes(markdown, locale) {
+    const selected = selectLocalizedReleaseNotes(markdown, locale);
+    if (!selected) {
+      return [];
+    }
+    const groups = [];
+    let current = null;
+    const ensureGroup = (title) => {
+      current = { title, items: [] };
+      groups.push(current);
+      return current;
+    };
+    for (const rawLine of selected.split("\n")) {
+      const line = rawLine.trim();
+      if (!line || /^-{3,}$/.test(line) || /^\*{3,}$/.test(line)) {
+        continue;
+      }
+      const headingMatch = line.match(/^#{1,4}\s+(.+)$/);
+      if (headingMatch) {
+        const rawTitle = headingMatch[1].replace(/\*\*/g, "").trim();
+        if (rawTitle) {
+          ensureGroup(localizeReleaseNoteHeading(rawTitle));
+        }
+        continue;
+      }
+      const bulletMatch = line.match(/^[-*•]\s+(.+)$/);
+      const text = (bulletMatch ? bulletMatch[1] : line)
+        .replace(/\*\*(.*?)\*\*/g, "$1")
+        .replace(/`([^`]*)`/g, "$1")
+        .trim();
+      if (!text) {
+        continue;
+      }
+      if (!current) {
+        ensureGroup(t("updater.notesHighlights"));
+      }
+      current.items.push({ text, bullet: Boolean(bulletMatch) });
+    }
+    return groups.filter((group) => group.items.length > 0);
+  }
+
+  function renderUpdateNotes(container, markdown, locale) {
+    if (!container) {
+      return;
+    }
+    container.replaceChildren();
+    const groups = parseReleaseNotes(markdown, locale);
+    if (groups.length === 0) {
+      const empty = document.createElement("p");
+      empty.className = "update-notes-empty";
+      empty.textContent = t("updater.notesEmpty");
+      container.appendChild(empty);
+      return;
+    }
+    for (const group of groups) {
+      const section = document.createElement("section");
+      section.className = "update-notes-group";
+      const heading = document.createElement("h4");
+      heading.className = "update-notes-group-title";
+      heading.textContent = group.title;
+      section.appendChild(heading);
+      const list = document.createElement("ul");
+      list.className = "update-notes-list";
+      for (const item of group.items) {
+        const li = document.createElement("li");
+        li.className = item.bullet ? "update-notes-item" : "update-notes-item is-paragraph";
+        li.textContent = item.text;
+        list.appendChild(li);
+      }
+      section.appendChild(list);
+      container.appendChild(section);
+    }
+  }
+
+  function updateUpdateModalContent() {
+    if (!els.updateModal) {
+      return;
+    }
+    const info = state.updateInfo && typeof state.updateInfo === "object" ? state.updateInfo : {};
+    const live = state.liveUpdate && typeof state.liveUpdate === "object" ? state.liveUpdate : {};
+    const version = normalizeUpdateVersionLabel(
+      live.version || info.version || info.latestVersion || ""
+    );
+    const current = normalizeUpdateVersionLabel(
+      live.currentVersion || info.currentVersion || currentAppVersionLabel()
+    );
+    const channelValue = String(
+      live.channel || info.channel || (version.includes("-") ? "beta" : "stable")
+    )
+      .trim()
+      .toLowerCase();
+    const channelLabel = t(
+      channelValue === "beta" ? "updater.channelBeta" : "updater.channelStable"
+    );
+    const rawDate = live.pubDate || info.pubDate;
+    const date = typeof rawDate === "string" ? rawDate.trim().slice(0, 10) : "";
+    setText(
+      els.updateModalTitle,
+      version ? t("updater.modalTitle", { version }) : t("updater.modalTitle", { version: current })
+    );
+    setText(
+      els.updateModalSubtitle,
+      date
+        ? t("updater.modalSubtitle", { channel: channelLabel, date })
+        : t("updater.modalSubtitleNoDate", { channel: channelLabel })
+    );
+    setText(els.updateCurrentVersion, current ? "v" + current : "—");
+    setText(els.updateNewVersion, version ? "v" + version : "—");
+    const rawSize =
+      live.sizeBytes !== undefined && live.sizeBytes !== null
+        ? live.sizeBytes
+        : info.sizeBytes;
+    const sizeBytes = Number(rawSize);
+    const hasSize = Number.isFinite(sizeBytes) && sizeBytes > 0;
+    if (els.updateSizeChip) {
+      setHidden(els.updateSizeChip, !hasSize);
+      if (hasSize) {
+        setText(
+          els.updateSizeChip,
+          t("updater.sizeChip", { size: (sizeBytes / 1048576).toFixed(1) })
+        );
+      }
+    }
+    renderUpdateNotes(
+      els.updateNotesContainer,
+      live.notes || info.notes || "",
+      activeLocale()
+    );
+    const canInstall = Boolean(live && live.canInstall);
+    const installing = state.liveUpdateInstalling;
+    if (els.updateModalInstall) {
+      els.updateModalInstall.disabled = installing || !canInstall;
+    }
+    if (els.updateModalLater) {
+      els.updateModalLater.disabled = installing;
+    }
+    if (els.updateModalClose) {
+      els.updateModalClose.disabled = installing;
+    }
+    if (els.updateModalGithub) {
+      els.updateModalGithub.disabled = installing;
+    }
+  }
+
+  function openUpdateModal() {
+    if (!els.updateModal || !state.updateInfo || !state.updateInfo.updateAvailable) {
+      return;
+    }
+    state.updateModalReturnFocus = document.activeElement;
+    state.updateModalOpen = true;
+    setHidden(els.updateModal, false);
+    updateUpdateModalContent();
+    updateLiveUpdateProgressUi();
+    if (els.updateModalDialog && typeof els.updateModalDialog.focus === "function") {
+      try {
+        els.updateModalDialog.focus({ preventScroll: true });
+      } catch (_error) {
+        els.updateModalDialog.focus();
+      }
+    }
+  }
+
+  function closeUpdateModal() {
+    if (!state.updateModalOpen || state.liveUpdateInstalling) {
+      return;
+    }
+    state.updateModalOpen = false;
+    if (els.updateModal) {
+      setHidden(els.updateModal, true);
+    }
+    const previous = state.updateModalReturnFocus;
+    state.updateModalReturnFocus = null;
+    if (previous && typeof previous.focus === "function" && previous.isConnected) {
+      try {
+        previous.focus({ preventScroll: true });
+      } catch (_error) {
+        previous.focus();
+      }
+    }
   }
 
   function handleUpdateBannerOpen() {
@@ -7766,6 +8137,9 @@
       const info = await fetchUpdateInfo();
       state.updateInfo = info;
       applyUpdateNotification(info);
+      if (info.updateAvailable) {
+        openUpdateModal();
+      }
       if (info.updateAvailable && !isUpdateDismissed(info)) {
         showToast(t("updater.availableToast", { version: info.latestVersion }), "info");
       } else if (!info.updateAvailable) {

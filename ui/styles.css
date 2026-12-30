@@ -9879,3 +9879,419 @@ body.is-reorder-dragging .drag-handle {
 .library-playlist-folder-btn:hover:not(:disabled) {
   color: var(--text);
 }
+
+/* ==========================================================================
+   Actualización Liquid Glass: píldora inferior y modal de novedades
+   ========================================================================== */
+
+.update-pill {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 12px;
+  margin-left: 2px;
+  border-radius: 999px;
+  border: 1px solid rgba(0, 122, 255, 0.22);
+  background: linear-gradient(135deg, rgba(0, 122, 255, 0.14), rgba(0, 122, 255, 0.07));
+  color: var(--accent-strong);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.5), 0 4px 12px rgba(0, 122, 255, 0.12);
+  transition: transform 0.16s ease, background 0.16s ease, box-shadow 0.16s ease;
+}
+
+.update-pill:hover:not(:disabled) {
+  background: linear-gradient(135deg, rgba(0, 122, 255, 0.2), rgba(0, 122, 255, 0.11));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.55), 0 6px 16px rgba(0, 122, 255, 0.18);
+  transform: translateY(-1px);
+}
+
+.update-pill:active:not(:disabled) {
+  transform: translateY(0);
+}
+
+.update-pill:focus-visible {
+  outline: 2px solid var(--accent-strong);
+  outline-offset: 2px;
+}
+
+.update-pill:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.update-pill-text {
+  display: inline-block;
+  line-height: 1;
+}
+
+.update-modal-backdrop {
+  z-index: 180;
+}
+
+.update-modal-dialog {
+  width: min(620px, 100%);
+  padding: 22px 22px 16px;
+  border-radius: 28px;
+  background: var(--glass-bg);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-shadow), var(--glass-inset), var(--modal-shadow);
+}
+
+.update-modal-dialog:focus {
+  outline: none;
+}
+
+.update-modal-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  margin-bottom: 16px;
+}
+
+.update-modal-identity {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.update-modal-logo {
+  width: 44px;
+  height: 44px;
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  border-radius: 14px;
+  color: #ffffff;
+  background: linear-gradient(135deg, var(--accent) 0%, var(--accent-2) 100%);
+  box-shadow: 0 8px 20px var(--accent-glow), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+}
+
+.update-modal-logo svg {
+  width: 25px;
+  height: 25px;
+}
+
+.update-modal-heading {
+  min-width: 0;
+}
+
+.update-modal-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 20px;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  color: var(--text);
+}
+
+.update-modal-subtitle {
+  margin: 4px 0 0;
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--text-faint);
+}
+
+.update-modal-close {
+  width: 32px;
+  height: 32px;
+  flex: 0 0 auto;
+  border-radius: 10px;
+  border: 1px solid var(--chip-border);
+  background: var(--chip-bg);
+  color: var(--text-soft);
+  font-size: 21px;
+  line-height: 1;
+  cursor: pointer;
+  box-shadow: inset 0 1px 0 var(--specular);
+  transition: background 0.16s ease, color 0.16s ease;
+}
+
+.update-modal-close:hover:not(:disabled) {
+  background: var(--chip-bg-hover);
+  color: var(--text);
+}
+
+.update-modal-close:focus-visible {
+  outline: 2px solid var(--accent-strong);
+  outline-offset: 2px;
+}
+
+.update-modal-close:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.update-version-compare {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  padding: 12px;
+  border-radius: 18px;
+  border: 1px solid var(--glass-border);
+  background: rgba(255, 255, 255, 0.34);
+  box-shadow: inset 0 1px 0 var(--specular);
+  margin-bottom: 12px;
+}
+
+[data-theme="dark"] .update-version-compare {
+  background: rgba(255, 255, 255, 0.045);
+}
+
+.update-version-block {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  padding: 6px 10px;
+  border-radius: 12px;
+}
+
+.update-version-block.is-new {
+  background: rgba(0, 122, 255, 0.1);
+  border: 1px solid rgba(0, 122, 255, 0.2);
+}
+
+.update-version-label {
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+}
+
+.update-version-value {
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.update-version-block.is-new .update-version-value {
+  color: var(--accent-strong);
+}
+
+.update-version-arrow {
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--text-faint);
+}
+
+.update-trust-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-bottom: 14px;
+}
+
+.update-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--chip-border);
+  background: var(--chip-bg);
+  color: var(--text-soft);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.update-chip-verified {
+  color: var(--success);
+  border-color: rgba(27, 127, 75, 0.25);
+  background: var(--success-soft);
+}
+
+.update-chip-github {
+  color: var(--text-soft);
+}
+
+.update-notes-section {
+  margin-bottom: 14px;
+}
+
+.update-notes-title {
+  margin: 0 0 8px;
+  font-family: var(--font-display);
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  color: var(--text);
+}
+
+.update-notes-container {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 2px 4px 2px 0;
+}
+
+.update-notes-group {
+  padding: 10px 12px;
+  border-radius: 14px;
+  border: 1px solid var(--glass-border);
+  background: rgba(255, 255, 255, 0.28);
+}
+
+[data-theme="dark"] .update-notes-group {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.update-notes-group-title {
+  margin: 0 0 6px;
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  color: var(--text);
+}
+
+.update-notes-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.update-notes-item {
+  position: relative;
+  padding-left: 14px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-soft);
+}
+
+.update-notes-item::before {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 0.55em;
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+.update-notes-item.is-paragraph {
+  padding-left: 0;
+}
+
+.update-notes-item.is-paragraph::before {
+  display: none;
+}
+
+.update-notes-empty {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-faint);
+}
+
+.update-modal-progress {
+  margin: 4px 0 6px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  border: 1px solid var(--glass-border);
+  background: rgba(255, 255, 255, 0.26);
+}
+
+[data-theme="dark"] .update-modal-progress {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.update-modal-progress .update-progress-track {
+  height: 6px;
+}
+
+.update-modal-error {
+  margin: 2px 0 8px;
+  padding: 9px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(198, 40, 40, 0.25);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.update-modal-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 12px;
+  padding-top: 14px;
+  border-top: 1px solid var(--divider);
+}
+
+.update-github-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-soft);
+}
+
+.update-modal-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.update-modal-actions .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 0 14px;
+  border-radius: 11px;
+  font-size: 12px;
+  font-weight: 650;
+}
+
+@media (max-width: 560px) {
+  .update-modal-dialog {
+    padding: 18px 16px 14px;
+    border-radius: 22px;
+  }
+
+  .update-version-compare {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+
+  .update-version-arrow {
+    display: none;
+  }
+
+  .update-modal-foot {
+    align-items: stretch;
+  }
+
+  .update-github-link,
+  .update-modal-actions,
+  .update-modal-actions .btn {
+    width: 100%;
+    justify-content: center;
+  }
+}

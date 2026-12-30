@@ -66,6 +66,66 @@ const X_LOGIN_LABEL: &str = "x-login";
 const X_LOGIN_URL: &str = "https://x.com/i/flow/login";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const GITHUB_RELEASES_URL: &str = "https://github.com/Kernel-Panic92/mediaglassdownloader/releases";
+const APP_UPDATE_PROGRESS_EVENT: &str = "app-update-progress";
+const UPDATE_SIZE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn normalize_update_pub_date(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.len() < 10 || !trimmed.is_ascii() {
+        return None;
+    }
+    let date = &trimmed[..10];
+    let bytes = date.as_bytes();
+    if bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let year: u32 = date[0..4].parse().ok()?;
+    let month: u32 = date[5..7].parse().ok()?;
+    let day: u32 = date[8..10].parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    Some(format!("{year:04}-{month:02}-{day:02}"))
+}
+
+fn infer_update_channel(version: &str) -> String {
+    if version.trim().trim_start_matches(['v', 'V']).contains('-') {
+        "beta".to_string()
+    } else {
+        "stable".to_string()
+    }
+}
+
+fn sanitize_update_version(version: &str) -> Option<String> {
+    let trimmed = version.trim().trim_start_matches(['v', 'V']);
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || trimmed.starts_with('.')
+        || trimmed.ends_with('.')
+        || trimmed.contains("..")
+    {
+        return None;
+    }
+    if !trimmed
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn build_update_release_url(version: &str) -> String {
+    let Some(safe_version) = sanitize_update_version(version) else {
+        return GITHUB_RELEASES_URL.to_string();
+    };
+    let candidate = format!("{GITHUB_RELEASES_URL}/tag/v{safe_version}");
+    if is_allowed_release_url(&candidate) {
+        candidate
+    } else {
+        GITHUB_RELEASES_URL.to_string()
+    }
+}
 const GITHUB_RELEASES_PREFIX: &str =
     "https://github.com/Kernel-Panic92/mediaglassdownloader/releases/";
 /// Única URL de apoyo voluntario aceptada por el comando dedicado de Ko-fi.
@@ -4667,14 +4727,119 @@ async fn open_pixiv_login_in_browser(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+struct UpdateMetadataInfo {
+    version: String,
+    pub_date: Option<String>,
+    channel: String,
+    notes: Option<String>,
+    size_bytes: Option<u64>,
+    signature_verified: bool,
+    release_url: String,
+}
+
+fn update_size_from_metadata(update: &tauri_plugin_updater::Update) -> Option<u64> {
+    update
+        .raw_json
+        .get("size")
+        .and_then(serde_json::Value::as_u64)
+        .or_else(|| {
+            update
+                .raw_json
+                .pointer("/platforms/windows-x86_64/size")
+                .and_then(serde_json::Value::as_u64)
+        })
+}
+
+async fn probe_update_asset_size(update: &tauri_plugin_updater::Update) -> Option<u64> {
+    if let Some(size) = update_size_from_metadata(update) {
+        return Some(size);
+    }
+    let url = &update.download_url;
+    if url.scheme() != "https" {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    let allowed_host = host == "github.com"
+        || host.ends_with(".github.com")
+        || host == "objects.githubusercontent.com"
+        || host.ends_with(".githubusercontent.com");
+    if !allowed_host {
+        return None;
+    }
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(UPDATE_SIZE_PROBE_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::limited(3))
+        .build()
+        .ok()?;
+    let response =
+        tokio::time::timeout(UPDATE_SIZE_PROBE_TIMEOUT, client.head(url.as_str()).send())
+            .await
+            .ok()?
+            .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    response
+        .headers()
+        .get("content-length")?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|size| *size > 0)
+}
+
+async fn build_update_metadata(
+    update: &tauri_plugin_updater::Update,
+    probe_size: bool,
+) -> Result<UpdateMetadataInfo, String> {
+    let version = sanitize_update_version(&update.version).ok_or_else(|| {
+        format!(
+            "El actualizador devolvió una versión no válida: {}",
+            update.version
+        )
+    })?;
+    let raw_date = update
+        .raw_json
+        .get("pub_date")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .or_else(|| update.date.map(|date| date.date().to_string()));
+    let pub_date = normalize_update_pub_date(raw_date.as_deref());
+    let channel = infer_update_channel(&version);
+    let notes = update.body.clone().filter(|body| !body.trim().is_empty());
+    let size_bytes = if probe_size {
+        probe_update_asset_size(update).await
+    } else {
+        update_size_from_metadata(update)
+    };
+    Ok(UpdateMetadataInfo {
+        release_url: build_update_release_url(&version),
+        version,
+        pub_date,
+        channel,
+        notes,
+        size_bytes,
+        signature_verified: true,
+    })
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct UpdateInfo {
     current_version: String,
     latest_version: String,
+    version: String,
     update_available: bool,
     release_url: String,
     release_name: Option<String>,
+    pub_date: Option<String>,
+    channel: String,
+    notes: Option<String>,
+    size_bytes: Option<u64>,
+    signature_verified: bool,
 }
 
 #[tauri::command]
@@ -4728,24 +4893,26 @@ async fn check_for_updates(
         return Ok(UpdateInfo {
             current_version: APP_VERSION.to_string(),
             latest_version: APP_VERSION.to_string(),
+            version: APP_VERSION.to_string(),
             update_available: false,
             release_url: GITHUB_RELEASES_URL.to_string(),
             release_name: None,
+            pub_date: None,
+            channel: infer_update_channel(APP_VERSION),
+            notes: None,
+            size_bytes: None,
+            signature_verified: false,
         });
     };
-    let latest_version = update.version.trim_start_matches(['v', 'V']).to_string();
+    let metadata = build_update_metadata(&update, false).await?;
+    let latest_version = metadata.version.clone();
     if parse_semver_parts(&latest_version).is_none() {
         return Err(format!(
             "El actualizador devolvió una versión no válida: {}",
             update.version
         ));
     }
-    let candidate_url = format!("{GITHUB_RELEASES_URL}/tag/v{latest_version}");
-    let release_url = if is_allowed_release_url(&candidate_url) {
-        candidate_url
-    } else {
-        GITHUB_RELEASES_URL.to_string()
-    };
+    let release_url = metadata.release_url.clone();
     let release_name = Some(format!("MediaGlass v{latest_version}"));
     let update_available = is_update_available(&update.current_version, &latest_version);
 
@@ -4778,9 +4945,15 @@ async fn check_for_updates(
     Ok(UpdateInfo {
         current_version: update.current_version,
         latest_version,
+        version: metadata.version,
         update_available,
         release_url,
         release_name,
+        pub_date: metadata.pub_date,
+        channel: metadata.channel,
+        notes: metadata.notes,
+        size_bytes: metadata.size_bytes,
+        signature_verified: metadata.signature_verified,
     })
 }
 
@@ -4804,7 +4977,12 @@ struct LiveUpdateInfo {
     available: bool,
     current_version: String,
     latest_version: Option<String>,
+    version: String,
+    pub_date: Option<String>,
+    channel: String,
     notes: Option<String>,
+    size_bytes: Option<u64>,
+    signature_verified: bool,
     portable: bool,
     can_install: bool,
     release_url: Option<String>,
@@ -4819,19 +4997,38 @@ struct UpdateProgressEvent {
     percent: Option<f64>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct AppUpdateProgressEvent {
+    phase: String,
+    downloaded: u64,
+    total: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+}
+
 fn emit_update_progress(
     app: &AppHandle,
-    stage: &str,
+    phase: &str,
     downloaded_bytes: u64,
     total_bytes: Option<u64>,
+    message: Option<&str>,
 ) {
     let percent = total_bytes
         .filter(|total| *total > 0)
         .map(|total| ((downloaded_bytes as f64 / total as f64) * 100.0).clamp(0.0, 100.0));
     let _ = app.emit(
+        APP_UPDATE_PROGRESS_EVENT,
+        AppUpdateProgressEvent {
+            phase: phase.to_string(),
+            downloaded: downloaded_bytes,
+            total: total_bytes,
+            message: message.map(str::to_string),
+        },
+    );
+    let _ = app.emit(
         "update-progress",
         UpdateProgressEvent {
-            stage: stage.to_string(),
+            stage: phase.to_string(),
             downloaded_bytes,
             total_bytes,
             percent,
@@ -4851,28 +5048,33 @@ async fn check_live_update(app: AppHandle) -> Result<LiveUpdateInfo, String> {
         .map_err(|error| format!("No se pudo consultar la actualización en vivo: {error}"))?;
     match update {
         Some(update) => {
-            let latest = update.version.trim_start_matches(['v', 'V']).to_string();
-            let candidate_url = format!("{GITHUB_RELEASES_URL}/tag/v{latest}");
-            let release_url = if is_allowed_release_url(&candidate_url) {
-                candidate_url
-            } else {
-                GITHUB_RELEASES_URL.to_string()
-            };
+            let metadata = build_update_metadata(&update, true).await?;
+            let latest = metadata.version.clone();
             Ok(LiveUpdateInfo {
                 available: true,
                 current_version: update.current_version,
-                latest_version: Some(latest),
-                notes: update.body.filter(|notes| !notes.trim().is_empty()),
+                latest_version: Some(latest.clone()),
+                version: latest,
+                pub_date: metadata.pub_date,
+                channel: metadata.channel,
+                notes: metadata.notes,
+                size_bytes: metadata.size_bytes,
+                signature_verified: metadata.signature_verified,
                 portable,
                 can_install: !portable,
-                release_url: Some(release_url),
+                release_url: Some(metadata.release_url),
             })
         }
         None => Ok(LiveUpdateInfo {
             available: false,
             current_version: APP_VERSION.to_string(),
             latest_version: None,
+            version: APP_VERSION.to_string(),
+            pub_date: None,
+            channel: infer_update_channel(APP_VERSION),
             notes: None,
+            size_bytes: None,
+            signature_verified: false,
             portable,
             can_install: false,
             release_url: None,
@@ -4913,7 +5115,7 @@ async fn install_live_update(app: AppHandle, state: State<'_, AppState>) -> Resu
         let finish_downloaded = Arc::clone(&downloaded);
         let finish_total = Arc::clone(&total);
 
-        emit_update_progress(&app, "downloading", 0, None);
+        emit_update_progress(&app, "downloading", 0, None, None);
         update
             .download_and_install(
                 move |chunk_length, content_length| {
@@ -4929,6 +5131,7 @@ async fn install_live_update(app: AppHandle, state: State<'_, AppState>) -> Resu
                         "downloading",
                         downloaded_now,
                         (known_total > 0).then_some(known_total),
+                        None,
                     );
                 },
                 move || {
@@ -4938,6 +5141,7 @@ async fn install_live_update(app: AppHandle, state: State<'_, AppState>) -> Resu
                         "verifying",
                         finish_downloaded.load(Ordering::Relaxed),
                         (known_total > 0).then_some(known_total),
+                        None,
                     );
                 },
             )
@@ -4949,16 +5153,18 @@ async fn install_live_update(app: AppHandle, state: State<'_, AppState>) -> Resu
         let final_total = total.load(Ordering::Relaxed);
         emit_update_progress(
             &app,
-            "restarting",
+            "installing",
             downloaded.load(Ordering::Relaxed),
             (final_total > 0).then_some(final_total),
+            None,
         );
         app.restart();
     }
     .await;
 
-    if result.is_err() {
+    if let Err(error) = result.as_ref() {
         state.update_installing.store(false, Ordering::SeqCst);
+        emit_update_progress(&app, "error", 0, None, Some(error.as_str()));
     }
     result
 }
@@ -5619,6 +5825,55 @@ mod tests {
         assert!(is_update_available("1.3.0-beta.2", "1.3.0"));
         assert!(!is_update_available("1.3.0", "1.3.0-beta.2"));
         assert!(is_update_available("1.2.0", "1.3.0-beta.2"));
+    }
+
+    #[test]
+    fn test_update_metadata_builds_safe_release_url_and_channel() {
+        assert_eq!(infer_update_channel("1.3.1-beta.6"), "beta");
+        assert_eq!(infer_update_channel("1.3.1"), "stable");
+        assert_eq!(infer_update_channel("v1.3.0-rc.1"), "beta");
+        assert_eq!(
+            normalize_update_pub_date(Some("2026-12-30T21:32:10Z")).as_deref(),
+            Some("2026-12-30")
+        );
+        assert_eq!(
+            normalize_update_pub_date(Some("2026-12-30")),
+            Some("2026-12-30".to_string())
+        );
+        assert_eq!(
+            normalize_update_pub_date(Some("2026-13-40T00:00:00Z")),
+            None
+        );
+        assert_eq!(normalize_update_pub_date(Some("not-a-date")), None);
+        assert_eq!(normalize_update_pub_date(None), None);
+
+        assert_eq!(
+            build_update_release_url("1.3.1-beta.6"),
+            "https://github.com/Kernel-Panic92/mediaglassdownloader/releases/tag/v1.3.1-beta.6"
+        );
+        assert_eq!(
+            build_update_release_url("v1.3.1"),
+            "https://github.com/Kernel-Panic92/mediaglassdownloader/releases/tag/v1.3.1"
+        );
+        for malicious in [
+            "../admin",
+            "1.2.3?x=1",
+            "1.2.3/../../evil",
+            "1.2.3#frag",
+            "1.2.3 beta",
+            "..",
+            "",
+        ] {
+            let url = build_update_release_url(malicious);
+            assert_eq!(url, GITHUB_RELEASES_URL);
+            assert!(!url.contains(".."));
+            assert!(!url.contains('?'));
+        }
+        assert_eq!(
+            sanitize_update_version("1.3.1-beta.6"),
+            Some("1.3.1-beta.6".to_string())
+        );
+        assert_eq!(sanitize_update_version("1.3.1+build.7"), None);
     }
 
     #[test]
