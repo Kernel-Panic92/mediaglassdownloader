@@ -722,6 +722,11 @@
     "unsupportedUrl": "Este sitio o carpeta compartida aún no está soportado. Comprueba que el enlace sea público o intenta con un archivo directo.",
     "drmUnsupported": "Este servicio usa DRM y no está soportado. MediaGlass solo descarga desde plataformas abiertas sin DRM.",
     "audioHttpsRequired": "El Modo Audio requiere un enlace HTTPS válido.",
+    "megaKeyRequired": "El enlace de MEGA no incluye una clave válida. Copia la URL completa con el fragmento #<clave>.",
+    "megaNotFound": "El archivo o la carpeta de MEGA no existe o ya no está disponible.",
+    "megaBlocked": "MEGA bloqueó temporalmente este recurso por abuso o demasiadas solicitudes.",
+    "megaQuota": "Se agotó la cuota de transferencia de MEGA (límite de banda ancha). Inténtalo de nuevo más tarde.",
+    "megaApi": "MEGA devolvió un error al resolver el enlace. Inténtalo de nuevo más tarde.",
     "searchQueryRequired": "Escribe un término de búsqueda válido.",
     "searchSourceInvalid": "Fuente de búsqueda no válida. Usa YouTube o SoundCloud.",
     "searchFailed": "No se pudo completar la búsqueda. Inténtalo de nuevo."

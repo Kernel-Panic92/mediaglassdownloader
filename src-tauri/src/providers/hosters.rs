@@ -412,6 +412,8 @@ fn build_host_task(
         embed_thumbnail: true,
         youtube_quality: None,
         youtube_cookies_browser: None,
+        mega_key: None,
+        mega_iv: None,
         priority: crate::models::TaskPriority::Normal,
         queue_order: 0,
     }

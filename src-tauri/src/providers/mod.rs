@@ -20,12 +20,14 @@ use crate::providers::hosters::{
     BunkrProvider, BuzzheavierProvider, DropboxProvider, GDriveProvider, GofileProvider,
     KrakenfilesProvider, MediaFireProvider, PixeldrainProvider, QiwiProvider,
 };
+use crate::providers::mega::MegaProvider;
 use crate::providers::pixiv::PixivProvider;
 use crate::providers::x::XProvider;
 use crate::providers::ytdlp::YtDlpProvider;
 
 pub mod direct;
 pub mod hosters;
+pub mod mega;
 pub mod pixiv;
 pub mod x;
 pub mod ytdlp;
@@ -44,6 +46,7 @@ pub fn platform_folder_name(provider: &str) -> Option<&'static str> {
         "bunkr" => Some("Bunkr"),
         "krakenfiles" => Some("Krakenfiles"),
         "qiwi" => Some("Qiwi"),
+        "mega" => Some("MEGA"),
         "directo" | "direct" => Some("Directo"),
         other => crate::providers::ytdlp::canonical_platform(other),
     }
@@ -256,6 +259,7 @@ impl ProviderRegistry {
         registry.register(Box::new(BunkrProvider::new()));
         registry.register(Box::new(KrakenfilesProvider::new()));
         registry.register(Box::new(QiwiProvider::new()));
+        registry.register(Box::new(MegaProvider::new()));
         // Los archivos directos tienen prioridad sobre el respaldo genérico de yt-dlp.
         registry.register(Box::new(DirectHttpProvider::new()));
         // yt-dlp reconoce sitios conocidos y, como respaldo, cualquier URL HTTP(S).
@@ -569,6 +573,8 @@ mod tests {
             embed_thumbnail: true,
             youtube_quality: None,
             youtube_cookies_browser: None,
+            mega_key: None,
+            mega_iv: None,
             priority: crate::models::TaskPriority::Normal,
             queue_order: 0,
         }
