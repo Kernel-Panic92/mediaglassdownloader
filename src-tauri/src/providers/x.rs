@@ -22,10 +22,12 @@ use tauri::AppHandle;
 
 use crate::core::downloader::emit_log;
 use crate::models::{now_unix_secs, DownloadTask, TaskStatus, XSession};
+use crate::providers::hosters::validate_extracted_https_url;
 use crate::providers::pixiv::sanitize_component;
 use crate::providers::{PlatformProvider, ResolveContext};
 
 const FXTWITTER_API: &str = "https://api.fxtwitter.com/status";
+const VXTWITTER_API: &str = "https://api.vxtwitter.com/Twitter/status";
 const SYNDICATION_API: &str = "https://cdn.syndication.twimg.com/tweet-result";
 const X_USER_AGENT: &str =
     "MediaGlass/0.1 (Windows desktop downloader; public metadata via fxtwitter)";
@@ -343,31 +345,44 @@ struct FxVideo {
 
 #[derive(Debug, Deserialize)]
 struct FxVideoFormat {
-    #[serde(default)]
+    #[serde(default, alias = "content_type")]
     container: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "bit_rate")]
     bitrate: Option<u64>,
-    #[serde(default)]
+    #[serde(default, alias = "src")]
     url: String,
 }
 
-fn select_best_fx_video(video: &FxVideo) -> Option<String> {
-    let best_format = video
-        .formats
+fn select_best_fx_video_from_formats(
+    formats: &[FxVideoFormat],
+    fallback_url: &str,
+) -> Option<String> {
+    let best_format = formats
         .iter()
         .filter(|format| is_fx_mp4(format.container.as_deref(), &format.url))
-        .filter(|format| !format.url.trim().is_empty())
-        .max_by_key(|format| format.bitrate.unwrap_or(0));
-    if let Some(format) = best_format {
-        return Some(format.url.trim().to_string());
+        .map(|format| format.url.trim())
+        .filter(|url| validate_extracted_https_url(url))
+        .max_by_key(|url| {
+            formats
+                .iter()
+                .find(|format| format.url.trim() == *url)
+                .and_then(|format| format.bitrate)
+                .unwrap_or(0)
+        });
+    if let Some(url) = best_format {
+        return Some(url.to_string());
     }
 
-    let fallback = video.url.trim();
-    if fallback.is_empty() {
-        None
-    } else {
+    let fallback = fallback_url.trim();
+    if validate_extracted_https_url(fallback) {
         Some(fallback.to_string())
+    } else {
+        None
     }
+}
+
+fn select_best_fx_video(video: &FxVideo) -> Option<String> {
+    select_best_fx_video_from_formats(&video.formats, &video.url)
 }
 
 fn parse_fxtwitter_response(body: &str) -> Result<ParsedTweet, String> {
@@ -389,10 +404,13 @@ fn parse_fxtwitter_response(body: &str) -> Result<ParsedTweet, String> {
         for photo in media_block.photos {
             let url = photo.url.trim();
             if !url.is_empty() {
-                media.push(XMediaItem::Photo {
-                    url: ensure_orig_photo_url(url),
-                    format_hint: photo.format.filter(|value| !value.trim().is_empty()),
-                });
+                let orig = ensure_orig_photo_url(url);
+                if validate_extracted_https_url(&orig) {
+                    media.push(XMediaItem::Photo {
+                        url: orig,
+                        format_hint: photo.format.filter(|value| !value.trim().is_empty()),
+                    });
+                }
             }
         }
         for video in media_block.videos {
@@ -401,7 +419,7 @@ fn parse_fxtwitter_response(body: &str) -> Result<ParsedTweet, String> {
                     .thumbnail_url
                     .as_deref()
                     .map(ensure_thumbnail_photo_url)
-                    .filter(|value| !value.is_empty());
+                    .filter(|value| validate_extracted_https_url(value));
                 media.push(XMediaItem::Video { url, thumbnail_url });
             }
         }
@@ -415,6 +433,92 @@ fn parse_fxtwitter_response(body: &str) -> Result<ParsedTweet, String> {
             .trim_start_matches('@')
             .to_string(),
         text: tweet.text,
+        media,
+    })
+}
+
+/* ------------------------ Respaldo VxTwitter ------------------------ */
+
+#[derive(Debug, Default, Deserialize)]
+struct VxResponse {
+    #[serde(default)]
+    user_screen_name: String,
+    #[serde(default)]
+    user_name: String,
+    #[serde(default)]
+    text: String,
+    #[serde(default, rename = "mediaURLs", alias = "media_urls")]
+    media_urls: Vec<String>,
+    #[serde(default)]
+    media_extended: Vec<VxMedia>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct VxMedia {
+    #[serde(default, rename = "type")]
+    media_type: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    thumbnail_url: Option<String>,
+    #[serde(default, alias = "variants")]
+    formats: Vec<FxVideoFormat>,
+}
+
+fn parse_vxtwitter_response(body: &str) -> Result<ParsedTweet, String> {
+    let response: VxResponse = serde_json::from_str(body)
+        .map_err(|error| format!("vxtwitter devolvió una respuesta inválida: {error}"))?;
+    let mut media = Vec::new();
+    for item in response.media_extended {
+        match item.media_type.to_ascii_lowercase().as_str() {
+            "image" | "photo" => {
+                let raw = item.url.trim();
+                if !raw.is_empty() {
+                    let orig = ensure_orig_photo_url(raw);
+                    if validate_extracted_https_url(&orig) {
+                        media.push(XMediaItem::Photo {
+                            url: orig,
+                            format_hint: None,
+                        });
+                    }
+                }
+            }
+            "video" | "gif" => {
+                if let Some(url) = select_best_fx_video_from_formats(&item.formats, &item.url) {
+                    let thumbnail_url = item
+                        .thumbnail_url
+                        .as_deref()
+                        .map(ensure_thumbnail_photo_url)
+                        .filter(|value| validate_extracted_https_url(value));
+                    media.push(XMediaItem::Video { url, thumbnail_url });
+                }
+            }
+            _ => {}
+        }
+    }
+    if media.is_empty() {
+        for raw in response.media_urls {
+            let url = raw.trim();
+            if url.is_empty() {
+                continue;
+            }
+            let orig = ensure_orig_photo_url(url);
+            if validate_extracted_https_url(&orig) {
+                media.push(XMediaItem::Photo {
+                    url: orig,
+                    format_hint: None,
+                });
+            }
+        }
+    }
+    let handle = if response.user_screen_name.trim().is_empty() {
+        response.user_name.trim().trim_start_matches('@')
+    } else {
+        response.user_screen_name.trim().trim_start_matches('@')
+    };
+    Ok(ParsedTweet {
+        author_handle: handle.to_string(),
+        text: response.text,
         media,
     })
 }
@@ -489,7 +593,7 @@ fn select_best_syndication_video(variants: &[SyndicationVariant]) -> Option<Stri
     variants
         .iter()
         .filter(|variant| variant.is_mp4())
-        .filter(|variant| !variant.src.trim().is_empty())
+        .filter(|variant| validate_extracted_https_url(variant.src.trim()))
         .max_by_key(|variant| variant.bit_rate.unwrap_or(0))
         .map(|variant| variant.src.trim().to_string())
 }
@@ -512,15 +616,19 @@ fn parse_syndication_response(body: &str) -> Result<ParsedTweet, String> {
             if detail.media_type.eq_ignore_ascii_case("photo") {
                 let url = detail.media_url.trim();
                 if !url.is_empty() {
-                    media.push(XMediaItem::Photo {
-                        url: ensure_orig_photo_url(url),
-                        format_hint: None,
-                    });
+                    let orig = ensure_orig_photo_url(url);
+                    if validate_extracted_https_url(&orig) {
+                        media.push(XMediaItem::Photo {
+                            url: orig,
+                            format_hint: None,
+                        });
+                    }
                 }
             } else if let Some(info) = detail.video_info {
                 if let Some(url) = select_best_syndication_video(&info.variants) {
                     let thumbnail_url = (!detail.media_url.trim().is_empty())
-                        .then(|| ensure_thumbnail_photo_url(&detail.media_url));
+                        .then(|| ensure_thumbnail_photo_url(&detail.media_url))
+                        .filter(|value| validate_extracted_https_url(value));
                     media.push(XMediaItem::Video { url, thumbnail_url });
                 }
             }
@@ -529,10 +637,13 @@ fn parse_syndication_response(body: &str) -> Result<ParsedTweet, String> {
         for photo in photos {
             let url = photo.url.trim();
             if !url.is_empty() {
-                media.push(XMediaItem::Photo {
-                    url: ensure_orig_photo_url(url),
-                    format_hint: None,
-                });
+                let orig = ensure_orig_photo_url(url);
+                if validate_extracted_https_url(&orig) {
+                    media.push(XMediaItem::Photo {
+                        url: orig,
+                        format_hint: None,
+                    });
+                }
             }
         }
         if let Some(video) = video {
@@ -806,6 +917,12 @@ impl XProvider {
         parse_fxtwitter_response(&body)
     }
 
+    async fn fetch_vxtwitter(&self, tweet_id: u64) -> Result<ParsedTweet, String> {
+        let url = format!("{VXTWITTER_API}/{tweet_id}");
+        let body = self.get_json_text(&url, "vxtwitter").await?;
+        parse_vxtwitter_response(&body)
+    }
+
     async fn fetch_syndication(&self, tweet_id: u64) -> Result<ParsedTweet, String> {
         let token = syndication_token(tweet_id);
         let url = format!("{SYNDICATION_API}?id={tweet_id}&token={token}&lang=en");
@@ -813,43 +930,30 @@ impl XProvider {
         parse_syndication_response(&body)
     }
 
-    /// Flujo público para posts individuales con fallback autenticado si hay sesión.
+    /// Flujo público para posts individuales con fallbacks FxTwitter/VxTwitter/
+    /// sindicación y respaldo autenticado si hay sesión de X.
     async fn resolve_status(
         &self,
         tweet_id: u64,
         dest_dir: &Path,
         session: Option<&XSession>,
     ) -> Result<Vec<DownloadTask>, String> {
-        let mut primary_error: Option<String> = None;
-        let mut fallback_error: Option<String> = None;
-        let mut parsed_public: Option<ParsedTweet> = None;
+        let mut errors: Vec<String> = Vec::new();
+        let mut empty_public = false;
         match self.fetch_fxtwitter(tweet_id).await {
-            Ok(tweet) if !tweet.media.is_empty() => parsed_public = Some(tweet),
-            Ok(empty_tweet) => parsed_public = Some(empty_tweet),
-            Err(error) => primary_error = Some(error),
+            Ok(tweet) if !tweet.media.is_empty() => return build_tasks(tweet, tweet_id, dest_dir),
+            Ok(_) => empty_public = true,
+            Err(error) => errors.push(error),
         }
-        if parsed_public
-            .as_ref()
-            .map(|tweet| tweet.media.is_empty())
-            .unwrap_or(true)
-        {
-            match self.fetch_syndication(tweet_id).await {
-                Ok(fallback) if !fallback.media.is_empty() => parsed_public = Some(fallback),
-                Ok(empty_fallback) => {
-                    if parsed_public.is_none() {
-                        parsed_public = Some(empty_fallback);
-                    }
-                }
-                Err(error) => fallback_error = Some(error),
-            }
+        match self.fetch_vxtwitter(tweet_id).await {
+            Ok(tweet) if !tweet.media.is_empty() => return build_tasks(tweet, tweet_id, dest_dir),
+            Ok(_) => empty_public = true,
+            Err(error) => errors.push(error),
         }
-        if let Some(tweet) = parsed_public {
-            if !tweet.media.is_empty() {
-                return build_tasks(tweet, tweet_id, dest_dir);
-            }
-            if session.is_none() {
-                return Err(EMPTY_MEDIA_ERROR.to_string());
-            }
+        match self.fetch_syndication(tweet_id).await {
+            Ok(tweet) if !tweet.media.is_empty() => return build_tasks(tweet, tweet_id, dest_dir),
+            Ok(_) => empty_public = true,
+            Err(error) => errors.push(error),
         }
         if let Some(x_session) = session {
             let authenticated = self
@@ -861,10 +965,10 @@ impl XProvider {
             }
             return build_tasks(authenticated, tweet_id, dest_dir);
         }
-        Err(x_public_status_error(
-            primary_error.as_deref(),
-            fallback_error.as_deref(),
-        ))
+        if empty_public {
+            return Err(EMPTY_MEDIA_ERROR.to_string());
+        }
+        Err(x_public_status_error_list(&errors))
     }
 
     /// Consulta un post individual con la sesión de X (TweetResultByRestId y TweetDetail).
@@ -941,7 +1045,7 @@ impl XProvider {
                 if let Some(parsed) = last_parsed {
                     Ok(parsed)
                 } else if let Some(previous) = last_error {
-                    Err(format!("{previous} {error}"))
+                    Err(join_unique_x_errors(&[previous.as_str(), error.as_str()]))
                 } else {
                     Err(error)
                 }
@@ -1671,25 +1775,43 @@ fn looks_like_restricted_public_error(error: &str) -> bool {
         || lower.contains("sensitive")
 }
 
+fn join_unique_x_errors(errors: &[&str]) -> String {
+    let mut unique: Vec<&str> = Vec::new();
+    for error in errors {
+        let trimmed = error.trim();
+        if !trimmed.is_empty() && !unique.contains(&trimmed) {
+            unique.push(trimmed);
+        }
+    }
+    unique.join(" ")
+}
+
 /// Construye el error público final, priorizando el mensaje accionable de sesión.
-fn x_public_status_error(primary_error: Option<&str>, fallback_error: Option<&str>) -> String {
-    let errors: Vec<&str> = [primary_error, fallback_error]
-        .into_iter()
-        .flatten()
-        .collect();
-    if errors.is_empty() {
+fn x_public_status_error_list(errors: &[String]) -> String {
+    let refs: Vec<&str> = errors.iter().map(String::as_str).collect();
+    let joined = join_unique_x_errors(&refs);
+    if joined.is_empty() {
         return EMPTY_MEDIA_ERROR.to_string();
     }
-    if errors
-        .iter()
-        .any(|error| looks_like_restricted_public_error(error))
-    {
+    if looks_like_restricted_public_error(&joined) {
         return X_STATUS_RESTRICTED_LOGIN_ERROR.to_string();
     }
-    format!(
-        "No se pudieron obtener los metadatos de la publicación de X. {}",
-        errors.join(" ")
-    )
+    format!("No se pudieron obtener los metadatos de la publicación de X. {joined}")
+}
+
+#[allow(dead_code)]
+fn x_public_status_error(primary_error: Option<&str>, fallback_error: Option<&str>) -> String {
+    let joined = join_unique_x_errors(&[
+        primary_error.unwrap_or_default(),
+        fallback_error.unwrap_or_default(),
+    ]);
+    if joined.is_empty() {
+        return EMPTY_MEDIA_ERROR.to_string();
+    }
+    if looks_like_restricted_public_error(&joined) {
+        return X_STATUS_RESTRICTED_LOGIN_ERROR.to_string();
+    }
+    format!("No se pudieron obtener los metadatos de la publicación de X. {joined}")
 }
 
 /// Evita filtrar cookies de sesión de X en mensajes de error.
@@ -2404,5 +2526,110 @@ mod tests {
         assert!(!message.contains("secreto_auth_123"));
         assert!(!message.contains("secreto_ct0_456"));
         assert!(message.contains("[redactado]"));
+    }
+
+    #[test]
+    fn test_x_deduplicates_identical_fallback_errors() {
+        let message = "El perfil o recurso solicitado no existe en X (HTTP 404).";
+        let joined = join_unique_x_errors(&[message, message]);
+        assert_eq!(joined, message);
+        assert_eq!(joined.matches("HTTP 404").count(), 1);
+
+        let generic = "X devolvió un error temporal.";
+        assert_eq!(
+            join_unique_x_errors(&[generic, generic, "otra ruta falló"]),
+            format!("{generic} otra ruta falló")
+        );
+        let public_error = x_public_status_error(Some(generic), Some(generic));
+        assert_eq!(public_error.matches(generic).count(), 1);
+        let list_error = x_public_status_error_list(&[message.to_string(), message.to_string()]);
+        assert_eq!(list_error, X_STATUS_RESTRICTED_LOGIN_ERROR);
+    }
+
+    #[test]
+    fn test_x_parses_fxtwitter_and_vxtwitter_media_fallback() {
+        let fx_body = r#"{
+            "code": 200,
+            "tweet": {
+                "text": "fx media",
+                "author": { "screen_name": "fx_user" },
+                "media": {
+                    "photos": [
+                        { "url": "https://pbs.twimg.com/media/P1.jpg?format=jpg&name=large", "format": "jpg" },
+                        { "url": "http://pbs.twimg.com/media/BAD.jpg", "format": "jpg" }
+                    ],
+                    "videos": [
+                        {
+                            "url": "https://video.twimg.com/fallback.mp4",
+                            "thumbnail_url": "http://pbs.twimg.com/thumb.jpg",
+                            "formats": [
+                                { "container": "mp4", "bitrate": 832000, "url": "https://video.twimg.com/832.mp4" },
+                                { "container": "mp4", "bitrate": 2176000, "url": "https://video.twimg.com/2176.mp4" },
+                                { "container": "mp4", "bitrate": 9000000, "url": "http://video.twimg.com/insecure.mp4" },
+                                { "container": "webm", "bitrate": 9999999, "url": "https://video.twimg.com/9.webm" }
+                            ]
+                        }
+                    ]
+                }
+            }
+        }"#;
+        let parsed_fx = parse_fxtwitter_response(fx_body).unwrap();
+        assert_eq!(parsed_fx.author_handle, "fx_user");
+        assert_eq!(parsed_fx.text, "fx media");
+        assert_eq!(parsed_fx.media.len(), 2);
+        assert_eq!(
+            parsed_fx.media[0],
+            XMediaItem::Photo {
+                url: "https://pbs.twimg.com/media/P1.jpg?format=jpg&name=orig".to_string(),
+                format_hint: Some("jpg".to_string()),
+            }
+        );
+        assert_eq!(
+            parsed_fx.media[1],
+            XMediaItem::Video {
+                url: "https://video.twimg.com/2176.mp4".to_string(),
+                thumbnail_url: None,
+            }
+        );
+
+        let vx_body = r#"{
+            "user_screen_name": "vx_user",
+            "text": "vx media",
+            "media_extended": [
+                { "type": "image", "url": "https://pbs.twimg.com/media/V1.jpg?format=jpg&name=large" },
+                { "type": "image", "url": "http://pbs.twimg.com/media/BAD.jpg" },
+                {
+                    "type": "video",
+                    "url": "https://video.twimg.com/fallback.mp4",
+                    "thumbnail_url": "https://pbs.twimg.com/thumb.jpg",
+                    "formats": [
+                        { "content_type": "video/mp4", "bit_rate": 500000, "url": "https://video.twimg.com/500.mp4" },
+                        { "content_type": "video/mp4", "bit_rate": 1800000, "url": "https://video.twimg.com/1800.mp4" },
+                        { "content_type": "video/mp4", "bit_rate": 9000000, "url": "http://video.twimg.com/bad.mp4" }
+                    ]
+                }
+            ]
+        }"#;
+        let parsed_vx = parse_vxtwitter_response(vx_body).unwrap();
+        assert_eq!(parsed_vx.author_handle, "vx_user");
+        assert_eq!(parsed_vx.text, "vx media");
+        assert_eq!(parsed_vx.media.len(), 2);
+        assert_eq!(
+            parsed_vx.media[0],
+            XMediaItem::Photo {
+                url: "https://pbs.twimg.com/media/V1.jpg?format=jpg&name=orig".to_string(),
+                format_hint: None,
+            }
+        );
+        assert_eq!(
+            parsed_vx.media[1],
+            XMediaItem::Video {
+                url: "https://video.twimg.com/1800.mp4".to_string(),
+                thumbnail_url: Some("https://pbs.twimg.com/thumb.jpg?name=small".to_string()),
+            }
+        );
+
+        let invalid_vx = parse_vxtwitter_response("{}").unwrap();
+        assert!(invalid_vx.media.is_empty());
     }
 }
