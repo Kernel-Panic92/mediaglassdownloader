@@ -35,7 +35,9 @@ const X_WEB_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const X_WEB_BEARER: &str = "Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA";
 const GQL_URL: &str = "https://x.com/i/api/graphql";
-const X_HOME_URL: &str = "https://x.com/";
+const X_HOME_URL: &str = "https://x.com/home";
+const X_SEARCH_PAGE_URL: &str = "https://x.com/search?q=media&f=live";
+const X_BUNDLES_BASE_URL: &str = "https://abs.twimg.com/";
 const QUERY_ID_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 const MAX_X_BUNDLES_TO_SCAN: usize = 12;
 // Query IDs públicos usados por el cliente web de X (actualizados en twscrape).
@@ -43,7 +45,7 @@ const OP_USER_BY_SCREEN_NAME: &str = "AMIBMjtxEEATh4z8V9GtRg/UserByScreenName";
 const OP_USER_MEDIA: &str = "o3AFZstutfMe1EMu7T_Rqg/UserMedia";
 const OP_TWEET_RESULT_BY_REST_ID: &str = "7xflPyRi8vB7cW1f6X4z2A/TweetResultByRestId";
 const OP_TWEET_DETAIL: &str = "xd_EMdYvB9hfZsZz8v9r6g/TweetDetail";
-const OP_SEARCH_TIMELINE: &str = "MJlY4gP2b0K4QXKq7pQ8uQ/SearchTimeline";
+const OP_SEARCH_TIMELINE: &str = "sWZ1gDRWJeyq091NSuyu8A/SearchTimeline";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const X_COURTESY_DELAY_MS: u64 = 250;
@@ -898,28 +900,60 @@ impl XProvider {
         }
     }
 
-    async fn refresh_query_ids(&self) -> Option<HashMap<String, String>> {
-        let response = self
-            .client
-            .get(X_HOME_URL)
-            .header(USER_AGENT, X_WEB_USER_AGENT)
-            .header(
-                ACCEPT,
-                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            )
+    async fn fetch_x_page_html(&self, url: &str, session: &XSession) -> Result<String, String> {
+        let response = apply_x_session_page_headers(self.client.get(url), session)
             .send()
             .await
-            .ok()?;
+            .map_err(|error| {
+                redact_x_session_error(
+                    &format!("No se pudo cargar la página de X: {}", error.without_url()),
+                    session,
+                )
+            })?;
         if !response.status().is_success() {
+            return Err(format!(
+                "La página de X respondió HTTP {}.",
+                response.status().as_u16()
+            ));
+        }
+        response.text().await.map_err(|error| {
+            redact_x_session_error(
+                &format!("No se pudo leer la página de X: {}", error.without_url()),
+                session,
+            )
+        })
+    }
+
+    async fn refresh_query_ids(&self, session: &XSession) -> Option<HashMap<String, String>> {
+        let mut candidates: Vec<String> = Vec::new();
+        for page_url in [X_HOME_URL, X_SEARCH_PAGE_URL] {
+            let Ok(html) = self.fetch_x_page_html(page_url, session).await else {
+                continue;
+            };
+            for bundle_url in extract_x_main_bundle_urls(&html) {
+                if !candidates.contains(&bundle_url) {
+                    candidates.push(bundle_url);
+                }
+            }
+            for chunk_url in extract_x_search_chunk_urls(&html, X_BUNDLES_BASE_URL) {
+                if !candidates.contains(&chunk_url) {
+                    candidates.push(chunk_url);
+                }
+            }
+        }
+        if candidates.is_empty() {
             return None;
         }
-        let html = response.text().await.ok()?;
-        let bundles = extract_x_main_bundle_urls(&html);
-        if bundles.is_empty() {
-            return None;
-        }
+        candidates.sort_by_key(|url| x_bundle_priority(url));
         let mut discovered: HashMap<String, String> = HashMap::new();
-        for bundle_url in bundles.into_iter().take(MAX_X_BUNDLES_TO_SCAN) {
+        let mut scanned = 0usize;
+        let mut next_candidate = 0usize;
+        while next_candidate < candidates.len() && scanned < MAX_X_BUNDLES_TO_SCAN {
+            let candidate = candidates[next_candidate].clone();
+            next_candidate += 1;
+            let Some(bundle_url) = validate_x_bundle_url(&candidate) else {
+                continue;
+            };
             let Ok(response) = self
                 .client
                 .get(&bundle_url)
@@ -935,7 +969,18 @@ impl XProvider {
             let Ok(js) = response.text().await else {
                 continue;
             };
-            discovered.extend(extract_graphql_query_ids_from_js(&js));
+            scanned += 1;
+            let query_ids = extract_graphql_query_ids_from_js(&js);
+            let found_search_timeline = query_ids.contains_key("SearchTimeline");
+            discovered.extend(query_ids);
+            if found_search_timeline {
+                break;
+            }
+            for chunk_url in extract_x_search_chunk_urls(&js, &bundle_url) {
+                if !candidates.contains(&chunk_url) {
+                    candidates.insert(next_candidate, chunk_url);
+                }
+            }
         }
         if discovered.is_empty() {
             return None;
@@ -1151,6 +1196,7 @@ impl XProvider {
             query.push(("fieldToggles", toggles.to_string()));
         }
         let mut refreshed_query_ids = false;
+        let mut refresh_404_hint: Option<String> = None;
 
         loop {
             self.wait_api_turn().await;
@@ -1170,19 +1216,46 @@ impl XProvider {
             let status = response.status();
             if status == StatusCode::NOT_FOUND && !refreshed_query_ids {
                 refreshed_query_ids = true;
-                if let Some(query_ids) = self.refresh_query_ids().await {
-                    if let Some(query_id) = query_ids
+                let failed_operation = resolved_operation.clone();
+                let refreshed = self.refresh_query_ids(session).await;
+                let refreshed_id = refreshed.as_ref().and_then(|query_ids| {
+                    query_ids
                         .get(operation_name)
                         .map(|value| value.trim())
                         .filter(|value| !value.is_empty())
-                    {
-                        resolved_operation = format!("{query_id}/{operation_name}");
+                        .map(str::to_string)
+                });
+                if let Some(query_id) = refreshed_id {
+                    let candidate = format!("{query_id}/{operation_name}");
+                    if candidate != failed_operation {
+                        resolved_operation = candidate;
                         continue;
                     }
+                    refresh_404_hint = Some(format!(
+                        "El queryId refrescado de {operation_name} ({query_id}) coincide con el que devolvió 404; no se encontró uno nuevo en los bundles de X."
+                    ));
+                } else if refreshed.is_some() {
+                    refresh_404_hint = Some(format!(
+                        "No se encontró el queryId de {operation_name} en los bundles de X."
+                    ));
+                } else {
+                    refresh_404_hint = Some(format!(
+                        "No se pudo refrescar el queryId de {operation_name} desde los bundles de X."
+                    ));
                 }
             }
             if !status.is_success() {
-                return Err(x_http_error_message(status));
+                let mut message = x_http_error_message(status);
+                if status == StatusCode::NOT_FOUND {
+                    if let Some(hint) = refresh_404_hint.take() {
+                        message = format!("{message} {hint}");
+                    } else if refreshed_query_ids {
+                        message = format!(
+                            "{message} El queryId refrescado de {operation_name} también devolvió HTTP 404."
+                        );
+                    }
+                }
+                return Err(redact_x_session_error(&message, session));
             }
 
             let value: Value = response.json().await.map_err(|error| {
@@ -1305,7 +1378,10 @@ impl XProvider {
             "withBirdwatchNotes": false,
             "withVoice": true
         });
-        let field_toggles = json!({ "withArticlePlainText": false });
+        let field_toggles = json!({
+            "withArticlePlainText": false,
+            "withArticleRichContentState": false
+        });
         self.gql_get(
             OP_SEARCH_TIMELINE,
             variables,
@@ -1650,6 +1726,109 @@ fn extract_graphql_query_ids_from_js(js: &str) -> HashMap<String, String> {
     query_ids
 }
 
+/// Valida que una URL de bundle/chunk de X use HTTPS, el host exacto
+/// abs.twimg.com y una ruta de scripts JS del cliente web.
+fn validate_x_bundle_url(raw: &str) -> Option<String> {
+    let candidate = raw.trim().replace("&amp;", "&");
+    if !validate_extracted_https_url(&candidate) {
+        return None;
+    }
+    let parsed = Url::parse(&candidate).ok()?;
+    if parsed.scheme() != "https"
+        || parsed.port().is_some()
+        || parsed.host_str().map(str::to_ascii_lowercase).as_deref() != Some("abs.twimg.com")
+    {
+        return None;
+    }
+    let path = parsed.path();
+    if !path.ends_with(".js") {
+        return None;
+    }
+    if !(path.starts_with("/responsive-web/client-web/") || path.starts_with("/x-web/x-web/")) {
+        return None;
+    }
+    Some(candidate)
+}
+
+/// Prioriza chunks de búsqueda/timeline y luego el bundle principal.
+fn x_bundle_priority(url: &str) -> u8 {
+    let lower = Url::parse(url)
+        .map(|parsed| parsed.path().to_ascii_lowercase())
+        .unwrap_or_else(|_| url.to_ascii_lowercase());
+    if lower.contains("search") || lower.contains("timeline") {
+        0
+    } else if lower.contains("main") {
+        1
+    } else {
+        2
+    }
+}
+
+fn resolve_x_search_chunk_candidate(token: &str, base: &Url) -> Option<String> {
+    let raw = token.trim();
+    if raw.is_empty() || raw.starts_with("//") || raw.contains('\\') {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    let parsed = if lower.starts_with("https://") {
+        Url::parse(raw).ok()?
+    } else if lower.contains("://")
+        || lower.starts_with("data:")
+        || lower.starts_with("javascript:")
+        || lower.starts_with("file:")
+    {
+        return None;
+    } else {
+        base.join(raw).ok()?
+    };
+    let validated = validate_x_bundle_url(parsed.as_str())?;
+    let path_lower = parsed.path().to_ascii_lowercase();
+    let related = ["search", "timeline", "main", "api"]
+        .iter()
+        .any(|keyword| path_lower.contains(keyword));
+    if !related {
+        return None;
+    }
+    Some(validated)
+}
+
+/// Extrae URLs seguras de chunks JS relacionados con Search/Timeline/main/api
+/// desde HTML o desde el manifiesto de chunks de un bundle principal.
+fn extract_x_search_chunk_urls(source: &str, base_url: &str) -> Vec<String> {
+    let Ok(base) = Url::parse(base_url) else {
+        return Vec::new();
+    };
+    let normalized = source
+        .replace("\\/", "/")
+        .replace("\\u0026", "&")
+        .replace("&amp;", "&");
+    let mut urls: Vec<String> = Vec::new();
+    let Ok(quoted) = Regex::new(r#"["'`]([^"'`\s<>]{1,512}\.js(?:\?[^"'`\s<>]*)?)["'`]"#) else {
+        return urls;
+    };
+    for captures in quoted.captures_iter(&normalized) {
+        let Some(token) = captures.get(1) else {
+            continue;
+        };
+        if let Some(url) = resolve_x_search_chunk_candidate(token.as_str(), &base) {
+            if !urls.contains(&url) {
+                urls.push(url);
+            }
+        }
+    }
+    let Ok(absolute) = Regex::new(r#"https://[^\s"'`<>\\]+\.js(?:\?[^\s"'`<>\\]*)?"#) else {
+        return urls;
+    };
+    for matched in absolute.find_iter(&normalized) {
+        if let Some(url) = resolve_x_search_chunk_candidate(matched.as_str(), &base) {
+            if !urls.contains(&url) {
+                urls.push(url);
+            }
+        }
+    }
+    urls
+}
+
 fn apply_x_session_headers(request: RequestBuilder, session: &XSession) -> RequestBuilder {
     request
         .header(USER_AGENT, X_WEB_USER_AGENT)
@@ -1659,6 +1838,24 @@ fn apply_x_session_headers(request: RequestBuilder, session: &XSession) -> Reque
         .header("x-twitter-active-user", "yes")
         .header("x-twitter-client-language", "en")
         .header(ACCEPT, "application/json")
+        .header(
+            COOKIE,
+            format!("auth_token={}; ct0={}", session.auth_token, session.ct0),
+        )
+}
+
+fn apply_x_session_page_headers(request: RequestBuilder, session: &XSession) -> RequestBuilder {
+    request
+        .header(USER_AGENT, X_WEB_USER_AGENT)
+        .header(AUTHORIZATION, X_WEB_BEARER)
+        .header("x-csrf-token", session.ct0.as_str())
+        .header("x-twitter-auth-type", "OAuth2Session")
+        .header("x-twitter-active-user", "yes")
+        .header("x-twitter-client-language", "en")
+        .header(
+            ACCEPT,
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        )
         .header(
             COOKIE,
             format!("auth_token={}; ct0={}", session.auth_token, session.ct0),
@@ -1781,6 +1978,7 @@ fn base_gql_features() -> Value {
         "tweetypie_unmention_optimization_enabled": true,
         "verified_phone_label_enabled": false,
         "view_counts_everywhere_api_enabled": true,
+        "profile_label_improvements_pcf_label_in_post_enabled": false,
         "subscriptions_verification_info_verified_since_enabled": true,
         "responsive_web_grok_analyze_post_followups_enabled": false,
         "responsive_web_grok_image_annotation_enabled": false,
@@ -3246,6 +3444,45 @@ mod tests {
                 "https://abs.twimg.com/responsive-web/client-web/main.abc123.js".to_string(),
                 "https://abs.twimg.com/x-web/x-web/assets/app.789.js".to_string(),
                 "https://abs.twimg.com/responsive-web/client-web/vendor.def456.js".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_extracts_x_search_chunk_urls_from_webpack_manifest() {
+        let manifest = r#"
+            const __vite__mapDeps = [
+                "assets/SearchTimeline.abc123.js",
+                "./assets/Timeline.def456.js",
+                "assets/main.ghi789.js",
+                "assets/unrelated.jkl012.js",
+                "https://abs.twimg.com/responsive-web/client-web/SearchChunk.aaa.js",
+                "https://abs.twimg.com/x-web/x-web/assets/api-client.bbb.js",
+                "https://abs.twimg.com/x-web/x-web/assets/SearchBad.js?x=1&amp;y=2",
+                "https:\/\/abs.twimg.com\/x-web\/x-web\/assets\/SearchEscaped.ccc.js",
+                "https://evil.example/responsive-web/client-web/Search.js",
+                "http://abs.twimg.com/responsive-web/client-web/SearchTimeline.js",
+                "//abs.twimg.com/responsive-web/client-web/SearchTimeline.js",
+                "https://abs.twimg.com.evil.example/responsive-web/client-web/Search.js",
+                "https://127.0.0.1/responsive-web/client-web/Search.js",
+                "javascript:alert(1)//Search.js",
+                "https://abs.twimg.com/other/Search.js"
+            ];
+        "#;
+        let urls = extract_x_search_chunk_urls(
+            manifest,
+            "https://abs.twimg.com/x-web/x-web/entry-client-logged-out.js",
+        );
+        assert_eq!(
+            urls,
+            vec![
+                "https://abs.twimg.com/x-web/x-web/assets/SearchTimeline.abc123.js".to_string(),
+                "https://abs.twimg.com/x-web/x-web/assets/Timeline.def456.js".to_string(),
+                "https://abs.twimg.com/x-web/x-web/assets/main.ghi789.js".to_string(),
+                "https://abs.twimg.com/responsive-web/client-web/SearchChunk.aaa.js".to_string(),
+                "https://abs.twimg.com/x-web/x-web/assets/api-client.bbb.js".to_string(),
+                "https://abs.twimg.com/x-web/x-web/assets/SearchBad.js?x=1&y=2".to_string(),
+                "https://abs.twimg.com/x-web/x-web/assets/SearchEscaped.ccc.js".to_string(),
             ]
         );
     }
