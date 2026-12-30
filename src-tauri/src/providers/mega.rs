@@ -31,6 +31,7 @@ const MEGA_USER_AGENT: &str =
 const MEGA_TIMEOUT: Duration = Duration::from_secs(25);
 const MEGA_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MEGA_MAX_FOLDER_DEPTH: usize = 64;
+const MEGA_API_RETRY_DELAYS_MS: [u64; 3] = [300, 800, 1500];
 
 type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
 type Aes128Ctr = ctr::Ctr128BE<aes::Aes128>;
@@ -426,6 +427,10 @@ pub fn align_mega_resume_offset(offset: u64) -> u64 {
     offset & !15
 }
 
+fn mega_api_subcode(subcode: &str) -> String {
+    format!("{ERROR_CODE_MEGA_API}:{subcode}")
+}
+
 fn map_mega_error(code: i64) -> String {
     match code {
         -9 => ERROR_CODE_MEGA_NOT_FOUND.to_string(),
@@ -435,13 +440,32 @@ fn map_mega_error(code: i64) -> String {
     }
 }
 
+fn mega_response_error_code(value: &Value) -> Option<i64> {
+    if let Some(code) = value.as_i64() {
+        return Some(code);
+    }
+    if let Some(code) = value.get("e").and_then(Value::as_i64) {
+        return Some(code);
+    }
+    let first = value.as_array()?.first()?;
+    first
+        .as_i64()
+        .or_else(|| first.get("e").and_then(Value::as_i64))
+}
+
 fn parse_mega_api_response(value: Value) -> Result<Value, String> {
+    if let Some(code) = value.as_i64() {
+        return Err(map_mega_error(code));
+    }
+    if let Some(code) = value.get("e").and_then(Value::as_i64) {
+        return Err(map_mega_error(code));
+    }
     let items = value
         .as_array()
-        .ok_or_else(|| ERROR_CODE_MEGA_API.to_string())?;
+        .ok_or_else(|| mega_api_subcode("invalid_json"))?;
     let first = items
         .first()
-        .ok_or_else(|| ERROR_CODE_MEGA_API.to_string())?;
+        .ok_or_else(|| mega_api_subcode("empty_response"))?;
     if let Some(code) = first.as_i64() {
         return Err(map_mega_error(code));
     }
@@ -449,6 +473,27 @@ fn parse_mega_api_response(value: Value) -> Result<Value, String> {
         return Err(map_mega_error(code));
     }
     Ok(first.clone())
+}
+
+fn build_file_download_payload(id: &str) -> Value {
+    json!([{"a": "g", "g": 1, "ssl": 2, "p": id}])
+}
+
+fn build_folder_node_download_payload(handle: &str) -> Value {
+    json!([{"a": "g", "g": 1, "ssl": 2, "n": handle}])
+}
+
+fn extract_mega_download_url(response: &Value) -> Result<String, String> {
+    let raw = response
+        .get("g")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .ok_or_else(|| mega_api_subcode("missing_download_url"))?;
+    if !validate_extracted_https_url(raw) {
+        return Err(mega_api_subcode("non_https_download_url"));
+    }
+    Ok(raw.to_string())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -508,7 +553,7 @@ fn parse_mega_folder_value(
     let raw_nodes = response
         .get("f")
         .and_then(Value::as_array)
-        .ok_or_else(|| ERROR_CODE_MEGA_API.to_string())?;
+        .ok_or_else(|| mega_api_subcode("missing_nodes"))?;
 
     let mut node_values: HashMap<String, Value> = HashMap::new();
     for node in raw_nodes {
@@ -664,7 +709,7 @@ pub fn parse_mega_folder_response(
     folder_key: &str,
     root_id: &str,
 ) -> Result<MegaFolderContent, String> {
-    let value: Value = serde_json::from_str(json).map_err(|_| ERROR_CODE_MEGA_API.to_string())?;
+    let value: Value = serde_json::from_str(json).map_err(|_| mega_api_subcode("invalid_json"))?;
     parse_mega_folder_value(&value, folder_key, root_id, None)
 }
 
@@ -768,38 +813,64 @@ impl MegaProvider {
     }
 
     async fn api_call(&self, payload: Value, folder_id: Option<&str>) -> Result<Value, String> {
-        let sequence = MEGA_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let mut url = Url::parse(MEGA_API_BASE).map_err(|_| ERROR_CODE_MEGA_API.to_string())?;
-        {
-            let mut query = url.query_pairs_mut();
-            query.append_pair("id", &sequence.to_string());
-            if let Some(folder_id) = folder_id {
-                query.append_pair("n", folder_id);
+        let body = serde_json::to_string(&payload).map_err(|_| mega_api_subcode("invalid_json"))?;
+        let mut retry_index = 0usize;
+        loop {
+            let sequence = MEGA_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let mut url =
+                Url::parse(MEGA_API_BASE).map_err(|_| mega_api_subcode("invalid_json"))?;
+            {
+                let mut query = url.query_pairs_mut();
+                query.append_pair("id", &sequence.to_string());
+                if let Some(folder_id) = folder_id {
+                    query.append_pair("n", folder_id);
+                }
             }
+            let response = self
+                .client
+                .post(url)
+                .header(USER_AGENT, MEGA_USER_AGENT)
+                .header(CONTENT_TYPE, "application/json")
+                .header(ACCEPT, "application/json")
+                .body(body.clone())
+                .send()
+                .await
+                .map_err(|error| format!("{ERROR_CODE_MEGA_API}: {}", error.without_url()))?;
+            let status = response.status();
+            if status.as_u16() == 509 {
+                return Err(ERROR_CODE_MEGA_QUOTA.to_string());
+            }
+            if matches!(status.as_u16(), 503 | 429) {
+                if retry_index < MEGA_API_RETRY_DELAYS_MS.len() {
+                    tokio::time::sleep(Duration::from_millis(
+                        MEGA_API_RETRY_DELAYS_MS[retry_index],
+                    ))
+                    .await;
+                    retry_index += 1;
+                    continue;
+                }
+                return Err(format!("{ERROR_CODE_MEGA_API}:HTTP {}", status.as_u16()));
+            }
+            if !status.is_success() {
+                return Err(format!("{ERROR_CODE_MEGA_API}:HTTP {}", status.as_u16()));
+            }
+            let value: Value = response
+                .json()
+                .await
+                .map_err(|_| mega_api_subcode("invalid_json"))?;
+            if mega_response_error_code(&value) == Some(-3) {
+                if retry_index < MEGA_API_RETRY_DELAYS_MS.len() {
+                    tokio::time::sleep(Duration::from_millis(
+                        MEGA_API_RETRY_DELAYS_MS[retry_index],
+                    ))
+                    .await;
+                    retry_index += 1;
+                    continue;
+                }
+                return Err(map_mega_error(-3));
+            }
+            return parse_mega_api_response(value);
         }
-        let body = serde_json::to_string(&payload).map_err(|_| ERROR_CODE_MEGA_API.to_string())?;
-        let response = self
-            .client
-            .post(url)
-            .header(USER_AGENT, MEGA_USER_AGENT)
-            .header(CONTENT_TYPE, "application/json")
-            .header(ACCEPT, "application/json")
-            .body(body)
-            .send()
-            .await
-            .map_err(|error| format!("{ERROR_CODE_MEGA_API}: {}", error.without_url()))?;
-        let status = response.status();
-        if status.as_u16() == 509 {
-            return Err(ERROR_CODE_MEGA_QUOTA.to_string());
-        }
-        if !status.is_success() {
-            return Err(format!("{ERROR_CODE_MEGA_API}:HTTP {}", status.as_u16()));
-        }
-        let value: Value = response
-            .json()
-            .await
-            .map_err(|_| ERROR_CODE_MEGA_API.to_string())?;
-        parse_mega_api_response(value)
     }
 
     async fn resolve_file(
@@ -811,16 +882,8 @@ impl MegaProvider {
     ) -> Result<Vec<DownloadTask>, String> {
         let crypto = MegaCrypto::from_file_key(raw_key)
             .ok_or_else(|| ERROR_CODE_MEGA_KEY_REQUIRED.to_string())?;
-        let response = self
-            .api_call(json!([{"a": "g", "g": 1, "p": id}]), None)
-            .await?;
-        let download_url = response
-            .get("g")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|url| validate_extracted_https_url(url))
-            .ok_or_else(|| ERROR_CODE_MEGA_API.to_string())?
-            .to_string();
+        let response = self.api_call(build_file_download_payload(id), None).await?;
+        let download_url = extract_mega_download_url(&response)?;
         let total_bytes = response.get("s").and_then(Value::as_u64);
         let name = response
             .get("at")
@@ -878,15 +941,9 @@ impl MegaProvider {
         let mut tasks = Vec::with_capacity(total);
         for (index, file) in content.files.into_iter().enumerate() {
             let response = self
-                .api_call(json!([{"a": "g", "g": 1, "n": file.handle}]), Some(id))
+                .api_call(build_folder_node_download_payload(&file.handle), Some(id))
                 .await?;
-            let download_url = response
-                .get("g")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|url| validate_extracted_https_url(url))
-                .ok_or_else(|| ERROR_CODE_MEGA_API.to_string())?
-                .to_string();
+            let download_url = extract_mega_download_url(&response)?;
             let dest_path = safe_relative_dest(dest_dir, &file.relative_path);
             let total_bytes = file
                 .size
@@ -1356,5 +1413,74 @@ mod tests {
         assert_eq!(content.files[0].relative_path, "documento.txt");
         assert_eq!(content.files[0].size, Some(321));
         assert_eq!(content.files[0].key, file_crypto);
+    }
+
+    #[test]
+    fn test_mega_download_payloads_request_ssl_2() {
+        let file_payload = build_file_download_payload("abc12345");
+        assert_eq!(file_payload[0]["a"], "g");
+        assert_eq!(file_payload[0]["g"], 1);
+        assert_eq!(file_payload[0]["ssl"], 2);
+        assert_eq!(file_payload[0]["p"], "abc12345");
+
+        let node_payload = build_folder_node_download_payload("node12345");
+        assert_eq!(node_payload[0]["a"], "g");
+        assert_eq!(node_payload[0]["g"], 1);
+        assert_eq!(node_payload[0]["ssl"], 2);
+        assert_eq!(node_payload[0]["n"], "node12345");
+    }
+
+    #[test]
+    fn test_parses_top_level_integer_mega_api_errors() {
+        for (code, expected) in [
+            (-9, ERROR_CODE_MEGA_NOT_FOUND),
+            (-16, ERROR_CODE_MEGA_BLOCKED),
+            (-17, ERROR_CODE_MEGA_QUOTA),
+        ] {
+            assert_eq!(
+                parse_mega_api_response(Value::from(code)).unwrap_err(),
+                expected
+            );
+            assert_eq!(
+                parse_mega_api_response(json!([code])).unwrap_err(),
+                expected
+            );
+        }
+        let top_eagain = parse_mega_api_response(Value::from(-3)).unwrap_err();
+        assert!(top_eagain.contains(ERROR_CODE_MEGA_API));
+        assert!(top_eagain.contains("-3"));
+        let array_eagain = parse_mega_api_response(json!([-3])).unwrap_err();
+        assert!(array_eagain.contains(ERROR_CODE_MEGA_API));
+        assert!(array_eagain.contains("-3"));
+
+        assert_eq!(
+            parse_mega_api_response(json!([])).unwrap_err(),
+            "ERR_MEGA_API:empty_response"
+        );
+        assert_eq!(
+            parse_mega_api_response(json!({"unexpected": true})).unwrap_err(),
+            "ERR_MEGA_API:invalid_json"
+        );
+        assert_eq!(
+            extract_mega_download_url(&json!({})).unwrap_err(),
+            "ERR_MEGA_API:missing_download_url"
+        );
+        assert_eq!(
+            extract_mega_download_url(&json!({"g": "http://example.com/file"})).unwrap_err(),
+            "ERR_MEGA_API:non_https_download_url"
+        );
+        let valid_folder_key = encode_url(&[1u8; 16]);
+        assert_eq!(
+            parse_mega_folder_response("[{}]", &valid_folder_key, "fold1234").unwrap_err(),
+            "ERR_MEGA_API:missing_nodes"
+        );
+        assert_eq!(
+            parse_mega_folder_response("not-json", &valid_folder_key, "fold1234").unwrap_err(),
+            "ERR_MEGA_API:invalid_json"
+        );
+        assert_eq!(
+            parse_mega_folder_response("[]", &valid_folder_key, "fold1234").unwrap_err(),
+            "ERR_MEGA_API:empty_response"
+        );
     }
 }
