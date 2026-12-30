@@ -10,6 +10,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use regex::Regex;
 use reqwest::header::{ACCEPT, AUTHORIZATION, COOKIE, USER_AGENT};
 use reqwest::{Client, RequestBuilder, StatusCode};
 use serde::Deserialize;
@@ -34,6 +35,9 @@ const X_WEB_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const X_WEB_BEARER: &str = "Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA";
 const GQL_URL: &str = "https://x.com/i/api/graphql";
+const X_HOME_URL: &str = "https://x.com/";
+const QUERY_ID_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+const MAX_X_BUNDLES_TO_SCAN: usize = 12;
 // Query IDs públicos usados por el cliente web de X (actualizados en twscrape).
 const OP_USER_BY_SCREEN_NAME: &str = "AMIBMjtxEEATh4z8V9GtRg/UserByScreenName";
 const OP_USER_MEDIA: &str = "o3AFZstutfMe1EMu7T_Rqg/UserMedia";
@@ -853,10 +857,17 @@ fn build_tasks(
 /* ------------------------------ Proveedor --------------------------- */
 
 /// Proveedor de X / Twitter: posts públicos y perfiles con sesión.
+#[derive(Default)]
+struct QueryIdCache {
+    ids: HashMap<String, String>,
+    last_refresh: Option<Instant>,
+}
+
 pub struct XProvider {
     client: Client,
     api_gate: Mutex<Option<Instant>>,
     courtesy_delay: Duration,
+    query_ids: Mutex<QueryIdCache>,
 }
 
 impl XProvider {
@@ -871,7 +882,70 @@ impl XProvider {
             client,
             api_gate: Mutex::new(None),
             courtesy_delay: Duration::from_millis(X_PROFILE_COURTESY_DELAY_MS),
+            query_ids: Mutex::new(QueryIdCache::default()),
         }
+    }
+
+    async fn cached_query_id(&self, operation_name: &str) -> Option<String> {
+        let cache = self.query_ids.lock().await;
+        if cache
+            .last_refresh
+            .is_some_and(|refreshed_at| refreshed_at.elapsed() < QUERY_ID_CACHE_TTL)
+        {
+            cache.ids.get(operation_name).cloned()
+        } else {
+            None
+        }
+    }
+
+    async fn refresh_query_ids(&self) -> Option<HashMap<String, String>> {
+        let response = self
+            .client
+            .get(X_HOME_URL)
+            .header(USER_AGENT, X_WEB_USER_AGENT)
+            .header(
+                ACCEPT,
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            )
+            .send()
+            .await
+            .ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let html = response.text().await.ok()?;
+        let bundles = extract_x_main_bundle_urls(&html);
+        if bundles.is_empty() {
+            return None;
+        }
+        let mut discovered: HashMap<String, String> = HashMap::new();
+        for bundle_url in bundles.into_iter().take(MAX_X_BUNDLES_TO_SCAN) {
+            let Ok(response) = self
+                .client
+                .get(&bundle_url)
+                .header(USER_AGENT, X_WEB_USER_AGENT)
+                .send()
+                .await
+            else {
+                continue;
+            };
+            if !response.status().is_success() {
+                continue;
+            }
+            let Ok(js) = response.text().await else {
+                continue;
+            };
+            discovered.extend(extract_graphql_query_ids_from_js(&js));
+        }
+        if discovered.is_empty() {
+            return None;
+        }
+        let mut cache = self.query_ids.lock().await;
+        for (operation_name, query_id) in &discovered {
+            cache.ids.insert(operation_name.clone(), query_id.clone());
+        }
+        cache.last_refresh = Some(Instant::now());
+        Some(cache.ids.clone())
     }
 
     /// Serializa las consultas GraphQL de perfiles con ~1000 ms de cortesía.
@@ -1062,8 +1136,13 @@ impl XProvider {
         field_toggles: Option<Value>,
         session: &XSession,
     ) -> Result<Value, String> {
-        self.wait_api_turn().await;
-
+        let operation_name = operation.rsplit('/').next().unwrap_or(operation);
+        let mut resolved_operation = match self.cached_query_id(operation_name).await {
+            Some(query_id) if !query_id.trim().is_empty() => {
+                format!("{query_id}/{operation_name}")
+            }
+            _ => operation.to_string(),
+        };
         let mut query: Vec<(&str, String)> = vec![
             ("variables", variables.to_string()),
             ("features", features.to_string()),
@@ -1071,50 +1150,67 @@ impl XProvider {
         if let Some(toggles) = field_toggles {
             query.push(("fieldToggles", toggles.to_string()));
         }
+        let mut refreshed_query_ids = false;
 
-        let url = format!("{GQL_URL}/{operation}");
-        let request = apply_x_session_headers(self.client.get(&url).query(&query), session);
-        let response = request.send().await.map_err(|error| {
-            if error.is_timeout() {
-                "X tardó demasiado en responder (tiempo de espera de 20 s agotado).".to_string()
-            } else {
-                format!(
-                    "No se pudo conectar con X para consultar el perfil: {}",
-                    error.without_url()
-                )
+        loop {
+            self.wait_api_turn().await;
+            let url = format!("{GQL_URL}/{resolved_operation}");
+            let request = apply_x_session_headers(self.client.get(&url).query(&query), session);
+            let response = request.send().await.map_err(|error| {
+                if error.is_timeout() {
+                    "X tardó demasiado en responder (tiempo de espera de 20 s agotado).".to_string()
+                } else {
+                    format!(
+                        "No se pudo conectar con X para consultar el perfil: {}",
+                        error.without_url()
+                    )
+                }
+            })?;
+
+            let status = response.status();
+            if status == StatusCode::NOT_FOUND && !refreshed_query_ids {
+                refreshed_query_ids = true;
+                if let Some(query_ids) = self.refresh_query_ids().await {
+                    if let Some(query_id) = query_ids
+                        .get(operation_name)
+                        .map(|value| value.trim())
+                        .filter(|value| !value.is_empty())
+                    {
+                        resolved_operation = format!("{query_id}/{operation_name}");
+                        continue;
+                    }
+                }
             }
-        })?;
+            if !status.is_success() {
+                return Err(x_http_error_message(status));
+            }
 
-        let status = response.status();
-        if !status.is_success() {
-            return Err(x_http_error_message(status));
+            let value: Value = response.json().await.map_err(|error| {
+                if error.is_timeout() {
+                    "X tardó demasiado en responder al enviar los datos del perfil.".to_string()
+                } else {
+                    format!(
+                        "X devolvió una respuesta inválida al consultar el perfil: {}",
+                        error.without_url()
+                    )
+                }
+            })?;
+
+            if let Some(errors) = value.get("errors").and_then(Value::as_array) {
+                if !errors.is_empty() {
+                    let message = errors
+                        .iter()
+                        .filter_map(|error| error.get("message").and_then(Value::as_str))
+                        .find(|message| !message.trim().is_empty())
+                        .map(|message| truncate_chars(message.trim(), 160))
+                        .unwrap_or_else(|| "error desconocido".to_string());
+                    return Err(format!(
+                        "X devolvió un error al consultar el perfil: {message}"
+                    ));
+                }
+            }
+            return Ok(value);
         }
-
-        let value: Value = response.json().await.map_err(|error| {
-            if error.is_timeout() {
-                "X tardó demasiado en responder al enviar los datos del perfil.".to_string()
-            } else {
-                format!(
-                    "X devolvió una respuesta inválida al consultar el perfil: {}",
-                    error.without_url()
-                )
-            }
-        })?;
-
-        if let Some(errors) = value.get("errors").and_then(Value::as_array) {
-            if !errors.is_empty() {
-                let message = errors
-                    .iter()
-                    .filter_map(|error| error.get("message").and_then(Value::as_str))
-                    .find(|message| !message.trim().is_empty())
-                    .map(|message| truncate_chars(message.trim(), 160))
-                    .unwrap_or_else(|| "error desconocido".to_string());
-                return Err(format!(
-                    "X devolvió un error al consultar el perfil: {message}"
-                ));
-            }
-        }
-        Ok(value)
     }
 
     /// Resuelve @handle a su ID numérico estable usando UserByScreenName.
@@ -1324,12 +1420,13 @@ impl XProvider {
                         Ok(response) => response,
                         Err(error) => {
                             let redacted = redact_x_session_error(&error, session);
+                            let detail = redacted.trim().trim_end_matches('.');
                             if let Some(app) = app {
                                 emit_log(
                                     app,
                                     "warn",
                                     format!(
-                                        "AVISO: No se pudo continuar @{canonical_handle} con SearchTimeline: {redacted}. Se usarán los medios encontrados hasta ahora."
+                                        "No se pudo continuar @{canonical_handle} con SearchTimeline: {detail}. Se usarán los medios encontrados hasta ahora."
                                     ),
                                     None,
                                 );
@@ -1459,6 +1556,98 @@ fn x_http_error_message(status: StatusCode) -> String {
             other.as_u16()
         ),
     }
+}
+
+/// Extrae URLs de bundles JS principales de X alojados exclusivamente en abs.twimg.com.
+fn extract_x_main_bundle_urls(html: &str) -> Vec<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut urls: Vec<String> = Vec::new();
+    for attribute in ["src=", "href="] {
+        let mut cursor = 0usize;
+        while let Some(relative) = lower[cursor..].find(attribute) {
+            let attr_start = cursor + relative;
+            if attr_start > 0 {
+                let previous = lower.as_bytes()[attr_start - 1];
+                if previous.is_ascii_alphanumeric() || previous == b'-' || previous == b'_' {
+                    cursor = attr_start + attribute.len();
+                    continue;
+                }
+            }
+            let value_start = attr_start + attribute.len();
+            cursor = value_start;
+            let rest = html[value_start..].trim_start();
+            let Some(first) = rest.chars().next() else {
+                continue;
+            };
+            let raw_value = if first == '"' || first == '\'' {
+                let remainder = &rest[1..];
+                let Some(end) = remainder.find(first) else {
+                    continue;
+                };
+                &remainder[..end]
+            } else {
+                let end = rest
+                    .find(|ch: char| ch.is_whitespace() || ch == '>')
+                    .unwrap_or(rest.len());
+                &rest[..end]
+            };
+            let candidate = raw_value.trim().replace("&amp;", "&");
+            if !candidate.to_ascii_lowercase().starts_with("https://") {
+                continue;
+            }
+            if !validate_extracted_https_url(&candidate) {
+                continue;
+            }
+            let Ok(parsed) = Url::parse(&candidate) else {
+                continue;
+            };
+            if parsed.host_str().map(str::to_ascii_lowercase).as_deref() != Some("abs.twimg.com") {
+                continue;
+            }
+            let path = parsed.path();
+            if !(path.starts_with("/responsive-web/client-web/")
+                || path.starts_with("/x-web/x-web/"))
+            {
+                continue;
+            }
+            if !urls.contains(&candidate) {
+                urls.push(candidate);
+            }
+        }
+    }
+    urls
+}
+
+/// Extrae pares operationName -> queryId desde un bundle JS de X.
+fn extract_graphql_query_ids_from_js(js: &str) -> HashMap<String, String> {
+    let mut query_ids = HashMap::new();
+    let Ok(query_first) = Regex::new(
+        r#"queryId\s*:\s*["'`]([A-Za-z0-9_-]+)["'`]\s*,\s*operationName\s*:\s*["'`]([A-Za-z0-9_-]+)["'`]"#,
+    ) else {
+        return query_ids;
+    };
+    for captures in query_first.captures_iter(js) {
+        if let (Some(query_id), Some(operation_name)) = (captures.get(1), captures.get(2)) {
+            query_ids.insert(
+                operation_name.as_str().to_string(),
+                query_id.as_str().to_string(),
+            );
+        }
+    }
+    let Ok(operation_first) = Regex::new(
+        r#"operationName\s*:\s*["'`]([A-Za-z0-9_-]+)["'`]\s*,\s*queryId\s*:\s*["'`]([A-Za-z0-9_-]+)["'`]"#,
+    ) else {
+        return query_ids;
+    };
+    for captures in operation_first.captures_iter(js) {
+        if let (Some(operation_name), Some(query_id)) = (captures.get(1), captures.get(2)) {
+            query_ids.insert(
+                operation_name.as_str().to_string(),
+                query_id.as_str().to_string(),
+            );
+        }
+    }
+    query_ids
 }
 
 fn apply_x_session_headers(request: RequestBuilder, session: &XSession) -> RequestBuilder {
@@ -3034,5 +3223,61 @@ mod tests {
             .any(|task| task.url == "https://video.twimg.com/333/high.mp4"));
         assert!(!tasks.iter().any(|task| task.url.contains("insecure.mp4")));
         assert!(!tasks.iter().any(|task| task.url.contains("AAA")));
+    }
+
+    #[test]
+    fn test_extracts_x_main_bundle_urls_only_from_abs_twimg() {
+        let html = r#"
+            <script src="https://abs.twimg.com/responsive-web/client-web/main.abc123.js"></script>
+            <link rel="modulepreload" href="https://abs.twimg.com/responsive-web/client-web/vendor.def456.js">
+            <script src="https://abs.twimg.com/x-web/x-web/assets/app.789.js"></script>
+            <script src="https://abs.twimg.com/responsive-web/client-web/main.abc123.js"></script>
+            <script src="http://abs.twimg.com/responsive-web/client-web/insecure.js"></script>
+            <script src="https://evil.example/responsive-web/client-web/main.js"></script>
+            <script src="https://abs.twimg.com.evil.example/responsive-web/client-web/main.js"></script>
+            <script src="https://abs.twimg.com/other/main.js"></script>
+            <script src="https://127.0.0.1/responsive-web/client-web/main.js"></script>
+            <script src="//abs.twimg.com/responsive-web/client-web/main.js"></script>
+        "#;
+        let urls = extract_x_main_bundle_urls(html);
+        assert_eq!(
+            urls,
+            vec![
+                "https://abs.twimg.com/responsive-web/client-web/main.abc123.js".to_string(),
+                "https://abs.twimg.com/x-web/x-web/assets/app.789.js".to_string(),
+                "https://abs.twimg.com/responsive-web/client-web/vendor.def456.js".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_extracts_graphql_query_ids_from_js_bundle() {
+        let js = r#"
+            const search = {queryId:"qid-search",operationName:"SearchTimeline",metadata:{featureSwitches:[]}};
+            const media = {operationName:'UserMedia',queryId:'qid-media'};
+            const detail = { operationName: `TweetDetail` , queryId: `qid-detail` };
+            const tweet = {queryId: "qid-tweet", operationName: "TweetResultByRestId"};
+            const user = {operationName: "UserByScreenName", queryId: "qid-user"};
+            const unrelated = {queryId:"qid-orphan",other:"value"};
+        "#;
+        let ids = extract_graphql_query_ids_from_js(js);
+        assert_eq!(
+            ids.get("SearchTimeline").map(String::as_str),
+            Some("qid-search")
+        );
+        assert_eq!(ids.get("UserMedia").map(String::as_str), Some("qid-media"));
+        assert_eq!(
+            ids.get("TweetDetail").map(String::as_str),
+            Some("qid-detail")
+        );
+        assert_eq!(
+            ids.get("TweetResultByRestId").map(String::as_str),
+            Some("qid-tweet")
+        );
+        assert_eq!(
+            ids.get("UserByScreenName").map(String::as_str),
+            Some("qid-user")
+        );
+        assert_eq!(ids.len(), 5);
     }
 }
