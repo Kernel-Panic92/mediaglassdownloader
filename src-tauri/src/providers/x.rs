@@ -18,8 +18,6 @@ use tokio::sync::Mutex;
 use url::Url;
 use uuid::Uuid;
 
-use tauri::AppHandle;
-
 use crate::core::downloader::emit_log;
 use crate::models::{now_unix_secs, DownloadTask, TaskStatus, XSession};
 use crate::providers::hosters::validate_extracted_https_url;
@@ -41,11 +39,13 @@ const OP_USER_BY_SCREEN_NAME: &str = "AMIBMjtxEEATh4z8V9GtRg/UserByScreenName";
 const OP_USER_MEDIA: &str = "o3AFZstutfMe1EMu7T_Rqg/UserMedia";
 const OP_TWEET_RESULT_BY_REST_ID: &str = "7xflPyRi8vB7cW1f6X4z2A/TweetResultByRestId";
 const OP_TWEET_DETAIL: &str = "xd_EMdYvB9hfZsZz8v9r6g/TweetDetail";
+const OP_SEARCH_TIMELINE: &str = "MJlY4gP2b0K4QXKq7pQ8uQ/SearchTimeline";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const X_COURTESY_DELAY_MS: u64 = 250;
 const X_PROFILE_COURTESY_DELAY_MS: u64 = 1_000;
-const MAX_PROFILE_PAGES: usize = 50;
+const MAX_PROFILE_PAGES: usize = 250;
+const MAX_CONSECUTIVE_EMPTY_PAGES: usize = 3;
 
 /// Mensaje exacto cuando la publicación no tiene medios descargables.
 const EMPTY_MEDIA_ERROR: &str =
@@ -1196,84 +1196,210 @@ impl XProvider {
         .await
     }
 
-    /// Descarga la galería completa de medios de un perfil paginando UserMedia.
+    async fn fetch_search_timeline_page(
+        &self,
+        raw_query: &str,
+        session: &XSession,
+    ) -> Result<Value, String> {
+        let variables = json!({
+            "rawQuery": raw_query,
+            "count": 20,
+            "product": "Latest",
+            "querySource": "typed_query",
+            "withBirdwatchNotes": false,
+            "withVoice": true
+        });
+        let field_toggles = json!({ "withArticlePlainText": false });
+        self.gql_get(
+            OP_SEARCH_TIMELINE,
+            variables,
+            tweet_gql_features(),
+            Some(field_toggles),
+            session,
+        )
+        .await
+    }
+
+    /// Descarga la galería completa de medios de un perfil paginando UserMedia
+    /// y continúa con SearchTimeline por ventanas de max_id si es necesario.
     async fn resolve_profile(
         &self,
         handle: &str,
         media_only: bool,
         dest_dir: &Path,
         session: &XSession,
-        app: Option<&AppHandle>,
+        context: Option<&ResolveContext>,
     ) -> Result<Vec<DownloadTask>, String> {
+        let app = context.map(|context| &context.app);
         let (user_id, canonical_handle) = self.fetch_profile_user_id(handle, session).await?;
         let mut tasks = Vec::new();
         let mut cursor: Option<String> = None;
         let mut seen_cursors = HashSet::new();
         let mut seen_tweets = HashSet::new();
         let mut seen_media = HashSet::new();
+        let mut oldest_tweet_id: Option<u64> = None;
+        let mut consecutive_empty_pages = 0usize;
+        let mut total_pages = 0usize;
         let mut reached_page_limit = false;
 
-        for page_index in 0..MAX_PROFILE_PAGES {
-            let page_number = page_index + 1;
-            let media_before = tasks.len();
+        while total_pages < MAX_PROFILE_PAGES {
+            if context.is_some_and(ResolveContext::is_cancelled) {
+                return Err("Resolución cancelada.".to_string());
+            }
             let response = self
                 .fetch_user_media_page(&user_id, cursor.as_deref(), session)
                 .await?;
+            total_pages += 1;
             let (tweets, next_cursor) = parse_user_media_page(&response);
-
-            for tweet in tweets {
-                if !seen_tweets.insert(tweet.tweet_id) {
-                    continue;
-                }
-                let media: Vec<XMediaItem> = tweet
-                    .media
-                    .into_iter()
-                    .filter(|item| seen_media.insert(media_url(item).to_string()))
-                    .collect();
-                if media.is_empty() {
-                    continue;
-                }
-                tasks.extend(tasks_for_media(
-                    &canonical_handle,
-                    &tweet.text,
-                    tweet.tweet_id,
-                    media,
-                    dest_dir,
-                ));
+            for tweet in &tweets {
+                oldest_tweet_id = Some(
+                    oldest_tweet_id.map_or(tweet.tweet_id, |oldest| oldest.min(tweet.tweet_id)),
+                );
+            }
+            let added = ingest_profile_tweets(
+                &canonical_handle,
+                tweets,
+                dest_dir,
+                &mut seen_tweets,
+                &mut seen_media,
+                &mut tasks,
+            );
+            if added == 0 {
+                consecutive_empty_pages += 1;
+            } else {
+                consecutive_empty_pages = 0;
             }
 
+            if let Some(context) = context {
+                context.report_progress(
+                    Some(&format!(
+                        "X: @{canonical_handle} — página {total_pages} ({} medios)...",
+                        tasks.len()
+                    )),
+                    Some(tasks.len()),
+                );
+            }
             if let Some(app) = app {
                 emit_log(
                     app,
                     "info",
                     format!(
-                        "🔍 Resolviendo @{canonical_handle} — página {page_number} ({} medios encontrados)...",
+                        "🔍 Resolviendo @{canonical_handle} — página {total_pages} ({} medios encontrados)...",
                         tasks.len()
                     ),
                     None,
                 );
             }
 
-            // Página sin medios nuevos (duplicados, vacía o sin avances): cortar.
-            if tasks.len() == media_before {
+            if total_pages >= MAX_PROFILE_PAGES {
+                reached_page_limit = true;
                 break;
             }
+            let Some(next) = profile_page_next_cursor(
+                next_cursor.as_deref(),
+                &mut seen_cursors,
+                consecutive_empty_pages,
+            ) else {
+                break;
+            };
+            cursor = Some(next);
+        }
 
-            match next_cursor
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty())
-            {
-                Some(next) => {
-                    if !seen_cursors.insert(next.clone()) {
+        if !context.is_some_and(ResolveContext::is_cancelled) && total_pages < MAX_PROFILE_PAGES {
+            if let Some(oldest) = oldest_tweet_id.filter(|oldest| *oldest > 1) {
+                let mut search_oldest = oldest;
+                let mut search_empty_pages = 0usize;
+                let mut search_seen_cursors = HashSet::new();
+                while total_pages < MAX_PROFILE_PAGES {
+                    if context.is_some_and(ResolveContext::is_cancelled) {
+                        return Err("Resolución cancelada.".to_string());
+                    }
+                    if search_oldest <= 1 {
                         break;
                     }
-                    cursor = Some(next);
-                }
-                None => break,
-            }
+                    let raw_query =
+                        build_search_timeline_query(&canonical_handle, search_oldest - 1);
+                    let response = match self.fetch_search_timeline_page(&raw_query, session).await
+                    {
+                        Ok(response) => response,
+                        Err(error) => {
+                            let redacted = redact_x_session_error(&error, session);
+                            if let Some(app) = app {
+                                emit_log(
+                                    app,
+                                    "warn",
+                                    format!(
+                                        "AVISO: No se pudo continuar @{canonical_handle} con SearchTimeline: {redacted}. Se usarán los medios encontrados hasta ahora."
+                                    ),
+                                    None,
+                                );
+                            }
+                            break;
+                        }
+                    };
+                    total_pages += 1;
+                    let previous_oldest = search_oldest;
+                    let (tweets, next_cursor) = parse_search_timeline_page(&response);
+                    let mut page_min: Option<u64> = None;
+                    for tweet in &tweets {
+                        page_min = Some(
+                            page_min.map_or(tweet.tweet_id, |oldest| oldest.min(tweet.tweet_id)),
+                        );
+                    }
+                    let added = ingest_profile_tweets(
+                        &canonical_handle,
+                        tweets,
+                        dest_dir,
+                        &mut seen_tweets,
+                        &mut seen_media,
+                        &mut tasks,
+                    );
+                    let progressed = page_min.is_some_and(|min_id| min_id < previous_oldest);
+                    if let Some(min_id) = page_min {
+                        search_oldest = search_oldest.min(min_id);
+                    }
+                    let cursor_repeated = next_cursor
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .is_some_and(|value| !search_seen_cursors.insert(value.to_string()));
+                    if added > 0 || progressed {
+                        search_empty_pages = 0;
+                    } else {
+                        search_empty_pages += 1;
+                    }
 
-            if page_number == MAX_PROFILE_PAGES {
-                reached_page_limit = true;
+                    if let Some(context) = context {
+                        context.report_progress(
+                            Some(&format!(
+                                "X: @{canonical_handle} — SearchTimeline página {total_pages} ({} medios)...",
+                                tasks.len()
+                            )),
+                            Some(tasks.len()),
+                        );
+                    }
+                    if let Some(app) = app {
+                        emit_log(
+                            app,
+                            "info",
+                            format!(
+                                "🔍 Resolviendo @{canonical_handle} — SearchTimeline página {total_pages} ({} medios encontrados)...",
+                                tasks.len()
+                            ),
+                            None,
+                        );
+                    }
+
+                    if total_pages >= MAX_PROFILE_PAGES {
+                        reached_page_limit = true;
+                        break;
+                    }
+                    if search_empty_pages >= MAX_CONSECUTIVE_EMPTY_PAGES
+                        || (cursor_repeated && !progressed)
+                    {
+                        break;
+                    }
+                }
             }
         }
 
@@ -1389,7 +1515,7 @@ impl PlatformProvider for XProvider {
         x_session: Option<&XSession>,
         context: &ResolveContext,
     ) -> Result<Vec<DownloadTask>, String> {
-        self.resolve_tasks_internal(url, dest_dir, x_session, Some(&context.app))
+        self.resolve_tasks_internal(url, dest_dir, x_session, Some(context))
             .await
     }
 }
@@ -1400,7 +1526,7 @@ impl XProvider {
         url: &str,
         dest_dir: &str,
         x_session: Option<&XSession>,
-        app: Option<&AppHandle>,
+        context: Option<&ResolveContext>,
     ) -> Result<Vec<DownloadTask>, String> {
         let target = parse_x_url(url).ok_or_else(|| {
             "La URL no corresponde a una publicación o perfil de X/Twitter.".to_string()
@@ -1426,7 +1552,7 @@ impl XProvider {
                         "Selecciona una carpeta de destino antes de agregar descargas.".to_string(),
                     );
                 }
-                self.resolve_profile(&handle, media_only, Path::new(dest_dir), session, app)
+                self.resolve_profile(&handle, media_only, Path::new(dest_dir), session, context)
                     .await
             }
         }
@@ -1578,6 +1704,9 @@ fn select_best_gql_video(media: &Value) -> Option<String> {
             if !(content_type.eq_ignore_ascii_case("video/mp4") || url_has_mp4_extension(url)) {
                 return None;
             }
+            if !validate_extracted_https_url(url) {
+                return None;
+            }
             let bitrate = variant.get("bit_rate").and_then(Value::as_u64).unwrap_or(0);
             Some((bitrate, url.to_string()))
         })
@@ -1605,10 +1734,13 @@ fn extract_media_from_legacy(legacy: &Value) -> Vec<XMediaItem> {
                     .unwrap_or("")
                     .trim();
                 if !raw.is_empty() {
-                    media.push(XMediaItem::Photo {
-                        url: ensure_orig_photo_url(raw),
-                        format_hint: None,
-                    });
+                    let orig = ensure_orig_photo_url(raw);
+                    if validate_extracted_https_url(&orig) {
+                        media.push(XMediaItem::Photo {
+                            url: orig,
+                            format_hint: None,
+                        });
+                    }
                 }
             }
             "video" | "animated_gif" => {
@@ -1618,7 +1750,7 @@ fn extract_media_from_legacy(legacy: &Value) -> Vec<XMediaItem> {
                         .or_else(|| item.get("media_url"))
                         .and_then(Value::as_str)
                         .map(ensure_thumbnail_photo_url)
-                        .filter(|value| !value.is_empty());
+                        .filter(|value| validate_extracted_https_url(value));
                     media.push(XMediaItem::Video { url, thumbnail_url });
                 }
             }
@@ -1697,6 +1829,69 @@ fn parse_user_media_page(response: &Value) -> (Vec<ParsedMediaTweet>, Option<Str
     }
 
     (tweets, find_bottom_cursor(response))
+}
+
+/// Construye la consulta de continuación por SearchTimeline usando max_id.
+fn build_search_timeline_query(handle: &str, max_id: u64) -> String {
+    let clean_handle = handle.trim().trim_start_matches('@');
+    format!("from:{clean_handle} filter:media max_id:{max_id}")
+}
+
+/// Decide si la paginación de perfil debe continuar con el siguiente cursor.
+fn profile_page_next_cursor(
+    next_cursor: Option<&str>,
+    seen_cursors: &mut HashSet<String>,
+    consecutive_empty_pages: usize,
+) -> Option<String> {
+    if consecutive_empty_pages >= MAX_CONSECUTIVE_EMPTY_PAGES {
+        return None;
+    }
+    let next = next_cursor
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    if !seen_cursors.insert(next.to_string()) {
+        return None;
+    }
+    Some(next.to_string())
+}
+
+/// Extrae tweets con medios y cursor de una respuesta de SearchTimeline.
+fn parse_search_timeline_page(response: &Value) -> (Vec<ParsedMediaTweet>, Option<String>) {
+    parse_user_media_page(response)
+}
+
+/// Agrega tareas de tweets ya parseados deduplicando tweets y URLs de medios.
+fn ingest_profile_tweets(
+    canonical_handle: &str,
+    tweets: Vec<ParsedMediaTweet>,
+    dest_dir: &Path,
+    seen_tweets: &mut HashSet<u64>,
+    seen_media: &mut HashSet<String>,
+    tasks: &mut Vec<DownloadTask>,
+) -> usize {
+    let before = tasks.len();
+    for tweet in tweets {
+        if !seen_tweets.insert(tweet.tweet_id) {
+            continue;
+        }
+        let media: Vec<XMediaItem> = tweet
+            .media
+            .into_iter()
+            .filter(|item| validate_extracted_https_url(media_url(item)))
+            .filter(|item| seen_media.insert(media_url(item).to_string()))
+            .collect();
+        if media.is_empty() {
+            continue;
+        }
+        tasks.extend(tasks_for_media(
+            canonical_handle,
+            &tweet.text,
+            tweet.tweet_id,
+            media,
+            dest_dir,
+        ));
+    }
+    tasks.len().saturating_sub(before)
 }
 
 /// Features GraphQL para publicaciones individuales (TweetResultByRestId / TweetDetail).
@@ -2341,7 +2536,8 @@ mod tests {
     #[test]
     fn x_profile_limits_and_http_errors_are_clear() {
         assert_eq!(REQUEST_TIMEOUT, Duration::from_secs(20));
-        assert_eq!(MAX_PROFILE_PAGES, 50);
+        assert_eq!(MAX_PROFILE_PAGES, 250);
+        assert_eq!(MAX_CONSECUTIVE_EMPTY_PAGES, 3);
 
         let unauthorized = x_http_error_message(StatusCode::UNAUTHORIZED);
         assert!(unauthorized.contains("401"));
@@ -2631,5 +2827,212 @@ mod tests {
 
         let invalid_vx = parse_vxtwitter_response("{}").unwrap();
         assert!(invalid_vx.media.is_empty());
+    }
+
+    #[test]
+    fn test_x_profile_tolerates_consecutive_empty_pages_while_cursor_advances() {
+        let mut seen = HashSet::new();
+        assert_eq!(
+            profile_page_next_cursor(Some("cursor-page-1"), &mut seen, 1),
+            Some("cursor-page-1".to_string())
+        );
+        assert_eq!(
+            profile_page_next_cursor(Some("cursor-page-2"), &mut seen, 2),
+            Some("cursor-page-2".to_string())
+        );
+        assert_eq!(
+            profile_page_next_cursor(Some("cursor-page-3"), &mut seen, 3),
+            None,
+            "3 páginas consecutivas vacías deben detener la paginación"
+        );
+
+        let mut repeated = HashSet::new();
+        assert_eq!(
+            profile_page_next_cursor(Some("cursor-dup"), &mut repeated, 0),
+            Some("cursor-dup".to_string())
+        );
+        assert_eq!(
+            profile_page_next_cursor(Some("cursor-dup"), &mut repeated, 0),
+            None,
+            "un cursor repetido debe detener la paginación"
+        );
+        assert_eq!(profile_page_next_cursor(None, &mut repeated, 0), None);
+        assert_eq!(profile_page_next_cursor(Some("  "), &mut repeated, 0), None);
+    }
+
+    #[test]
+    fn test_x_builds_search_timeline_continuation_query_with_max_id() {
+        assert_eq!(
+            build_search_timeline_query("monhannoero", 123456),
+            "from:monhannoero filter:media max_id:123456"
+        );
+        assert_eq!(
+            build_search_timeline_query("@monhannoero", 99),
+            "from:monhannoero filter:media max_id:99"
+        );
+    }
+
+    #[test]
+    fn test_x_parses_search_timeline_media_and_deduplicates_tweet_ids() {
+        let response = json!({
+            "data": {
+                "search_by_raw_query": {
+                    "search_timeline": {
+                        "timeline": {
+                            "instructions": [
+                                {
+                                    "entries": [
+                                        {
+                                            "content": {
+                                                "itemContent": {
+                                                    "tweet_results": {
+                                                        "result": {
+                                                            "__typename": "Tweet",
+                                                            "rest_id": "111",
+                                                            "legacy": {
+                                                                "id_str": "111",
+                                                                "full_text": "ya capturado",
+                                                                "extended_entities": {
+                                                                    "media": [
+                                                                        {
+                                                                            "type": "photo",
+                                                                            "media_url_https": "https://pbs.twimg.com/media/AAA?format=jpg&name=large"
+                                                                        }
+                                                                    ]
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        {
+                                            "content": {
+                                                "itemContent": {
+                                                    "tweet_results": {
+                                                        "result": {
+                                                            "__typename": "Tweet",
+                                                            "rest_id": "222",
+                                                            "legacy": {
+                                                                "id_str": "222",
+                                                                "full_text": "foto nueva",
+                                                                "extended_entities": {
+                                                                    "media": [
+                                                                        {
+                                                                            "type": "photo",
+                                                                            "media_url_https": "https://pbs.twimg.com/media/BBB?format=png&name=small"
+                                                                        }
+                                                                    ]
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        {
+                                            "content": {
+                                                "itemContent": {
+                                                    "tweet_results": {
+                                                        "result": {
+                                                            "__typename": "TweetWithVisibilityResults",
+                                                            "tweet": {
+                                                                "rest_id": "333",
+                                                                "legacy": {
+                                                                    "id_str": "333",
+                                                                    "full_text": "video nuevo",
+                                                                    "extended_entities": {
+                                                                        "media": [
+                                                                            {
+                                                                                "type": "video",
+                                                                                "media_url_https": "https://pbs.twimg.com/thumb.jpg",
+                                                                                "video_info": {
+                                                                                    "variants": [
+                                                                                        {
+                                                                                            "content_type": "video/mp4",
+                                                                                            "bit_rate": 832000,
+                                                                                            "url": "https://video.twimg.com/333/low.mp4"
+                                                                                        },
+                                                                                        {
+                                                                                            "content_type": "video/mp4",
+                                                                                            "bit_rate": 2176000,
+                                                                                            "url": "https://video.twimg.com/333/high.mp4"
+                                                                                        },
+                                                                                        {
+                                                                                            "content_type": "video/mp4",
+                                                                                            "bit_rate": 9999999,
+                                                                                            "url": "http://video.twimg.com/333/insecure.mp4"
+                                                                                        }
+                                                                                    ]
+                                                                                }
+                                                                            }
+                                                                        ]
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        {
+                                            "content": {
+                                                "itemContent": {
+                                                    "tweet_results": {
+                                                        "result": {
+                                                            "__typename": "Tweet",
+                                                            "rest_id": "444",
+                                                            "legacy": {
+                                                                "id_str": "444",
+                                                                "full_text": "misma URL que 111",
+                                                                "extended_entities": {
+                                                                    "media": [
+                                                                        {
+                                                                            "type": "photo",
+                                                                            "media_url_https": "https://pbs.twimg.com/media/AAA?format=jpg&name=orig"
+                                                                        }
+                                                                    ]
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    ]
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        let (tweets, cursor) = parse_search_timeline_page(&response);
+        assert_eq!(cursor, None);
+        assert_eq!(tweets.len(), 4);
+
+        let mut seen_tweets = HashSet::new();
+        let mut seen_media = HashSet::new();
+        let mut tasks = Vec::new();
+        seen_tweets.insert(111);
+        seen_media.insert("https://pbs.twimg.com/media/AAA?format=jpg&name=orig".to_string());
+        let added = ingest_profile_tweets(
+            "monhannoero",
+            tweets,
+            Path::new("C:/Descargas"),
+            &mut seen_tweets,
+            &mut seen_media,
+            &mut tasks,
+        );
+        assert_eq!(added, 2);
+        assert_eq!(tasks.len(), 2);
+        assert!(tasks
+            .iter()
+            .any(|task| task.url.ends_with("BBB?format=png&name=orig")));
+        assert!(tasks
+            .iter()
+            .any(|task| task.url == "https://video.twimg.com/333/high.mp4"));
+        assert!(!tasks.iter().any(|task| task.url.contains("insecure.mp4")));
+        assert!(!tasks.iter().any(|task| task.url.contains("AAA")));
     }
 }
