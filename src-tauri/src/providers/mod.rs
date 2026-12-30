@@ -17,7 +17,8 @@ use crate::providers::direct::{
     build_direct_tasks, parse_direct_url, probe_direct_download, DirectHttpProvider,
 };
 use crate::providers::hosters::{
-    DropboxProvider, GDriveProvider, GofileProvider, MediaFireProvider, PixeldrainProvider,
+    BunkrProvider, BuzzheavierProvider, DropboxProvider, GDriveProvider, GofileProvider,
+    KrakenfilesProvider, MediaFireProvider, PixeldrainProvider, QiwiProvider,
 };
 use crate::providers::pixiv::PixivProvider;
 use crate::providers::x::XProvider;
@@ -39,6 +40,10 @@ pub fn platform_folder_name(provider: &str) -> Option<&'static str> {
         "gofile" => Some("Gofile"),
         "google drive" | "googledrive" | "gdrive" => Some("Google Drive"),
         "dropbox" => Some("Dropbox"),
+        "buzzheavier" => Some("Buzzheavier"),
+        "bunkr" => Some("Bunkr"),
+        "krakenfiles" => Some("Krakenfiles"),
+        "qiwi" => Some("Qiwi"),
         "directo" | "direct" => Some("Directo"),
         other => crate::providers::ytdlp::canonical_platform(other),
     }
@@ -247,6 +252,10 @@ impl ProviderRegistry {
         registry.register(Box::new(GofileProvider::new()));
         registry.register(Box::new(GDriveProvider::new()));
         registry.register(Box::new(DropboxProvider::new()));
+        registry.register(Box::new(BuzzheavierProvider::new()));
+        registry.register(Box::new(BunkrProvider::new()));
+        registry.register(Box::new(KrakenfilesProvider::new()));
+        registry.register(Box::new(QiwiProvider::new()));
         // Los archivos directos tienen prioridad sobre el respaldo genérico de yt-dlp.
         registry.register(Box::new(DirectHttpProvider::new()));
         // yt-dlp reconoce sitios conocidos y, como respaldo, cualquier URL HTTP(S).
