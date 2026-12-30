@@ -44,6 +44,13 @@ const BUNKR_DOMAINS: &[&str] = &[
 ];
 const BUZZHEAVIER_DOMAINS: &[&str] = &["buzzheavier.com", "bzzhr.co"];
 const FUCKINGFAST_DOMAINS: &[&str] = &["fuckingfast.co", "fuckingfast.net"];
+const FUCKINGFAST_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36";
+const FUCKINGFAST_ACCEPT: &str =
+    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8";
+const FUCKINGFAST_CLOUDFLARE_403_ERROR: &str =
+    "FuckingFast bloqueó la solicitud con protección anti-bot (Cloudflare HTTP 403).";
+const FUCKINGFAST_RETRY_DELAYS_MS: [u64; 2] = [400, 1000];
 const RESOLVE_CANCELLED_MESSAGE: &str = "Resolución cancelada.";
 
 fn hoster_client() -> Client {
@@ -51,6 +58,7 @@ fn hoster_client() -> Client {
         .connect_timeout(HOSTER_CONNECT_TIMEOUT)
         .timeout(HOSTER_TIMEOUT)
         .redirect(reqwest::redirect::Policy::limited(10))
+        .cookie_store(true)
         .https_only(true)
         .build()
         .unwrap_or_else(|_| Client::new())
@@ -2152,6 +2160,38 @@ fn strip_fuckingfast_title_suffix(title: &str) -> String {
     }
 }
 
+fn fuckingfast_request_headers(_page_url: &str) -> HashMap<String, String> {
+    HashMap::from([
+        ("User-Agent".to_string(), FUCKINGFAST_USER_AGENT.to_string()),
+        ("Accept".to_string(), FUCKINGFAST_ACCEPT.to_string()),
+        ("Accept-Language".to_string(), "en-US,en;q=0.9".to_string()),
+        ("Referer".to_string(), "https://fuckingfast.co/".to_string()),
+        ("Upgrade-Insecure-Requests".to_string(), "1".to_string()),
+        ("Sec-Fetch-Dest".to_string(), "document".to_string()),
+        ("Sec-Fetch-Mode".to_string(), "navigate".to_string()),
+        ("Sec-Fetch-Site".to_string(), "none".to_string()),
+        ("Sec-Fetch-User".to_string(), "?1".to_string()),
+    ])
+}
+
+fn is_fuckingfast_cloudflare_challenge(
+    status: u16,
+    cf_mitigated: Option<&str>,
+    body: &str,
+) -> bool {
+    if status != 403 {
+        return false;
+    }
+    if cf_mitigated.is_some_and(|value| value.to_ascii_lowercase().contains("challenge")) {
+        return true;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("just a moment")
+        || lower.contains("cf-chl")
+        || lower.contains("challenge-platform")
+        || lower.contains("cloudflare")
+}
+
 pub struct FuckingFastProvider {
     client: Client,
 }
@@ -2160,6 +2200,53 @@ impl FuckingFastProvider {
     pub fn new() -> Self {
         Self {
             client: hoster_client(),
+        }
+    }
+
+    async fn fetch_page(&self, page_url: &str) -> Result<String, String> {
+        let headers = fuckingfast_request_headers(page_url);
+        let mut retry_index = 0usize;
+        loop {
+            let mut request = self.client.get(page_url);
+            for (key, value) in &headers {
+                request = request.header(key.as_str(), value.as_str());
+            }
+            let response = request.send().await.map_err(|error| {
+                format!(
+                    "No se pudo conectar con FuckingFast: {}",
+                    error.without_url()
+                )
+            })?;
+            let status = response.status();
+            if matches!(status.as_u16(), 429 | 503)
+                && retry_index < FUCKINGFAST_RETRY_DELAYS_MS.len()
+            {
+                tokio::time::sleep(Duration::from_millis(
+                    FUCKINGFAST_RETRY_DELAYS_MS[retry_index],
+                ))
+                .await;
+                retry_index += 1;
+                continue;
+            }
+            let cf_mitigated = response
+                .headers()
+                .get("cf-mitigated")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            let body = response.text().await.map_err(|error| {
+                format!(
+                    "No se pudo leer la página de FuckingFast: {}",
+                    error.without_url()
+                )
+            })?;
+            if is_fuckingfast_cloudflare_challenge(status.as_u16(), cf_mitigated.as_deref(), &body)
+            {
+                return Err(FUCKINGFAST_CLOUDFLARE_403_ERROR.to_string());
+            }
+            if !status.is_success() {
+                return Err(format!("FuckingFast respondió HTTP {}.", status.as_u16()));
+            }
+            return Ok(body);
         }
     }
 }
@@ -2197,28 +2284,7 @@ impl PlatformProvider for FuckingFastProvider {
         let html = if target.is_direct_dl {
             None
         } else {
-            let response = self
-                .client
-                .get(&target.page_url)
-                .header(USER_AGENT, HOSTER_USER_AGENT)
-                .send()
-                .await
-                .map_err(|error| {
-                    format!(
-                        "No se pudo conectar con FuckingFast: {}",
-                        error.without_url()
-                    )
-                })?;
-            let status = response.status();
-            if !status.is_success() {
-                return Err(format!("FuckingFast respondió HTTP {}.", status.as_u16()));
-            }
-            Some(response.text().await.map_err(|error| {
-                format!(
-                    "No se pudo leer la página de FuckingFast: {}",
-                    error.without_url()
-                )
-            })?)
+            Some(self.fetch_page(&target.page_url).await?)
         };
         let direct_url = if target.is_direct_dl {
             target.page_url.clone()
@@ -2248,13 +2314,15 @@ impl PlatformProvider for FuckingFastProvider {
             title_name.unwrap_or_else(|| filename_from_url(&direct_url, &fallback))
         };
         let title = stem_of(&file_name);
+        let mut task_headers = fuckingfast_request_headers(&target.page_url);
+        task_headers.insert("Referer".to_string(), target.page_url.clone());
         Ok(vec![build_host_task(
             "FuckingFast",
             direct_url,
             title.clone(),
             file_name,
             Path::new(dest_dir),
-            with_user_agent(&[("Referer", target.page_url.as_str())]),
+            task_headers,
             format!("fuckingfast-{}", target.id),
             title,
             1,
@@ -3569,5 +3637,81 @@ mod tests {
                 "debería rechazar: {blocked}"
             );
         }
+    }
+
+    #[test]
+    fn test_fuckingfast_headers_include_browser_navigation_set() {
+        let headers = fuckingfast_request_headers("https://fuckingfast.co/abc12345");
+        assert_eq!(
+            headers.get("User-Agent").map(String::as_str),
+            Some(FUCKINGFAST_USER_AGENT)
+        );
+        assert!(headers["User-Agent"].contains("Chrome/"));
+        assert_eq!(
+            headers.get("Accept").map(String::as_str),
+            Some(FUCKINGFAST_ACCEPT)
+        );
+        assert_eq!(
+            headers.get("Accept-Language").map(String::as_str),
+            Some("en-US,en;q=0.9")
+        );
+        assert_eq!(
+            headers.get("Referer").map(String::as_str),
+            Some("https://fuckingfast.co/")
+        );
+        assert_eq!(
+            headers.get("Upgrade-Insecure-Requests").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            headers.get("Sec-Fetch-Dest").map(String::as_str),
+            Some("document")
+        );
+        assert_eq!(
+            headers.get("Sec-Fetch-Mode").map(String::as_str),
+            Some("navigate")
+        );
+        assert_eq!(
+            headers.get("Sec-Fetch-Site").map(String::as_str),
+            Some("none")
+        );
+        assert_eq!(
+            headers.get("Sec-Fetch-User").map(String::as_str),
+            Some("?1")
+        );
+    }
+
+    #[test]
+    fn test_detects_cloudflare_challenge_on_fuckingfast_403() {
+        assert!(is_fuckingfast_cloudflare_challenge(
+            403,
+            Some("challenge"),
+            ""
+        ));
+        assert!(is_fuckingfast_cloudflare_challenge(
+            403,
+            None,
+            "<html><title>Just a moment...</title></html>"
+        ));
+        assert!(is_fuckingfast_cloudflare_challenge(
+            403,
+            None,
+            "<script src=\"/cdn-cgi/challenge-platform/scripts/jsd/main.js\"></script>"
+        ));
+        assert!(!is_fuckingfast_cloudflare_challenge(
+            403,
+            None,
+            "<html><body>Forbidden</body></html>"
+        ));
+        assert!(!is_fuckingfast_cloudflare_challenge(
+            200,
+            Some("challenge"),
+            "ok"
+        ));
+        assert!(!is_fuckingfast_cloudflare_challenge(
+            404,
+            None,
+            "Just a moment..."
+        ));
     }
 }
