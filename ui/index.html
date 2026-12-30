@@ -1020,6 +1020,9 @@ https://www.gnu.org/licenses/gpl-3.0.html</pre>
           <span class="status-dot" aria-hidden="true"></span>
           <span id="status-engine-label" data-i18n="common.engineActive">Motor activo</span>
         </div>
+        <button id="update-pill-btn" class="update-pill glass" type="button" hidden data-i18n-aria="updater.pillAria" aria-label="Instalar actualización">
+          <span id="update-pill-text" class="update-pill-text"></span>
+        </button>
         <span class="status-sep" aria-hidden="true"></span>
         <div class="status-group">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
@@ -1111,6 +1114,78 @@ https://www.gnu.org/licenses/gpl-3.0.html</pre>
         </div>
         <div class="update-progress-track" role="progressbar" data-i18n-aria="updater.progressAria" aria-label="Progreso de la actualización" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
           <div class="update-progress-fill" data-update-fill></div>
+        </div>
+      </div>
+    </div>
+
+
+    <div id="update-modal" class="modal-backdrop update-modal-backdrop" hidden>
+      <div id="update-modal-dialog" class="modal-dialog update-modal-dialog glass" role="dialog" aria-modal="true" aria-labelledby="update-modal-title" aria-describedby="update-modal-subtitle" tabindex="-1">
+        <div class="update-modal-head">
+          <div class="update-modal-identity">
+            <div class="update-modal-logo" aria-hidden="true">
+              <svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" focusable="false">
+                <rect x="6" y="8" width="36" height="32" rx="10" />
+                <path d="M24 15v13" />
+                <path d="m18 23 6 6 6-6" />
+                <path d="M15 34h18" />
+              </svg>
+            </div>
+            <div class="update-modal-heading">
+              <h2 id="update-modal-title" class="update-modal-title"></h2>
+              <p id="update-modal-subtitle" class="update-modal-subtitle"></p>
+            </div>
+          </div>
+          <button id="update-modal-close" class="modal-close update-modal-close" type="button" data-i18n-aria="updater.modalCloseAria" aria-label="Cerrar aviso de actualización">×</button>
+        </div>
+        <div class="update-version-compare" aria-label="Comparador de versiones">
+          <div class="update-version-block">
+            <span class="update-version-label" data-i18n="updater.currentVersionLabel">Versión actual</span>
+            <strong id="update-current-version" class="update-version-value"></strong>
+          </div>
+          <span class="update-version-arrow" aria-hidden="true">→</span>
+          <div class="update-version-block is-new">
+            <span class="update-version-label" data-i18n="updater.newVersionLabel">Nueva versión</span>
+            <strong id="update-new-version" class="update-version-value"></strong>
+          </div>
+        </div>
+        <div class="update-trust-badges">
+          <span id="update-size-chip" class="update-chip update-chip-size" hidden></span>
+          <span class="update-chip update-chip-verified">
+            <span aria-hidden="true">🛡️</span>
+            <span data-i18n="updater.verifiedBadge">Firma verificada</span>
+          </span>
+          <span class="update-chip update-chip-github">
+            <span aria-hidden="true">🌐</span>
+            <span data-i18n="updater.githubBadge">De GitHub</span>
+          </span>
+        </div>
+        <div class="update-notes-section">
+          <h3 class="update-notes-title" data-i18n="updater.notesTitle">Novedades de la versión</h3>
+          <div id="update-notes-container" class="update-notes-container"></div>
+        </div>
+        <div id="update-modal-progress" class="update-modal-progress" data-update-progress hidden>
+          <div class="update-progress-head">
+            <span class="update-progress-status" data-update-status>Descargando…</span>
+            <span class="update-progress-percent" data-update-percent>0%</span>
+          </div>
+          <div class="update-progress-track" role="progressbar" data-i18n-aria="updater.progressAria" aria-label="Progreso de la actualización" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <div class="update-progress-fill" data-update-fill></div>
+          </div>
+        </div>
+        <p id="update-modal-error" class="update-modal-error" role="alert" hidden></p>
+        <div class="update-modal-foot">
+          <button id="update-modal-github" class="btn btn-ghost update-github-link" type="button">
+            <span aria-hidden="true">↗</span>
+            <span data-i18n="updater.viewOnGithub">Ver en GitHub</span>
+          </button>
+          <div class="update-modal-actions">
+            <button id="update-modal-later" class="btn btn-glass" type="button" data-i18n="updater.later">Más tarde</button>
+            <button id="update-modal-install" class="btn btn-primary" type="button">
+              <span aria-hidden="true">🚀</span>
+              <span data-i18n="updater.restartAndUpdate">Reiniciar y actualizar</span>
+            </button>
+          </div>
         </div>
       </div>
     </div>
