@@ -583,6 +583,8 @@ pub fn build_direct_tasks(
         post_process: None,
         youtube_quality: None,
         youtube_cookies_browser: None,
+        mega_key: None,
+        mega_iv: None,
         priority: crate::models::TaskPriority::Normal,
         queue_order: 0,
     }])

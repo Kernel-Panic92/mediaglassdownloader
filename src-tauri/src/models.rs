@@ -197,6 +197,12 @@ pub struct DownloadTask {
     /// Navegador del que yt-dlp tomará cookies (edge, chrome, firefox, brave).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub youtube_cookies_browser: Option<String>,
+    /// Clave AES-128 (base64url) para descifrado MEGA en streaming.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mega_key: Option<String>,
+    /// Nonce de 64 bits (base64url) para AES-128-CTR de MEGA.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mega_iv: Option<String>,
     /// Prioridad de la tarea en la cola (High > Normal > Low).
     #[serde(default)]
     pub priority: TaskPriority,

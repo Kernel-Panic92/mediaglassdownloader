@@ -722,6 +722,11 @@
     "unsupportedUrl": "This site or shared folder isn't supported yet. Check that the link is public or try a direct file link.",
     "drmUnsupported": "This service uses DRM and isn't supported. MediaGlass only downloads from open DRM-free platforms.",
     "audioHttpsRequired": "Audio Mode requires a valid HTTPS link.",
+    "megaKeyRequired": "This MEGA link is missing a valid decryption key. Copy the full URL including the #<key> fragment.",
+    "megaNotFound": "The MEGA file or folder does not exist or is no longer available.",
+    "megaBlocked": "MEGA temporarily blocked this resource due to abuse or too many requests.",
+    "megaQuota": "MEGA transfer quota exceeded (bandwidth limit). Please try again later.",
+    "megaApi": "MEGA returned an error while resolving the link. Please try again later.",
     "searchQueryRequired": "Type a valid search term.",
     "searchSourceInvalid": "Invalid search source. Use YouTube or SoundCloud.",
     "searchFailed": "Could not complete the search. Please try again."

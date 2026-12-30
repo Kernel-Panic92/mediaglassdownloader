@@ -40,6 +40,10 @@ use crate::models::{
     LogEvent, MetricsUpdatedEvent, PostProcess, QueueUpdatedEvent, TaskProgressEvent, UgoiraFrame,
     EVENT_LOG, EVENT_METRICS_UPDATED, EVENT_QUEUE_UPDATED, EVENT_TASK_PROGRESS,
 };
+use crate::providers::mega::{
+    align_mega_resume_offset, MegaCrypto, MegaCtrStream, ERROR_CODE_MEGA_KEY_REQUIRED,
+    ERROR_CODE_MEGA_QUOTA,
+};
 use crate::providers::ytdlp::{
     ensure_yt_dlp, friendly_ytdlp_error, is_browser_cookie_error, is_ytdlp_platform,
     parse_yt_dlp_progress_line, yt_dlp_audio_download_args, yt_dlp_download_args,
@@ -487,7 +491,22 @@ fn should_use_multipart(connections: u8, total_bytes: Option<u64>, min_size_byte
     total > 0 && total >= min_size_bytes
 }
 
+fn task_mega_crypto(task: &DownloadTask) -> Result<Option<MegaCrypto>, DownloadError> {
+    match (task.mega_key.as_deref(), task.mega_iv.as_deref()) {
+        (None, None) => Ok(None),
+        (Some(key), Some(iv)) => MegaCrypto::from_stored(key, iv)
+            .map(Some)
+            .ok_or_else(|| DownloadError::fatal(ERROR_CODE_MEGA_KEY_REQUIRED.to_string())),
+        _ => Err(DownloadError::fatal(
+            ERROR_CODE_MEGA_KEY_REQUIRED.to_string(),
+        )),
+    }
+}
+
 fn task_supports_multipart(task: &DownloadTask) -> bool {
+    if task.mega_key.is_some() || task.mega_iv.is_some() {
+        return false;
+    }
     if is_ytdlp_platform(&task.provider) {
         return false;
     }
@@ -2318,6 +2337,7 @@ async fn download_direct_file(
     let final_path = PathBuf::from(&task.dest_path);
     let part_path = part_path_for(&final_path);
     let meta_path = part_meta_path_for(&final_path);
+    let mega_crypto = task_mega_crypto(task)?;
     let mut base_headers = build_headers(task)?;
     if !base_headers.contains_key(ACCEPT_ENCODING) {
         // Evita compresión transparente para que Range y los bytes coincidan.
@@ -2365,7 +2385,7 @@ async fn download_direct_file(
         cleanup_multipart_files(&part_path, &meta_path);
     }
 
-    let existing = match fs::metadata(&part_path).await {
+    let mut existing = match fs::metadata(&part_path).await {
         Ok(metadata) if metadata.is_file() => metadata.len(),
         Ok(_) => {
             return Err(DownloadError::fatal(format!(
@@ -2381,6 +2401,29 @@ async fn download_direct_file(
             )));
         }
     };
+
+    if mega_crypto.is_some() {
+        let aligned = align_mega_resume_offset(existing);
+        if aligned != existing {
+            let file = OpenOptions::new()
+                .write(true)
+                .open(&part_path)
+                .await
+                .map_err(|error| {
+                    DownloadError::fatal(format!(
+                        "No se pudo alinear '{}' al bloque AES: {error}",
+                        part_path.display()
+                    ))
+                })?;
+            file.set_len(aligned).await.map_err(|error| {
+                DownloadError::fatal(format!(
+                    "No se pudo truncar '{}' al bloque AES: {error}",
+                    part_path.display()
+                ))
+            })?;
+            existing = aligned;
+        }
+    }
 
     let mut headers = base_headers;
     if existing > 0 {
@@ -2478,6 +2521,9 @@ async fn download_direct_file(
             ));
         }
         other => {
+            if other.as_u16() == 509 {
+                return Err(DownloadError::fatal(ERROR_CODE_MEGA_QUOTA.to_string()));
+            }
             let message = format!(
                 "El servidor respondió HTTP {}{}.",
                 other.as_u16(),
@@ -2515,6 +2561,21 @@ async fn download_direct_file(
             part_path.display()
         ))
     })?;
+
+    let mut mega_stream = match mega_crypto.as_ref() {
+        Some(crypto) => {
+            if offset % 16 != 0 {
+                return Err(DownloadError::fatal(
+                    "El offset de reanudación de MEGA no está alineado a 16 bytes.".to_string(),
+                ));
+            }
+            let mut stream = MegaCtrStream::new(&crypto.key, &crypto.nonce)
+                .ok_or_else(|| DownloadError::fatal(ERROR_CODE_MEGA_KEY_REQUIRED.to_string()))?;
+            stream.seek_byte_offset(offset);
+            Some(stream)
+        }
+        None => None,
+    };
 
     let mut downloaded = offset;
     if let Some(updated) = update_progress_opt(queue, &task.id, downloaded, total).await {
@@ -2572,7 +2633,14 @@ async fn download_direct_file(
                         if chunk.is_empty() {
                             continue;
                         }
-                        if let Err(error) = file.write_all(&chunk).await {
+                        let write_result = if let Some(stream) = mega_stream.as_mut() {
+                            let mut decrypted = chunk.to_vec();
+                            stream.apply_keystream(&mut decrypted);
+                            file.write_all(&decrypted).await
+                        } else {
+                            file.write_all(&chunk).await
+                        };
+                        if let Err(error) = write_result {
                             let _ = file.flush().await;
                             update_progress_opt(queue, &task.id, downloaded, total).await;
                             return Err(DownloadError::fatal(format!(
@@ -2689,6 +2757,14 @@ async fn download_direct_file(
     }
 
     if let Some(expected) = total {
+        if mega_crypto.is_some() && downloaded > expected {
+            let _ = file.flush().await;
+            drop(file);
+            let _ = fs::remove_file(&part_path).await;
+            return Err(DownloadError::fatal(format!(
+                "El tamaño descifrado de MEGA excede el esperado ({downloaded} > {expected})."
+            )));
+        }
         if downloaded < expected {
             let _ = file.flush().await;
             if let Some(updated) = update_progress_opt(queue, &task.id, downloaded, total).await {
@@ -3503,6 +3579,8 @@ mod tests {
             youtube_quality: None,
 
             youtube_cookies_browser: None,
+            mega_key: None,
+            mega_iv: None,
             priority: crate::models::TaskPriority::Normal,
             queue_order: 0,
         }
@@ -4165,6 +4243,8 @@ mod tests {
             embed_thumbnail: true,
             youtube_quality: None,
             youtube_cookies_browser: None,
+            mega_key: None,
+            mega_iv: None,
             priority: TaskPriority::Normal,
             queue_order: 1,
         }

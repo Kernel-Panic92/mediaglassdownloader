@@ -495,6 +495,8 @@ fn build_tasks_for_illust(illust: &Illust, dest_dir: &Path) -> Vec<DownloadTask>
                 youtube_quality: None,
 
                 youtube_cookies_browser: None,
+                mega_key: None,
+                mega_iv: None,
                 priority: crate::models::TaskPriority::Normal,
                 queue_order: 0,
             }
@@ -561,6 +563,8 @@ fn build_ugoira_task(
         youtube_quality: None,
 
         youtube_cookies_browser: None,
+        mega_key: None,
+        mega_iv: None,
         priority: crate::models::TaskPriority::Normal,
         queue_order: 0,
     }

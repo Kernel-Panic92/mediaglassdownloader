@@ -10513,6 +10513,21 @@
     if (message.includes("ERR_AUDIO_HTTPS_REQUIRED")) {
       return t("errors.audioHttpsRequired");
     }
+    if (message.includes("ERR_MEGA_KEY_REQUIRED")) {
+      return t("errors.megaKeyRequired");
+    }
+    if (message.includes("ERR_MEGA_NOT_FOUND")) {
+      return t("errors.megaNotFound");
+    }
+    if (message.includes("ERR_MEGA_BLOCKED")) {
+      return t("errors.megaBlocked");
+    }
+    if (message.includes("ERR_MEGA_QUOTA")) {
+      return t("errors.megaQuota");
+    }
+    if (message.includes("ERR_MEGA_API")) {
+      return t("errors.megaApi");
+    }
     if (message === "ERR_UNSUPPORTED_URL" || message.includes("ERR_UNSUPPORTED_URL")) {
       return t("errors.unsupportedUrl");
     }
