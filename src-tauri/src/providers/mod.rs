@@ -330,7 +330,7 @@ impl ProviderRegistry {
         context: Option<&ResolveContext>,
     ) -> Result<Vec<DownloadTask>, String> {
         if let Some(provider) = self.dedicated_provider_for(url) {
-            return match context {
+            let result = match context {
                 Some(context) => {
                     provider
                         .resolve_tasks_with_context(url, dest_dir, auth_token, x_session, context)
@@ -342,6 +342,38 @@ impl ProviderRegistry {
                         .await
                 }
             };
+            if result.is_err()
+                && provider.name() == "X"
+                && matches!(
+                    crate::providers::x::parse_x_url(url),
+                    Some(crate::providers::x::XTarget::Status(_))
+                )
+            {
+                if let Some(ytdlp) = self.ytdlp_provider() {
+                    if ytdlp.can_handle(url) {
+                        let fallback_result = match context {
+                            Some(context) => {
+                                ytdlp
+                                    .resolve_tasks_with_context(
+                                        url, dest_dir, auth_token, x_session, context,
+                                    )
+                                    .await
+                            }
+                            None => {
+                                ytdlp
+                                    .resolve_tasks_with_session(
+                                        url, dest_dir, auth_token, x_session,
+                                    )
+                                    .await
+                            }
+                        };
+                        if fallback_result.is_ok() {
+                            return fallback_result;
+                        }
+                    }
+                }
+            }
+            return result;
         }
 
         if ytdlp::is_known_ytdlp_media_url(url) {
