@@ -28,19 +28,29 @@ use url::Url;
 
 use crate::core::clipboard::{is_supported_clipboard_link, ClipboardUrlDeduper};
 use crate::core::downloader::{emit_log, run_download_worker, set_notifications_enabled};
+use crate::core::extractor::{
+    archive_set_key, detect_archive_set, detect_archive_set_in_queue, extract_archive_set,
+    ExtractOptions, ExtractionDeduper, ExtractionResult,
+};
+use crate::core::library::{
+    media_info_for_path, resolve_library_file, scan_download_dir_with_meta, LibraryItem,
+    LibraryMetaStore,
+};
 use crate::core::linkgrabber::{LinkGrabberManager, LinkGrabberStore, LinkPackage};
-use crate::core::queue::{ConfigStore, QueueControl, QueueManager, QueueStore};
+use crate::core::queue::{ConfigStore, QueueControl, QueueManager, QueueSelection, QueueStore};
 use crate::core::resolve_progress::{emit_resolve_progress, ResolvePhase, ResolveTargetView};
 use crate::core::secrets::default_secret_store;
 use crate::core::task_delta::{queue_queue_snapshot, queue_task_delta};
-use crate::core::thumbnails::ThumbnailCache;
+use crate::core::thumbnails::{
+    validate_local_image_path, validate_local_image_task, ThumbnailCache,
+};
 use crate::models::{
     default_audio_format, default_audio_quality, normalize_update_channel, normalize_window_size,
     now_unix_secs, validate_audio_format, validate_audio_quality, validate_update_channel,
-    AppConfig, ClipboardAutoEnqueueEvent, ClipboardUrlEvent, DownloadTask, PlayableMediaInfo,
-    PostProcess, SearchResultItem, TaskStatus, WindowVisibilityEvent, XSession,
-    EVENT_CLIPBOARD_URL_DETECTED, EVENT_CONFIG_UPDATED, EVENT_QUEUE_CONTROL_UPDATED,
-    EVENT_WINDOW_VISIBILITY_CHANGED,
+    AppConfig, ClipboardAutoEnqueueEvent, ClipboardUrlEvent, DownloadTask, ExtractionProgressEvent,
+    ExtractionStatus, PlayableMediaInfo, PostProcess, SearchResultItem, TaskPriority, TaskStatus,
+    WindowVisibilityEvent, XSession, EVENT_CLIPBOARD_URL_DETECTED, EVENT_CONFIG_UPDATED,
+    EVENT_EXTRACTION_PROGRESS, EVENT_QUEUE_CONTROL_UPDATED, EVENT_WINDOW_VISIBILITY_CHANGED,
 };
 use crate::providers::pixiv::{
     build_login_url, exchange_code_for_refresh_token, extract_auth_code, generate_pkce_pair,
@@ -211,6 +221,7 @@ struct AppState {
     registry: ProviderRegistry,
     control_tx: watch::Sender<QueueControl>,
     concurrency_tx: watch::Sender<u8>,
+    max_connections_tx: watch::Sender<u8>,
     speed_limit_kbps: Arc<AtomicU64>,
     minimize_to_tray: AtomicBool,
     clipboard_enabled: AtomicBool,
@@ -221,6 +232,7 @@ struct AppState {
     window_save_pending: AtomicBool,
     window_save_scheduled: AtomicBool,
     tray_menu_items: StdMutex<Option<TrayMenuItems>>,
+    extraction_deduper: Arc<ExtractionDeduper>,
     search_cancel: StdMutex<Option<oneshot::Sender<()>>>,
     resolve_cancel: Arc<StdMutex<HashMap<String, Arc<AtomicBool>>>>,
 }
@@ -238,12 +250,52 @@ const TRAY_PAUSE_ID: &str = "tray-pause-resume";
 const TRAY_CLIPBOARD_ID: &str = "tray-clipboard";
 const TRAY_QUIT_ID: &str = "tray-quit";
 
+const MAX_CONCURRENT_DOWNLOADS_LIMIT: u8 = 8;
+const MAX_CONNECTIONS_PER_DOWNLOAD_LIMIT: u8 = 16;
+const MAX_SPEED_LIMIT_KBPS: u64 = 1_048_576;
+
 fn normalize_max_concurrent(value: u8) -> u8 {
-    value.clamp(1, 4)
+    value.clamp(1, MAX_CONCURRENT_DOWNLOADS_LIMIT)
+}
+
+fn normalize_max_connections(value: u8) -> u8 {
+    value.clamp(1, MAX_CONNECTIONS_PER_DOWNLOAD_LIMIT)
 }
 
 fn normalize_speed_limit(value: Option<u64>) -> Option<u64> {
-    value.filter(|limit| *limit > 0)
+    value
+        .filter(|limit| *limit > 0)
+        .map(|limit| limit.min(MAX_SPEED_LIMIT_KBPS))
+}
+
+fn validate_max_concurrent(value: u8) -> Result<u8, String> {
+    if (1..=MAX_CONCURRENT_DOWNLOADS_LIMIT).contains(&value) {
+        Ok(value)
+    } else {
+        Err(format!(
+            "Descargas simultáneas fuera de rango: debe estar entre 1 y {MAX_CONCURRENT_DOWNLOADS_LIMIT}."
+        ))
+    }
+}
+
+fn validate_max_connections(value: u8) -> Result<u8, String> {
+    if (1..=MAX_CONNECTIONS_PER_DOWNLOAD_LIMIT).contains(&value) {
+        Ok(value)
+    } else {
+        Err(format!(
+            "Conexiones por descarga fuera de rango: debe estar entre 1 y {MAX_CONNECTIONS_PER_DOWNLOAD_LIMIT}."
+        ))
+    }
+}
+
+fn validate_speed_limit_kbps(value: u64) -> Result<u64, String> {
+    if value <= MAX_SPEED_LIMIT_KBPS {
+        Ok(value)
+    } else {
+        Err(format!(
+            "Límite de velocidad fuera de rango: debe estar entre 0 y {MAX_SPEED_LIMIT_KBPS} KB/s."
+        ))
+    }
 }
 
 fn normalize_default_youtube_quality(value: &str) -> String {
@@ -389,8 +441,23 @@ fn refresh_tray_language(app: &AppHandle, language_setting: &str) {
     }
 }
 
+fn normalize_max_extract_size_gb(value: u16) -> u16 {
+    value.clamp(1, 256)
+}
+
+fn validate_max_extract_size_gb(value: u16) -> Result<u16, String> {
+    if (1..=256).contains(&value) {
+        Ok(value)
+    } else {
+        Err("Tamaño máximo de extracción fuera de rango: debe estar entre 1 y 256 GB.".to_string())
+    }
+}
+
 fn normalize_loaded_config(config: &mut AppConfig) {
     config.max_concurrent_downloads = normalize_max_concurrent(config.max_concurrent_downloads);
+    config.max_connections_per_download =
+        normalize_max_connections(config.max_connections_per_download);
+    config.max_extract_size_gb = normalize_max_extract_size_gb(config.max_extract_size_gb);
     config.speed_limit_kbps = normalize_speed_limit(config.speed_limit_kbps);
     config.language =
         normalize_language_setting(&config.language).unwrap_or_else(|| "auto".to_string());
@@ -413,6 +480,11 @@ fn sync_runtime_preferences(app: &AppHandle, state: &AppState, config: &AppConfi
     state
         .concurrency_tx
         .send_replace(normalize_max_concurrent(config.max_concurrent_downloads));
+    state
+        .max_connections_tx
+        .send_replace(normalize_max_connections(
+            config.max_connections_per_download,
+        ));
     state
         .speed_limit_kbps
         .store(config.speed_limit_kbps.unwrap_or(0), Ordering::Relaxed);
@@ -443,8 +515,27 @@ fn show_native_notification(app: &AppHandle, title: &str, body: &str) {
     }
 }
 
+fn archive_passwords_count(state: &AppState) -> usize {
+    state
+        .config_store
+        .archive_passwords()
+        .map(|passwords| passwords.len())
+        .unwrap_or(0)
+}
+
+fn public_config_for_state(state: &AppState, config: &AppConfig) -> PublicConfig {
+    PublicConfig::from_config(config, archive_passwords_count(state))
+}
+
 fn emit_config_updated(app: &AppHandle, config: &AppConfig) {
-    let _ = app.emit(EVENT_CONFIG_UPDATED, PublicConfig::from_config(config));
+    let count = app
+        .try_state::<AppState>()
+        .map(|state| archive_passwords_count(&state))
+        .unwrap_or(0);
+    let _ = app.emit(
+        EVENT_CONFIG_UPDATED,
+        PublicConfig::from_config(config, count),
+    );
 }
 
 fn emit_control_event(app: &AppHandle, control: QueueControl) {
@@ -743,9 +834,11 @@ fn parse_semver_parts(value: &str) -> Option<SemverParts> {
         None => (without_build, None),
     };
     let core = parse_semver(core_text)?;
-    let prerelease = prerelease_text
-        .map(|text| text.split('.').map(str::to_string).collect())
-        .unwrap_or_default();
+    let prerelease = match prerelease_text {
+        Some(text) if !text.is_empty() => text.split('.').map(str::to_string).collect(),
+        Some(_) => return None,
+        None => Vec::new(),
+    };
     Some(SemverParts { core, prerelease })
 }
 
@@ -1099,10 +1192,27 @@ fn setup_system_tray(
             }
             TRAY_CLIPBOARD_ID => toggle_clipboard_from_tray(app),
             TRAY_QUIT_ID => {
-                let state = app.state::<AppState>();
-                state.exit_requested.store(true, Ordering::Relaxed);
-                emit_log(app, "info", "MediaGlass cerrado desde la bandeja.", None);
-                exit_application_cleanly(app);
+                let app = app.clone();
+                {
+                    let state = app.state::<AppState>();
+                    state.exit_requested.store(true, Ordering::Relaxed);
+                }
+                emit_log(&app, "info", "MediaGlass cerrado desde la bandeja.", None);
+                tauri::async_runtime::spawn(async move {
+                    let queue = {
+                        let state = app.state::<AppState>();
+                        Arc::clone(&state.queue)
+                    };
+                    if let Err(error) = queue.flush().await {
+                        emit_log(
+                            &app,
+                            "warn",
+                            format!("No se pudo compactar la cola antes de salir: {error}"),
+                            None,
+                        );
+                    }
+                    exit_application_cleanly(&app);
+                });
             }
             _ => {}
         })
@@ -1449,7 +1559,13 @@ struct PublicConfig {
     has_pixiv_token: bool,
     has_x_session: bool,
     max_concurrent_downloads: u8,
+    max_connections_per_download: u8,
     speed_limit_kbps: Option<u64>,
+    auto_extract: bool,
+    delete_after_extract: bool,
+    create_extract_subfolder: bool,
+    max_extract_size_gb: u16,
+    archive_passwords_count: usize,
     organize_by_platform: bool,
     minimize_to_tray: bool,
     clipboard_monitor: bool,
@@ -1471,13 +1587,21 @@ struct PublicConfig {
 }
 
 impl PublicConfig {
-    fn from_config(config: &AppConfig) -> Self {
+    fn from_config(config: &AppConfig, archive_passwords_count: usize) -> Self {
         Self {
             download_dir: config.download_dir.clone(),
             has_pixiv_token: config.pixiv_token_for().is_some(),
             has_x_session: config.x_session().is_some(),
             max_concurrent_downloads: normalize_max_concurrent(config.max_concurrent_downloads),
+            max_connections_per_download: normalize_max_connections(
+                config.max_connections_per_download,
+            ),
             speed_limit_kbps: normalize_speed_limit(config.speed_limit_kbps),
+            auto_extract: config.auto_extract,
+            delete_after_extract: config.delete_after_extract,
+            create_extract_subfolder: config.create_extract_subfolder,
+            max_extract_size_gb: normalize_max_extract_size_gb(config.max_extract_size_gb),
+            archive_passwords_count,
             organize_by_platform: config.organize_by_platform,
             minimize_to_tray: config.minimize_to_tray,
             clipboard_monitor: config.clipboard_monitor,
@@ -1582,7 +1706,7 @@ fn load_queue_or_recover(queue_path: &Path) -> Result<QueueManager, String> {
 async fn get_initial_state(state: State<'_, AppState>) -> Result<InitialState, String> {
     let public_config = {
         let config = state.config.lock().await;
-        PublicConfig::from_config(&config)
+        public_config_for_state(&state, &config)
     };
     let tasks = state.queue.snapshot().await;
     let link_packages = state.linkgrabber.snapshot().await;
@@ -1604,6 +1728,7 @@ async fn save_config(
     refresh_token: Option<String>,
     clear_refresh_token: Option<bool>,
     max_concurrent_downloads: Option<u8>,
+    max_connections_per_download: Option<u8>,
     speed_limit_kbps: Option<u64>,
     organize_by_platform: Option<bool>,
     minimize_to_tray: Option<bool>,
@@ -1618,6 +1743,10 @@ async fn save_config(
     embed_metadata: Option<bool>,
     embed_thumbnail: Option<bool>,
     start_with_windows: Option<bool>,
+    auto_extract: Option<bool>,
+    delete_after_extract: Option<bool>,
+    create_extract_subfolder: Option<bool>,
+    max_extract_size_gb: Option<u16>,
 ) -> Result<PublicConfig, String> {
     let dir = download_dir.trim();
     if dir.is_empty() {
@@ -1650,10 +1779,26 @@ async fn save_config(
     }
 
     if let Some(value) = max_concurrent_downloads {
-        updated.max_concurrent_downloads = normalize_max_concurrent(value);
+        updated.max_concurrent_downloads = validate_max_concurrent(value)?;
+    }
+    if let Some(value) = max_connections_per_download {
+        updated.max_connections_per_download = validate_max_connections(value)?;
+    }
+    if let Some(value) = auto_extract {
+        updated.auto_extract = value;
+    }
+    if let Some(value) = delete_after_extract {
+        updated.delete_after_extract = value;
+    }
+    if let Some(value) = create_extract_subfolder {
+        updated.create_extract_subfolder = value;
+    }
+    if let Some(value) = max_extract_size_gb {
+        updated.max_extract_size_gb = validate_max_extract_size_gb(value)?;
     }
     if let Some(value) = speed_limit_kbps {
-        updated.speed_limit_kbps = normalize_speed_limit(Some(value));
+        validate_speed_limit_kbps(value)?;
+        updated.speed_limit_kbps = (value > 0).then_some(value);
     }
     if let Some(value) = organize_by_platform {
         updated.organize_by_platform = value;
@@ -1707,7 +1852,7 @@ async fn save_config(
         safe_error
     })?;
     *config = updated.clone();
-    let public_config = PublicConfig::from_config(&config);
+    let public_config = public_config_for_state(&state, &config);
     drop(config);
     sync_runtime_preferences(&app, &state, &updated);
     emit_config_updated(&app, &updated);
@@ -2550,6 +2695,64 @@ async fn enqueue_urls(
     })
 }
 
+/// Por encima de este número de tareas modificadas se envía un parche compacto
+/// en lugar de tareas completas para no saturar el IPC.
+const QUEUE_DELTA_PATCH_THRESHOLD: usize = 200;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct QueueTaskPatch {
+    id: String,
+    priority: TaskPriority,
+    queue_order: u64,
+    status: TaskStatus,
+    error: Option<String>,
+}
+
+/// Respuesta liviana de una mutación de cola: solo tareas modificadas o parches
+/// compactos, nunca la cola completa.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct QueueDeltaResponse {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    updated_tasks: Vec<DownloadTask>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    patches: Vec<QueueTaskPatch>,
+    changed_count: usize,
+    total_count: usize,
+}
+
+impl QueueDeltaResponse {
+    fn from_changed(changed: Vec<DownloadTask>, total_count: usize) -> Self {
+        let changed_count = changed.len();
+        if changed_count > QUEUE_DELTA_PATCH_THRESHOLD {
+            let patches = changed
+                .into_iter()
+                .map(|task| QueueTaskPatch {
+                    id: task.id,
+                    priority: task.priority,
+                    queue_order: task.queue_order,
+                    status: task.status,
+                    error: task.error,
+                })
+                .collect();
+            Self {
+                updated_tasks: Vec::new(),
+                patches,
+                changed_count,
+                total_count,
+            }
+        } else {
+            Self {
+                updated_tasks: changed,
+                patches: Vec::new(),
+                changed_count,
+                total_count,
+            }
+        }
+    }
+}
+
 #[tauri::command]
 async fn pause_queue(
     app: AppHandle,
@@ -2645,13 +2848,35 @@ async fn clear_completed(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<DownloadTask>, String> {
-    let completed_count = state
-        .queue
-        .snapshot()
-        .await
-        .iter()
+    let queue_snapshot = state.queue.snapshot().await;
+    let completed_tasks: Vec<DownloadTask> = queue_snapshot
+        .into_iter()
         .filter(|task| matches!(task.status, TaskStatus::Completed))
-        .count();
+        .collect();
+    let completed_count = completed_tasks.len();
+    if !completed_tasks.is_empty() {
+        let download_dir = state.config.lock().await.download_dir.clone();
+        let meta_result = tokio::task::spawn_blocking(move || {
+            LibraryMetaStore::default_store()
+                .record_completed_tasks(&download_dir, &completed_tasks)
+        })
+        .await;
+        match meta_result {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => emit_log(
+                &app,
+                "warn",
+                format!("No se pudo guardar library_meta.json: {error}"),
+                None,
+            ),
+            Err(_) => emit_log(
+                &app,
+                "warn",
+                "No se pudo guardar library_meta.json en segundo plano.".to_string(),
+                None,
+            ),
+        }
+    }
     let tasks = state.queue.clear_completed().await.map_err(|error| {
         emit_log(
             &app,
@@ -2780,6 +3005,306 @@ async fn cancel_tasks(
         );
     }
     Ok(mutation.tasks)
+}
+
+/// Pausa solo las tareas de un lote, sin afectar a otros lotes.
+#[tauri::command]
+async fn pause_batch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+) -> Result<QueueDeltaResponse, String> {
+    let gid = group_id.trim();
+    if gid.is_empty() {
+        return Err("El identificador del lote no es válido.".to_string());
+    }
+    let mutation = state.queue.pause_batch(gid).await.map_err(|error| {
+        emit_log(
+            &app,
+            "error",
+            format!("No se pudo guardar la cola: {error}"),
+            None,
+        );
+        error
+    })?;
+    if !mutation.changed.is_empty() {
+        emit_log(&app, "info", "Lote pausado.", None);
+    }
+    let total_count = state.queue.task_count().await;
+    Ok(QueueDeltaResponse::from_changed(
+        mutation.changed,
+        total_count,
+    ))
+}
+
+/// Reanuda las tareas pausadas o fallidas de un lote.
+#[tauri::command]
+async fn resume_batch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+) -> Result<QueueDeltaResponse, String> {
+    let gid = group_id.trim();
+    if gid.is_empty() {
+        return Err("El identificador del lote no es válido.".to_string());
+    }
+    let mutation = state.queue.resume_batch(gid).await.map_err(|error| {
+        emit_log(
+            &app,
+            "error",
+            format!("No se pudo guardar la cola: {error}"),
+            None,
+        );
+        error
+    })?;
+    state.control_tx.send_replace(QueueControl::Running);
+    emit_control_event(&app, QueueControl::Running);
+    if !mutation.changed.is_empty() {
+        emit_log(&app, "info", "Lote reanudado.", None);
+    }
+    let total_count = state.queue.task_count().await;
+    Ok(QueueDeltaResponse::from_changed(
+        mutation.changed,
+        total_count,
+    ))
+}
+
+/// Detiene/cancela las tareas no completadas de un lote.
+#[tauri::command]
+async fn cancel_batch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+) -> Result<QueueDeltaResponse, String> {
+    let gid = group_id.trim();
+    if gid.is_empty() {
+        return Err("El identificador del lote no es válido.".to_string());
+    }
+    let mutation = state.queue.cancel_batch(gid).await.map_err(|error| {
+        emit_log(
+            &app,
+            "error",
+            format!("No se pudo guardar la cola: {error}"),
+            None,
+        );
+        error
+    })?;
+    if !mutation.changed.is_empty() {
+        emit_log(&app, "info", "Lote detenido.", None);
+    }
+    let total_count = state.queue.task_count().await;
+    Ok(QueueDeltaResponse::from_changed(
+        mutation.changed,
+        total_count,
+    ))
+}
+
+/// Cambia la prioridad de una o varias tareas individuales.
+#[tauri::command]
+async fn set_task_priority(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+    priority: TaskPriority,
+) -> Result<QueueDeltaResponse, String> {
+    let ids: Vec<String> = ids
+        .into_iter()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
+    if ids.is_empty() {
+        return Err("Selecciona al menos una tarea válida.".to_string());
+    }
+    let mutation = state
+        .queue
+        .set_priority(QueueSelection::Tasks(ids), priority)
+        .await
+        .map_err(|error| {
+            emit_log(
+                &app,
+                "error",
+                format!("No se pudo guardar la cola: {error}"),
+                None,
+            );
+            error
+        })?;
+    if !mutation.changed.is_empty() {
+        emit_log(&app, "info", "Prioridad de tareas actualizada.", None);
+    }
+    let total_count = state.queue.task_count().await;
+    Ok(QueueDeltaResponse::from_changed(
+        mutation.changed,
+        total_count,
+    ))
+}
+
+/// Cambia la prioridad de todas las tareas de un lote.
+#[tauri::command]
+async fn set_batch_priority(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+    priority: TaskPriority,
+) -> Result<QueueDeltaResponse, String> {
+    let gid = group_id.trim();
+    if gid.is_empty() {
+        return Err("El identificador del lote no es válido.".to_string());
+    }
+    let mutation = state
+        .queue
+        .set_priority(QueueSelection::Group(gid.to_string()), priority)
+        .await
+        .map_err(|error| {
+            emit_log(
+                &app,
+                "error",
+                format!("No se pudo guardar la cola: {error}"),
+                None,
+            );
+            error
+        })?;
+    if !mutation.changed.is_empty() {
+        emit_log(&app, "info", "Prioridad del lote actualizada.", None);
+    }
+    let total_count = state.queue.task_count().await;
+    Ok(QueueDeltaResponse::from_changed(
+        mutation.changed,
+        total_count,
+    ))
+}
+
+/// Mueve al inicio de la cola una tarea o un lote completo.
+#[tauri::command]
+async fn move_to_top(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ids: Option<Vec<String>>,
+    group_id: Option<String>,
+) -> Result<QueueDeltaResponse, String> {
+    let gid = group_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let task_ids: Vec<String> = ids
+        .unwrap_or_default()
+        .into_iter()
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .collect();
+    let selection = match (gid, task_ids.is_empty()) {
+        (Some(_), false) => {
+            return Err("Indica tareas individuales o un lote, no ambos.".to_string());
+        }
+        (Some(gid), true) => QueueSelection::Group(gid),
+        (None, false) => QueueSelection::Tasks(task_ids),
+        (None, true) => {
+            return Err("Selecciona al menos una tarea o un lote.".to_string());
+        }
+    };
+    let mutation = state.queue.move_to_top(selection).await.map_err(|error| {
+        emit_log(
+            &app,
+            "error",
+            format!("No se pudo guardar la cola: {error}"),
+            None,
+        );
+        error
+    })?;
+    if !mutation.changed.is_empty() {
+        emit_log(&app, "info", "Elemento movido al inicio de la cola.", None);
+    }
+    let total_count = state.queue.task_count().await;
+    Ok(QueueDeltaResponse::from_changed(
+        mutation.changed,
+        total_count,
+    ))
+}
+
+/// Reordena la cola según las claves ordenadas recibidas del drag & drop.
+#[tauri::command]
+async fn reorder_queue(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ordered_keys: Vec<String>,
+) -> Result<QueueDeltaResponse, String> {
+    let ordered_keys: Vec<String> = ordered_keys
+        .into_iter()
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty())
+        .collect();
+    if ordered_keys.is_empty() {
+        return Err("El nuevo orden de la cola está vacío.".to_string());
+    }
+    let mutation = state
+        .queue
+        .reorder_queue(&ordered_keys)
+        .await
+        .map_err(|error| {
+            emit_log(
+                &app,
+                "error",
+                format!("No se pudo guardar la cola: {error}"),
+                None,
+            );
+            error
+        })?;
+    if !mutation.changed.is_empty() {
+        emit_log(&app, "info", "Orden de la cola actualizado.", None);
+    }
+    let total_count = state.queue.task_count().await;
+    Ok(QueueDeltaResponse::from_changed(
+        mutation.changed,
+        total_count,
+    ))
+}
+
+fn queue_selection_from_kind(kind: &str, id: &str) -> Result<QueueSelection, String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return Err("El identificador del elemento de la cola está vacío.".to_string());
+    }
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "group" => Ok(QueueSelection::Group(trimmed.to_string())),
+        "task" => Ok(QueueSelection::Tasks(vec![trimmed.to_string()])),
+        _ => Err("Tipo de elemento de cola no válido.".to_string()),
+    }
+}
+
+/// Mueve un lote o tarea justo antes/después de otro usando orden disperso.
+#[tauri::command]
+async fn move_queue_item(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source_kind: String,
+    source_id: String,
+    target_kind: String,
+    target_id: String,
+    after: bool,
+) -> Result<QueueDeltaResponse, String> {
+    let source = queue_selection_from_kind(&source_kind, &source_id)?;
+    let target = queue_selection_from_kind(&target_kind, &target_id)?;
+    let mutation = state
+        .queue
+        .move_relative(source, target, after)
+        .await
+        .map_err(|error| {
+            emit_log(
+                &app,
+                "error",
+                format!("No se pudo guardar la cola: {error}"),
+                None,
+            );
+            error
+        })?;
+    if !mutation.changed.is_empty() {
+        emit_log(&app, "info", "Elemento movido en la cola.", None);
+    }
+    let total_count = state.queue.task_count().await;
+    Ok(QueueDeltaResponse::from_changed(
+        mutation.changed,
+        total_count,
+    ))
 }
 
 /// Detiene todas las descargas activas y en cola, dejándolas pausadas.
@@ -3083,7 +3608,7 @@ async fn start_pixiv_login(
         safe_error
     })?;
     *config = updated;
-    let public_config = PublicConfig::from_config(&config);
+    let public_config = public_config_for_state(&state, &config);
     drop(config);
 
     emit_log(
@@ -3200,7 +3725,7 @@ async fn start_x_login(app: AppHandle, state: State<'_, AppState>) -> Result<Pub
         return Err(safe_error);
     }
     *config = updated;
-    let public_config = PublicConfig::from_config(&config);
+    let public_config = public_config_for_state(&state, &config);
     drop(config);
     close_x_login_window(&app);
 
@@ -3235,7 +3760,7 @@ async fn persist_x_session(
         return Err(safe_error);
     }
     *config = updated;
-    let public_config = PublicConfig::from_config(&config);
+    let public_config = public_config_for_state(state, &config);
     drop(config);
     emit_log(app, "info", success_message, None);
     Ok(public_config)
@@ -3292,7 +3817,7 @@ async fn clear_x_session(
         return Err(safe_error);
     }
     *config = updated;
-    let public_config = PublicConfig::from_config(&config);
+    let public_config = public_config_for_state(&state, &config);
     drop(config);
     emit_log(&app, "info", "Sesión de X olvidada.", None);
     Ok(public_config)
@@ -3330,7 +3855,7 @@ async fn save_pixiv_token_manual(
         safe_error
     })?;
     *config = updated.clone();
-    let public_config = PublicConfig::from_config(&config);
+    let public_config = public_config_for_state(&state, &config);
     drop(config);
     emit_config_updated(&app, &updated);
     emit_log(
@@ -3352,6 +3877,7 @@ async fn save_preferences(
     app: AppHandle,
     state: State<'_, AppState>,
     max_concurrent_downloads: Option<u8>,
+    max_connections_per_download: Option<u8>,
     speed_limit_kbps: Option<u64>,
     organize_by_platform: Option<bool>,
     minimize_to_tray: Option<bool>,
@@ -3366,14 +3892,34 @@ async fn save_preferences(
     embed_metadata: Option<bool>,
     embed_thumbnail: Option<bool>,
     start_with_windows: Option<bool>,
+    auto_extract: Option<bool>,
+    delete_after_extract: Option<bool>,
+    create_extract_subfolder: Option<bool>,
+    max_extract_size_gb: Option<u16>,
 ) -> Result<PublicConfig, String> {
     let mut config = state.config.lock().await;
     let mut updated = config.clone();
     if let Some(value) = max_concurrent_downloads {
-        updated.max_concurrent_downloads = normalize_max_concurrent(value);
+        updated.max_concurrent_downloads = validate_max_concurrent(value)?;
+    }
+    if let Some(value) = max_connections_per_download {
+        updated.max_connections_per_download = validate_max_connections(value)?;
+    }
+    if let Some(value) = auto_extract {
+        updated.auto_extract = value;
+    }
+    if let Some(value) = delete_after_extract {
+        updated.delete_after_extract = value;
+    }
+    if let Some(value) = create_extract_subfolder {
+        updated.create_extract_subfolder = value;
+    }
+    if let Some(value) = max_extract_size_gb {
+        updated.max_extract_size_gb = validate_max_extract_size_gb(value)?;
     }
     if let Some(value) = speed_limit_kbps {
-        updated.speed_limit_kbps = normalize_speed_limit(Some(value));
+        validate_speed_limit_kbps(value)?;
+        updated.speed_limit_kbps = (value > 0).then_some(value);
     }
     if let Some(value) = organize_by_platform {
         updated.organize_by_platform = value;
@@ -3430,12 +3976,485 @@ async fn save_preferences(
             safe_error
         })?;
     *config = updated.clone();
-    let public_config = PublicConfig::from_config(&config);
+    let public_config = public_config_for_state(&state, &config);
     drop(config);
     sync_runtime_preferences(&app, &state, &updated);
     emit_config_updated(&app, &updated);
     emit_log(&app, "info", "Preferencias guardadas.", None);
     Ok(public_config)
+}
+
+/// Aplica y persiste los límites rápidos de la barra de estado. Valida los
+/// rangos en Rust y actualiza el motor en caliente.
+#[tauri::command]
+async fn update_runtime_limits(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    max_concurrent: u8,
+    max_connections_per_download: u8,
+    speed_limit_enabled: bool,
+    speed_limit_kbps: u64,
+) -> Result<PublicConfig, String> {
+    let concurrency = validate_max_concurrent(max_concurrent)?;
+    let connections = validate_max_connections(max_connections_per_download)?;
+    validate_speed_limit_kbps(speed_limit_kbps)?;
+    let speed_limit = if speed_limit_enabled && speed_limit_kbps > 0 {
+        Some(speed_limit_kbps)
+    } else {
+        None
+    };
+
+    let mut config = state.config.lock().await;
+    let mut updated = config.clone();
+    updated.max_concurrent_downloads = concurrency;
+    updated.max_connections_per_download = connections;
+    updated.speed_limit_kbps = speed_limit;
+
+    state
+        .config_store
+        .save_settings(&updated)
+        .map_err(|error| {
+            let safe_error = redact_config_secrets(&error, &updated);
+            emit_log(
+                &app,
+                "error",
+                format!("No se pudieron guardar los límites de ejecución: {safe_error}"),
+                None,
+            );
+            safe_error
+        })?;
+    *config = updated.clone();
+    let public_config = public_config_for_state(&state, &config);
+    drop(config);
+    sync_runtime_preferences(&app, &state, &updated);
+    emit_config_updated(&app, &updated);
+    emit_log(&app, "info", "Límites de ejecución actualizados.", None);
+    Ok(public_config)
+}
+
+fn emit_extraction_status(
+    app: &AppHandle,
+    task_id: &str,
+    file_name: &str,
+    status: ExtractionStatus,
+) {
+    let _ = app.emit(
+        EVENT_EXTRACTION_PROGRESS,
+        ExtractionProgressEvent {
+            task_id: task_id.to_string(),
+            file_name: file_name.to_string(),
+            status,
+        },
+    );
+}
+
+fn same_archive_path(left: &Path, right: &Path) -> bool {
+    left.to_string_lossy()
+        .replace('\\', "/")
+        .eq_ignore_ascii_case(&right.to_string_lossy().replace('\\', "/"))
+}
+
+/// Registra de forma no bloqueante los metadatos de una descarga completada.
+pub(crate) async fn record_library_metadata_for_completed_task(
+    app: &AppHandle,
+    task: &DownloadTask,
+) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let download_dir = state.config.lock().await.download_dir.clone();
+    let completed = task.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        LibraryMetaStore::default_store().record_completed_tasks(&download_dir, &[completed])
+    })
+    .await;
+    if let Ok(Err(error)) = result {
+        emit_log(
+            app,
+            "warn",
+            format!("No se pudo guardar library_meta.json: {error}"),
+            None,
+        );
+    }
+}
+
+/// Programa la extracción automática en segundo plano cuando una descarga termina.
+pub(crate) async fn on_download_completed_for_extraction(app: &AppHandle, task: &DownloadTask) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let (auto_extract, options) = {
+        let config = state.config.lock().await;
+        (config.auto_extract, ExtractOptions::from_config(&config))
+    };
+    if !auto_extract {
+        return;
+    }
+    let completed_path = PathBuf::from(&task.dest_path);
+    let queue_snapshot = state.queue.snapshot().await;
+    let Some(set) = detect_archive_set_in_queue(&completed_path, &queue_snapshot) else {
+        return;
+    };
+    if !set
+        .volumes
+        .iter()
+        .any(|volume| same_archive_path(volume, &completed_path))
+    {
+        return;
+    }
+    let key = archive_set_key(&set);
+    let deduper = Arc::clone(&state.extraction_deduper);
+    if !deduper.try_begin_auto(&key) {
+        return;
+    }
+    let passwords = state.config_store.archive_passwords().unwrap_or_default();
+    let app_handle = app.clone();
+    let task_id = task.id.clone();
+    let file_name = task.file_name.clone();
+    tokio::spawn(async move {
+        let progress_app = app_handle.clone();
+        let progress_task = task_id.clone();
+        let progress_file = file_name.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let progress = move |percent: u8| {
+                emit_extraction_status(
+                    &progress_app,
+                    &progress_task,
+                    &progress_file,
+                    ExtractionStatus::Extracting { percent },
+                );
+            };
+            extract_archive_set(&set, &options, &passwords, Some(&progress))
+        })
+        .await;
+        match result {
+            Ok(Ok(ExtractionResult::Extracted { output_dir, .. })) => {
+                deduper.finish_auto(&key, true, false);
+                emit_extraction_status(
+                    &app_handle,
+                    &task_id,
+                    &file_name,
+                    ExtractionStatus::Extracted {
+                        output_dir: output_dir.to_string_lossy().into_owned(),
+                    },
+                );
+                emit_log(
+                    &app_handle,
+                    "info",
+                    format!("Archivo extraído: {file_name}"),
+                    Some(&task_id),
+                );
+            }
+            Ok(Ok(ExtractionResult::NeedsPassword)) => {
+                deduper.finish_auto(&key, false, true);
+                emit_extraction_status(
+                    &app_handle,
+                    &task_id,
+                    &file_name,
+                    ExtractionStatus::NeedsPassword,
+                );
+                emit_log(
+                    &app_handle,
+                    "warn",
+                    format!("El archivo requiere contraseña para extraerse: {file_name}"),
+                    Some(&task_id),
+                );
+            }
+            Ok(Err(message)) => {
+                deduper.finish_auto(&key, false, false);
+                emit_extraction_status(
+                    &app_handle,
+                    &task_id,
+                    &file_name,
+                    ExtractionStatus::Error {
+                        message: message.clone(),
+                    },
+                );
+                emit_log(
+                    &app_handle,
+                    "error",
+                    format!("No se pudo extraer {file_name}: {message}"),
+                    Some(&task_id),
+                );
+            }
+            Err(join_error) => {
+                deduper.finish_auto(&key, false, false);
+                let message = format!("La extracción terminó de forma inesperada: {join_error}");
+                emit_extraction_status(
+                    &app_handle,
+                    &task_id,
+                    &file_name,
+                    ExtractionStatus::Error {
+                        message: message.clone(),
+                    },
+                );
+                emit_log(
+                    &app_handle,
+                    "error",
+                    format!("No se pudo extraer {file_name}: {message}"),
+                    Some(&task_id),
+                );
+            }
+        }
+    });
+}
+
+async fn run_extraction_for_task(
+    app: &AppHandle,
+    state: &AppState,
+    task_id: &str,
+    explicit_password: Option<String>,
+) -> Result<ExtractionStatus, String> {
+    let task_id = task_id.trim();
+    if task_id.is_empty() {
+        return Err("El identificador de tarea no es válido.".to_string());
+    }
+    let snapshot = state.queue.snapshot().await;
+    let Some(task) = snapshot.into_iter().find(|task| task.id == task_id) else {
+        return Err("No se encontró la tarea solicitada.".to_string());
+    };
+    let path = PathBuf::from(&task.dest_path);
+    let Some(set) = detect_archive_set(&path) else {
+        let message =
+            "No se reconoce un archivo comprimido completo para extraer en esta tarea.".to_string();
+        emit_extraction_status(
+            app,
+            &task.id,
+            &task.file_name,
+            ExtractionStatus::Error {
+                message: message.clone(),
+            },
+        );
+        return Err(message);
+    };
+    if !set
+        .volumes
+        .iter()
+        .any(|volume| same_archive_path(volume, &path))
+    {
+        let message =
+            "La tarea no corresponde a un volumen de este archivo comprimido.".to_string();
+        emit_extraction_status(
+            app,
+            &task.id,
+            &task.file_name,
+            ExtractionStatus::Error {
+                message: message.clone(),
+            },
+        );
+        return Err(message);
+    }
+    let options = {
+        let config = state.config.lock().await;
+        ExtractOptions::from_config(&config)
+    };
+    let mut candidates = Vec::new();
+    if let Some(password) = explicit_password.filter(|value| !value.is_empty()) {
+        candidates.push(password);
+    }
+    if let Ok(stored) = state.config_store.archive_passwords() {
+        candidates.extend(stored);
+    }
+    let key = archive_set_key(&set);
+    if !state.extraction_deduper.try_begin_manual(&key) {
+        return Err("Ya hay una extracción en curso para este archivo.".to_string());
+    }
+    let deduper = Arc::clone(&state.extraction_deduper);
+    let task_id_owned = task.id.clone();
+    let file_name = task.file_name.clone();
+    let app_handle = app.clone();
+    emit_extraction_status(
+        app,
+        &task.id,
+        &file_name,
+        ExtractionStatus::Extracting { percent: 0 },
+    );
+    let progress_app = app_handle.clone();
+    let progress_task = task_id_owned.clone();
+    let progress_file = file_name.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let progress = move |percent: u8| {
+            emit_extraction_status(
+                &progress_app,
+                &progress_task,
+                &progress_file,
+                ExtractionStatus::Extracting { percent },
+            );
+        };
+        extract_archive_set(&set, &options, &candidates, Some(&progress))
+    })
+    .await;
+    match result {
+        Ok(Ok(ExtractionResult::Extracted { output_dir, .. })) => {
+            deduper.finish_manual(&key, true, false);
+            let status = ExtractionStatus::Extracted {
+                output_dir: output_dir.to_string_lossy().into_owned(),
+            };
+            emit_extraction_status(&app_handle, &task_id_owned, &file_name, status.clone());
+            emit_log(
+                &app_handle,
+                "info",
+                format!("Archivo extraído: {file_name}"),
+                Some(&task_id_owned),
+            );
+            Ok(status)
+        }
+        Ok(Ok(ExtractionResult::NeedsPassword)) => {
+            deduper.finish_manual(&key, false, true);
+            let status = ExtractionStatus::NeedsPassword;
+            emit_extraction_status(&app_handle, &task_id_owned, &file_name, status.clone());
+            emit_log(
+                &app_handle,
+                "warn",
+                format!("El archivo requiere contraseña para extraerse: {file_name}"),
+                Some(&task_id_owned),
+            );
+            Ok(status)
+        }
+        Ok(Err(message)) => {
+            deduper.finish_manual(&key, false, false);
+            emit_extraction_status(
+                &app_handle,
+                &task_id_owned,
+                &file_name,
+                ExtractionStatus::Error {
+                    message: message.clone(),
+                },
+            );
+            emit_log(
+                &app_handle,
+                "error",
+                format!("No se pudo extraer {file_name}: {message}"),
+                Some(&task_id_owned),
+            );
+            Err(message)
+        }
+        Err(join_error) => {
+            deduper.finish_manual(&key, false, false);
+            let message = format!("La extracción terminó de forma inesperada: {join_error}");
+            emit_extraction_status(
+                &app_handle,
+                &task_id_owned,
+                &file_name,
+                ExtractionStatus::Error {
+                    message: message.clone(),
+                },
+            );
+            emit_log(
+                &app_handle,
+                "error",
+                format!("No se pudo extraer {file_name}: {message}"),
+                Some(&task_id_owned),
+            );
+            Err(message)
+        }
+    }
+}
+
+#[tauri::command]
+async fn extract_archive_now(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: String,
+    password: Option<String>,
+) -> Result<ExtractionStatus, String> {
+    run_extraction_for_task(&app, &state, &task_id, password).await
+}
+
+#[tauri::command]
+async fn retry_extract_with_password(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    task_id: String,
+    password: String,
+) -> Result<ExtractionStatus, String> {
+    if password.is_empty() {
+        return Err("Ingresa una contraseña para reintentar la extracción.".to_string());
+    }
+    run_extraction_for_task(&app, &state, &task_id, Some(password)).await
+}
+
+async fn refresh_archive_passwords_config(
+    app: &AppHandle,
+    state: &AppState,
+    log_message: &str,
+) -> Result<PublicConfig, String> {
+    let config = state.config.lock().await;
+    let updated = config.clone();
+    let public_config = public_config_for_state(state, &config);
+    drop(config);
+    emit_config_updated(app, &updated);
+    emit_log(app, "info", log_message, None);
+    Ok(public_config)
+}
+
+#[tauri::command]
+async fn set_archive_passwords(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    passwords: Vec<String>,
+) -> Result<PublicConfig, String> {
+    if let Err(error) = state.config_store.set_archive_passwords(&passwords) {
+        emit_log(
+            &app,
+            "error",
+            "No se pudieron guardar las contraseñas de archivos.",
+            None,
+        );
+        return Err(error);
+    }
+    refresh_archive_passwords_config(&app, &state, "Contraseñas frecuentes actualizadas.").await
+}
+
+#[tauri::command]
+async fn add_archive_password(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    password: String,
+) -> Result<PublicConfig, String> {
+    if password.is_empty() {
+        return Err("La contraseña no puede estar vacía.".to_string());
+    }
+    let mut passwords = match state.config_store.archive_passwords() {
+        Ok(passwords) => passwords,
+        Err(error) => {
+            emit_log(
+                &app,
+                "error",
+                "No se pudieron leer las contraseñas de archivos.",
+                None,
+            );
+            return Err(error);
+        }
+    };
+    passwords.push(password);
+    if let Err(error) = state.config_store.set_archive_passwords(&passwords) {
+        emit_log(
+            &app,
+            "error",
+            "No se pudo guardar la contraseña de archivo.",
+            None,
+        );
+        return Err(error);
+    }
+    refresh_archive_passwords_config(&app, &state, "Contraseña frecuente añadida.").await
+}
+
+#[tauri::command]
+async fn clear_archive_passwords(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<PublicConfig, String> {
+    if let Err(error) = state.config_store.clear_archive_passwords() {
+        emit_log(
+            &app,
+            "error",
+            "No se pudieron limpiar las contraseñas de archivos.",
+            None,
+        );
+        return Err(error);
+    }
+    refresh_archive_passwords_config(&app, &state, "Contraseñas frecuentes eliminadas.").await
 }
 
 #[tauri::command]
@@ -3462,7 +4481,7 @@ async fn set_youtube_cookies_browser(
             safe_error
         })?;
     *config = updated.clone();
-    let public_config = PublicConfig::from_config(&config);
+    let public_config = public_config_for_state(&state, &config);
     drop(config);
     emit_config_updated(&app, &updated);
     let browser_label = updated
@@ -3541,6 +4560,31 @@ async fn get_thumbnail_data(url: String) -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
+async fn get_local_task_thumbnail(
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<Option<String>, String> {
+    let id = task_id.trim();
+    if id.is_empty() {
+        return Ok(None);
+    }
+    let download_dir = state.config.lock().await.download_dir.clone();
+    let Some(task) = state.queue.get_task(id).await else {
+        return Ok(None);
+    };
+    let Ok(validated) = validate_local_image_task(&task, &download_dir) else {
+        return Ok(None);
+    };
+    let cache = ThumbnailCache::default_cache();
+    let result =
+        tokio::task::spawn_blocking(move || cache.get_or_generate_local_data_uri(&validated))
+            .await
+            .ok()
+            .flatten();
+    Ok(result)
+}
+
+#[tauri::command]
 async fn clear_thumbnail_cache() -> Result<usize, String> {
     let cache = ThumbnailCache::default_cache();
     cache.clear()
@@ -3599,7 +4643,7 @@ async fn set_update_channel(
             safe_error
         })?;
     *config = updated.clone();
-    let public_config = PublicConfig::from_config(&config);
+    let public_config = public_config_for_state(&state, &config);
     drop(config);
     emit_config_updated(&app, &updated);
     emit_log(
@@ -3632,7 +4676,7 @@ async fn check_for_updates(
         });
     };
     let latest_version = update.version.trim_start_matches(['v', 'V']).to_string();
-    if parse_semver(&latest_version).is_none() {
+    if parse_semver_parts(&latest_version).is_none() {
         return Err(format!(
             "El actualizador devolvió una versión no válida: {}",
             update.version
@@ -3901,6 +4945,14 @@ async fn open_external_link(app: AppHandle, url: String) -> Result<(), String> {
 async fn quit_app(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     state.exit_requested.store(true, Ordering::Relaxed);
     emit_log(&app, "info", "MediaGlass cerrado desde Acerca de.", None);
+    if let Err(error) = state.queue.flush().await {
+        emit_log(
+            &app,
+            "warn",
+            format!("No se pudo compactar la cola antes de salir: {error}"),
+            None,
+        );
+    }
     exit_application_cleanly(&app);
     Ok(())
 }
@@ -3940,13 +4992,13 @@ async fn get_playable_media(
     if task_id.is_empty() {
         return Err("La tarea multimedia no es válida.".to_string());
     }
-    let tasks = state.queue.snapshot().await;
-    let task = tasks
-        .iter()
-        .find(|candidate| candidate.id == task_id)
+    let task = state
+        .queue
+        .get_task(task_id)
+        .await
         .ok_or_else(|| "La tarea multimedia no existe en la cola.".to_string())?;
     let download_dir = state.config.lock().await.download_dir.clone();
-    let validated = validate_playable_media_task(task, &download_dir)?;
+    let validated = validate_playable_media_task(&task, &download_dir)?;
 
     app.asset_protocol_scope()
         .allow_file(&validated.path)
@@ -3983,6 +5035,108 @@ async fn get_playable_media(
 }
 
 #[tauri::command]
+async fn scan_library_folder(state: State<'_, AppState>) -> Result<Vec<LibraryItem>, String> {
+    let download_dir = state.config.lock().await.download_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let meta = LibraryMetaStore::default_store().load();
+        scan_download_dir_with_meta(&download_dir, &meta)
+    })
+    .await
+    .map_err(|error| format!("No se pudo escanear la carpeta de descargas: {error}"))?
+}
+
+#[tauri::command]
+async fn get_library_item_thumbnail(
+    state: State<'_, AppState>,
+    relative_path: String,
+) -> Result<Option<String>, String> {
+    let download_dir = state.config.lock().await.download_dir.clone();
+    let Ok(path) = resolve_library_file(&download_dir, &relative_path) else {
+        return Ok(None);
+    };
+    let key_hint = format!("library:{}", relative_path.trim().replace('\\', "/"));
+    let Ok(validated) = validate_local_image_path(&path, &download_dir, &key_hint) else {
+        return Ok(None);
+    };
+    let cache = ThumbnailCache::default_cache();
+    let result =
+        tokio::task::spawn_blocking(move || cache.get_or_generate_local_data_uri(&validated))
+            .await
+            .ok()
+            .flatten();
+    Ok(result)
+}
+
+#[tauri::command]
+async fn read_library_media_preview(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    relative_path: String,
+) -> Result<PlayableMediaInfo, String> {
+    let download_dir = state.config.lock().await.download_dir.clone();
+    let path = resolve_library_file(&download_dir, &relative_path)?;
+    let (media_type, mime) =
+        media_info_for_path(&path).ok_or_else(|| "Formato multimedia no permitido.".to_string())?;
+    app.asset_protocol_scope()
+        .allow_file(&path)
+        .map_err(|error| {
+            format!("No se pudo habilitar el acceso seguro al archivo multimedia: {error}")
+        })?;
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "La ventana principal no está disponible.".to_string())?;
+    let url = window
+        .convert_file_src(&path, None)
+        .map_err(|error| format!("No se pudo preparar el recurso multimedia: {error}"))?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_string)
+        .unwrap_or_default();
+    let title = path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(file_name.as_str())
+        .to_string();
+    let normalized_relative = relative_path.trim().replace('\\', "/");
+    let size_bytes = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+    Ok(PlayableMediaInfo {
+        task_id: format!("library:{normalized_relative}"),
+        title,
+        file_name,
+        media_kind: media_type.as_str().to_string(),
+        mime: mime.to_string(),
+        size_bytes,
+        url,
+    })
+}
+
+#[tauri::command]
+async fn open_library_item_folder(
+    state: State<'_, AppState>,
+    relative_path: String,
+) -> Result<(), String> {
+    let download_dir = state.config.lock().await.download_dir.clone();
+    let path = resolve_library_file(&download_dir, &relative_path)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| "No se pudo localizar la carpeta del archivo.".to_string())?;
+    open_folder_with_system(parent).map_err(|error| format!("No se pudo abrir la carpeta: {error}"))
+}
+
+#[tauri::command]
+async fn open_library_item_file(
+    state: State<'_, AppState>,
+    relative_path: String,
+) -> Result<(), String> {
+    let download_dir = state.config.lock().await.download_dir.clone();
+    let path = resolve_library_file(&download_dir, &relative_path)?;
+    open_file_with_system(&path).map_err(|error| format!("No se pudo abrir el archivo: {error}"))
+}
+
+#[tauri::command]
 fn open_file(path: String) -> Result<(), String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
@@ -4003,7 +5157,7 @@ fn open_file(path: String) -> Result<(), String> {
 }
 
 fn main() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         // Debe registrarse antes que el resto de plugins: una segunda instancia
         // restaura y enfoca la ventana existente en lugar de crear otro proceso/ícono.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -4063,6 +5217,8 @@ fn main() {
             }
 
             let startup_concurrency = config.max_concurrent_downloads;
+            let startup_connections =
+                normalize_max_connections(config.max_connections_per_download);
             let startup_speed_limit = config.speed_limit_kbps.unwrap_or(0);
             let startup_clipboard = config.clipboard_monitor;
             let startup_clipboard_auto = config.clipboard_auto_enqueue;
@@ -4081,6 +5237,7 @@ fn main() {
             );
             let (control_tx, control_rx) = watch::channel(QueueControl::Running);
             let (concurrency_tx, concurrency_rx) = watch::channel(startup_concurrency);
+            let (max_connections_tx, max_connections_rx) = watch::channel(startup_connections);
             let speed_limit_kbps = Arc::new(AtomicU64::new(startup_speed_limit));
             app.manage(AppState {
                 queue: Arc::clone(&queue),
@@ -4090,6 +5247,7 @@ fn main() {
                 registry: ProviderRegistry::with_defaults(),
                 control_tx,
                 concurrency_tx,
+                max_connections_tx,
                 speed_limit_kbps: Arc::clone(&speed_limit_kbps),
                 minimize_to_tray: AtomicBool::new(config.minimize_to_tray),
                 clipboard_enabled: AtomicBool::new(startup_clipboard),
@@ -4100,6 +5258,7 @@ fn main() {
                 window_save_pending: AtomicBool::new(false),
                 window_save_scheduled: AtomicBool::new(false),
                 tray_menu_items: StdMutex::new(None),
+                extraction_deduper: Arc::new(ExtractionDeduper::new()),
                 search_cancel: StdMutex::new(None),
                 resolve_cancel: Arc::new(StdMutex::new(HashMap::new())),
             });
@@ -4115,6 +5274,7 @@ fn main() {
                     control_rx,
                     app_handle,
                     concurrency_rx,
+                    max_connections_rx,
                     speed_limit_kbps,
                 )
                 .await;
@@ -4186,6 +5346,14 @@ fn main() {
             pause_tasks,
             resume_tasks,
             cancel_tasks,
+            pause_batch,
+            resume_batch,
+            cancel_batch,
+            set_task_priority,
+            set_batch_priority,
+            move_to_top,
+            move_queue_item,
+            reorder_queue,
             stop_queue,
             open_folder,
             remove_tasks,
@@ -4197,6 +5365,12 @@ fn main() {
             save_pixiv_token_manual,
             clear_x_session,
             save_preferences,
+            update_runtime_limits,
+            extract_archive_now,
+            retry_extract_with_password,
+            set_archive_passwords,
+            add_archive_password,
+            clear_archive_passwords,
             set_youtube_cookies_browser,
             update_yt_dlp,
             get_yt_dlp_version,
@@ -4204,6 +5378,7 @@ fn main() {
             get_ffmpeg_status,
             search_media,
             get_thumbnail_data,
+            get_local_task_thumbnail,
             clear_thumbnail_cache,
             open_pixiv_login_in_browser,
             set_update_channel,
@@ -4215,11 +5390,31 @@ fn main() {
             quit_app,
             copy_diagnostic_info,
             open_file,
+            scan_library_folder,
+            get_library_item_thumbnail,
+            read_library_media_preview,
+            open_library_item_folder,
+            open_library_item_file,
             get_playable_media,
             cancel_resolve_job
         ])
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .expect("error al iniciar MediaGlass");
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            if let Some(state) = app_handle.try_state::<AppState>() {
+                let queue = Arc::clone(&state.queue);
+                if let Err(error) = tauri::async_runtime::block_on(queue.flush()) {
+                    emit_log(
+                        app_handle,
+                        "warn",
+                        format!("No se pudo compactar la cola al salir: {error}"),
+                        None,
+                    );
+                }
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -4247,7 +5442,7 @@ mod tests {
         config.youtube_cookies_browser = Some("Chrome".to_string());
         config.default_youtube_quality = "720p".to_string();
         normalize_loaded_config(&mut config);
-        assert_eq!(config.max_concurrent_downloads, 4);
+        assert_eq!(config.max_concurrent_downloads, 8);
         assert_eq!(config.speed_limit_kbps, Some(500));
         assert_eq!(config.youtube_cookies_browser.as_deref(), Some("chrome"));
         assert_eq!(config.default_youtube_quality, "720");
@@ -4255,6 +5450,55 @@ mod tests {
         config.default_youtube_quality = "invalida".to_string();
         normalize_loaded_config(&mut config);
         assert_eq!(config.default_youtube_quality, "best");
+
+        config.max_connections_per_download = 0;
+        normalize_loaded_config(&mut config);
+        assert_eq!(config.max_connections_per_download, 1);
+        config.max_connections_per_download = 99;
+        normalize_loaded_config(&mut config);
+        assert_eq!(config.max_connections_per_download, 16);
+
+        config.max_extract_size_gb = 0;
+        normalize_loaded_config(&mut config);
+        assert_eq!(config.max_extract_size_gb, 1);
+        config.max_extract_size_gb = 999;
+        normalize_loaded_config(&mut config);
+        assert_eq!(config.max_extract_size_gb, 256);
+        assert!(validate_max_extract_size_gb(0).is_err());
+        assert!(validate_max_extract_size_gb(257).is_err());
+        assert_eq!(validate_max_extract_size_gb(1).unwrap(), 1);
+        assert_eq!(validate_max_extract_size_gb(256).unwrap(), 256);
+
+        let legacy =
+            serde_json::from_str::<AppConfig>(r#"{"download_dir":"C:/Descargas"}"#).unwrap();
+        assert!(!legacy.auto_extract);
+        assert!(!legacy.delete_after_extract);
+        assert!(legacy.create_extract_subfolder);
+        assert_eq!(legacy.max_extract_size_gb, 16);
+    }
+
+    #[test]
+    fn test_status_bar_limits_validation_rejects_out_of_range() {
+        assert_eq!(validate_max_concurrent(1).unwrap(), 1);
+        assert_eq!(validate_max_concurrent(8).unwrap(), 8);
+        assert!(validate_max_concurrent(0).is_err());
+        assert!(validate_max_concurrent(9).is_err());
+
+        assert_eq!(validate_max_connections(1).unwrap(), 1);
+        assert_eq!(validate_max_connections(16).unwrap(), 16);
+        assert!(validate_max_connections(0).is_err());
+        assert!(validate_max_connections(17).is_err());
+
+        assert_eq!(validate_speed_limit_kbps(0).unwrap(), 0);
+        assert_eq!(
+            validate_speed_limit_kbps(MAX_SPEED_LIMIT_KBPS).unwrap(),
+            MAX_SPEED_LIMIT_KBPS
+        );
+        assert!(validate_speed_limit_kbps(MAX_SPEED_LIMIT_KBPS + 1).is_err());
+
+        let legacy = AppConfig::default();
+        assert_eq!(legacy.max_connections_per_download, 4);
+        assert_eq!(legacy.max_concurrent_downloads, 2);
     }
 
     #[test]
@@ -4290,6 +5534,27 @@ mod tests {
         assert!(is_update_available("0.3.0", "v0.4.0"));
         assert!(!is_update_available("0.4.0", "v0.4.0"));
         assert!(!is_update_available("0.4.0", "0.3.9"));
+    }
+
+    #[test]
+    fn check_for_updates_accepts_beta_prerelease_versions() {
+        let beta = parse_semver_parts("1.3.0-beta.2")
+            .expect("parse_semver_parts debe aceptar pre-releases -beta.N");
+        assert_eq!(beta.core, (1, 3, 0));
+        assert_eq!(beta.prerelease, vec!["beta".to_string(), "2".to_string()]);
+        assert!(parse_semver_parts("v1.3.0-beta.2").is_some());
+        assert!(parse_semver_parts("1.3.0-beta.2+build.7").is_some());
+        assert!(parse_semver_parts("1.3.0-beta").is_some());
+        assert!(parse_semver_parts("1.3.0-").is_none());
+        assert!(parse_semver_parts("no-version").is_none());
+
+        // 1.3.0-beta.1 < 1.3.0-beta.2 < 1.3.0
+        assert!(is_update_available("1.3.0-beta.1", "1.3.0-beta.2"));
+        assert!(!is_update_available("1.3.0-beta.2", "1.3.0-beta.2"));
+        assert!(!is_update_available("1.3.0-beta.2", "1.3.0-beta.1"));
+        assert!(is_update_available("1.3.0-beta.2", "1.3.0"));
+        assert!(!is_update_available("1.3.0", "1.3.0-beta.2"));
+        assert!(is_update_available("1.2.0", "1.3.0-beta.2"));
     }
 
     #[test]
@@ -4343,7 +5608,7 @@ mod tests {
             x_ct0: Some("x-ct0-secreto".to_string()),
             ..AppConfig::default()
         };
-        let public = PublicConfig::from_config(&config);
+        let public = PublicConfig::from_config(&config, 0);
         assert!(public.has_pixiv_token);
         assert!(public.has_x_session);
         let json = serde_json::to_string(&public).unwrap();
@@ -4805,6 +6070,8 @@ mod tests {
             embed_thumbnail: true,
             youtube_quality: None,
             youtube_cookies_browser: None,
+            priority: crate::models::TaskPriority::Normal,
+            queue_order: 0,
         }
     }
 

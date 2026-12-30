@@ -25,6 +25,8 @@ pub const EVENT_CONFIG_UPDATED: &str = "config-updated";
 pub const EVENT_QUEUE_CONTROL_UPDATED: &str = "queue-control-updated";
 /// Evento emitido al ocultar o mostrar la ventana principal (por ejemplo, bandeja).
 pub const EVENT_WINDOW_VISIBILITY_CHANGED: &str = "window-visibility-changed";
+/// Evento emitido con el estado de extracción de archivos comprimidos.
+pub const EVENT_EXTRACTION_PROGRESS: &str = "extraction-progress";
 
 /// Devuelve la marca de tiempo actual en segundos desde la época UNIX.
 pub fn now_unix_secs() -> u64 {
@@ -44,7 +46,35 @@ pub fn part_path_for(final_path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Devuelve la ruta del metadato de descarga multi-segmento asociado a un destino.
+///
+/// Para `foto.jpg` devuelve `foto.jpg.part.meta.json` (junto a `foto.jpg.part`).
+pub fn part_meta_path_for(final_path: &Path) -> PathBuf {
+    let mut name = final_path.as_os_str().to_os_string();
+    name.push(".part.meta.json");
+    PathBuf::from(name)
+}
+
 /// Estado del ciclo de vida de una tarea de descarga.
+/// Estado de la extracción automática o manual de un archivo comprimido.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ExtractionStatus {
+    Extracting { percent: u8 },
+    NeedsPassword,
+    Extracted { output_dir: String },
+    Error { message: String },
+}
+
+/// Evento extraction-progress asociado a una tarea de descarga concreta.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtractionProgressEvent {
+    pub task_id: String,
+    pub file_name: String,
+    pub status: ExtractionStatus,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "state", content = "reason", rename_all = "snake_case")]
 pub enum TaskStatus {
@@ -57,6 +87,7 @@ pub enum TaskStatus {
 
 impl TaskStatus {
     /// True para tareas que el motor puede retomar (en cola o pausadas).
+    #[allow(dead_code)]
     pub fn is_pending(&self) -> bool {
         matches!(self, Self::Queued | Self::Paused)
     }
@@ -84,6 +115,19 @@ pub enum PostProcess {
         frames: Vec<UgoiraFrame>,
         output_gif_path: String,
     },
+}
+
+/// Prioridad de una descarga dentro de la cola.
+///
+/// El orden de Variante es relevante: `Low < Normal < High`, de modo que
+/// ordenar por prioridad descendente coloca High antes que Normal y Low.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskPriority {
+    Low,
+    #[default]
+    Normal,
+    High,
 }
 
 /// Una descarga individual, serializable en queue.json y enviada al frontend.
@@ -153,6 +197,12 @@ pub struct DownloadTask {
     /// Navegador del que yt-dlp tomará cookies (edge, chrome, firefox, brave).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub youtube_cookies_browser: Option<String>,
+    /// Prioridad de la tarea en la cola (High > Normal > Low).
+    #[serde(default)]
+    pub priority: TaskPriority,
+    /// Orden manual dentro de la cola; 0 indica tarea legacy pendiente de normalizar.
+    #[serde(default)]
+    pub queue_order: u64,
 }
 
 /// Resultado individual de búsqueda integrada (YouTube / SoundCloud).
@@ -334,9 +384,12 @@ pub struct AppConfig {
     /// Cookie ct0 de X en memoria (nunca se escribe en config.json).
     #[serde(default, skip_serializing)]
     pub x_ct0: Option<String>,
-    /// Máximo de descargas simultáneas (1..=4).
+    /// Máximo de descargas simultáneas (1..=8).
     #[serde(default = "default_max_concurrent_downloads")]
     pub max_concurrent_downloads: u8,
+    /// Conexiones HTTP máximas por descarga (1..=16).
+    #[serde(default = "default_max_connections")]
+    pub max_connections_per_download: u8,
     /// Límite de velocidad en KB/s (None o 0 = ilimitado).
     #[serde(default)]
     pub speed_limit_kbps: Option<u64>,
@@ -394,6 +447,18 @@ pub struct AppConfig {
     /// Si la ventana principal estaba maximizada al cerrar u ocultar.
     #[serde(default)]
     pub window_maximized: bool,
+    /// Extraer automáticamente archivos comprimidos al completar su descarga.
+    #[serde(default)]
+    pub auto_extract: bool,
+    /// Eliminar los volúmenes del archivo tras una extracción verificada.
+    #[serde(default)]
+    pub delete_after_extract: bool,
+    /// Crear una subcarpeta con el nombre del archivo para la extracción.
+    #[serde(default = "default_true")]
+    pub create_extract_subfolder: bool,
+    /// Límite máximo de bytes extraídos en GB (1..=256).
+    #[serde(default = "default_max_extract_size_gb")]
+    pub max_extract_size_gb: u16,
 }
 
 /// Tamaño lógico predeterminado y mínimos seguros de la ventana principal.
@@ -498,6 +563,14 @@ fn default_max_concurrent_downloads() -> u8 {
     2
 }
 
+pub fn default_max_connections() -> u8 {
+    4
+}
+
+pub fn default_max_extract_size_gb() -> u16 {
+    16
+}
+
 pub fn default_true() -> bool {
     true
 }
@@ -562,6 +635,7 @@ impl Default for AppConfig {
             x_auth_token: None,
             x_ct0: None,
             max_concurrent_downloads: default_max_concurrent_downloads(),
+            max_connections_per_download: default_max_connections(),
             speed_limit_kbps: None,
             organize_by_platform: true,
             minimize_to_tray: true,
@@ -581,6 +655,10 @@ impl Default for AppConfig {
             window_width: default_window_width(),
             window_height: default_window_height(),
             window_maximized: false,
+            auto_extract: false,
+            delete_after_extract: false,
+            create_extract_subfolder: true,
+            max_extract_size_gb: default_max_extract_size_gb(),
         }
     }
 }

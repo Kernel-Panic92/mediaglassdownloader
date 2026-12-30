@@ -7,7 +7,7 @@
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::core::queue::write_atomic;
+use crate::models::{DownloadTask, PostProcess, TaskStatus};
 use crate::providers::direct::is_safe_public_https_url;
 
 /// Tamaño máximo permitido para una miniatura individual (2 MiB).
@@ -29,6 +30,11 @@ pub const THUMBNAIL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Número máximo de redirecciones seguidas al descargar una miniatura.
 pub const THUMBNAIL_MAX_REDIRECTS: usize = 5;
 const THUMBNAIL_USER_AGENT: &str = "MediaGlass/1.1 (Windows desktop downloader; thumbnail cache)";
+/// Lado máximo de las miniaturas generadas localmente desde imágenes descargadas.
+pub const LOCAL_THUMBNAIL_MAX_EDGE: u32 = 240;
+/// Tamaño máximo del archivo de imagen origen procesado para una miniatura local.
+pub const LOCAL_THUMBNAIL_MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
+const LOCAL_IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif"];
 
 /// Directorio de caché por defecto: %LOCALAPPDATA%\MediaGlass\thumbnails.
 pub fn default_cache_dir() -> PathBuf {
@@ -67,6 +73,180 @@ pub fn cache_key_for_url(url: &str) -> String {
         let _ = write!(&mut key, "{byte:02x}");
     }
     key
+}
+
+/// Imagen local validada y lista para generar/cachear su miniatura.
+#[derive(Debug, Clone)]
+pub struct ValidatedLocalImage {
+    pub path: PathBuf,
+    pub cache_key: String,
+}
+
+fn local_image_source_path(task: &DownloadTask) -> &str {
+    match &task.post_process {
+        Some(PostProcess::UgoiraToGif {
+            output_gif_path, ..
+        }) if !output_gif_path.trim().is_empty() => output_gif_path.trim(),
+        _ => task.dest_path.trim(),
+    }
+}
+
+fn is_local_image_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| {
+            let lower = extension.to_ascii_lowercase();
+            LOCAL_IMAGE_EXTENSIONS.contains(&lower.as_str())
+        })
+        .unwrap_or(false)
+}
+
+/// Clave SHA-256 estable para la miniatura local de una tarea/archivo.
+pub fn local_thumbnail_cache_key(
+    task_id: &str,
+    path: &Path,
+    size_bytes: u64,
+    modified: Option<SystemTime>,
+) -> String {
+    let modified_nanos = modified
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let fingerprint = format!(
+        "local:{}:{}:{}:{}",
+        task_id.trim(),
+        path.to_string_lossy(),
+        size_bytes,
+        modified_nanos
+    );
+    cache_key_for_url(&fingerprint)
+}
+
+/// Valida que una tarea completada apunte a una imagen permitida dentro de
+/// download_dir, sin symlinks, traversal ni tamaños fuera de límite.
+pub fn validate_local_image_task(
+    task: &DownloadTask,
+    download_dir: &str,
+) -> Result<ValidatedLocalImage, String> {
+    validate_local_image_task_with_limit(task, download_dir, LOCAL_THUMBNAIL_MAX_SOURCE_BYTES)
+}
+
+/// Valida una ruta absoluta de imagen local dentro de download_dir y calcula su clave.
+pub fn validate_local_image_path(
+    path: &Path,
+    download_dir: &str,
+    key_hint: &str,
+) -> Result<ValidatedLocalImage, String> {
+    validate_local_image_path_with_limit(
+        path,
+        download_dir,
+        key_hint,
+        LOCAL_THUMBNAIL_MAX_SOURCE_BYTES,
+    )
+}
+
+pub fn validate_local_image_path_with_limit(
+    path: &Path,
+    download_dir: &str,
+    key_hint: &str,
+    max_source_bytes: u64,
+) -> Result<ValidatedLocalImage, String> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err("La ruta de la imagen no es válida.".to_string());
+    }
+    if !is_local_image_extension(path) {
+        return Err("Formato de imagen no permitido.".to_string());
+    }
+    let link_metadata = fs::symlink_metadata(path)
+        .map_err(|_| "La imagen local ya no está disponible.".to_string())?;
+    if link_metadata.file_type().is_symlink() {
+        return Err("No se permiten enlaces simbólicos para miniaturas locales.".to_string());
+    }
+    if !link_metadata.is_file() {
+        return Err("La ruta indicada no corresponde a una imagen.".to_string());
+    }
+    let base_raw = download_dir.trim();
+    if base_raw.is_empty() {
+        return Err("La carpeta de descargas no está configurada.".to_string());
+    }
+    let base = fs::canonicalize(base_raw)
+        .map_err(|_| "La carpeta de descargas permitida no está disponible.".to_string())?;
+    let canonical =
+        fs::canonicalize(path).map_err(|_| "La imagen local ya no está disponible.".to_string())?;
+    if !canonical.starts_with(&base) {
+        return Err("La imagen está fuera de la carpeta de descargas permitida.".to_string());
+    }
+    if !is_local_image_extension(&canonical) {
+        return Err("Formato de imagen no permitido.".to_string());
+    }
+    let metadata =
+        fs::metadata(&canonical).map_err(|_| "No se pudo leer la imagen local.".to_string())?;
+    if !metadata.is_file() {
+        return Err("La ruta indicada no corresponde a una imagen.".to_string());
+    }
+    if metadata.len() == 0 || metadata.len() > max_source_bytes {
+        return Err("La imagen local excede el tamaño permitido.".to_string());
+    }
+    let cache_key = local_thumbnail_cache_key(
+        key_hint.trim(),
+        &canonical,
+        metadata.len(),
+        metadata.modified().ok(),
+    );
+    Ok(ValidatedLocalImage {
+        path: canonical,
+        cache_key,
+    })
+}
+
+pub fn validate_local_image_task_with_limit(
+    task: &DownloadTask,
+    download_dir: &str,
+    max_source_bytes: u64,
+) -> Result<ValidatedLocalImage, String> {
+    if !matches!(task.status, TaskStatus::Completed) {
+        return Err("Solo se pueden generar miniaturas de tareas completadas.".to_string());
+    }
+    let base_raw = download_dir.trim();
+    if base_raw.is_empty() {
+        return Err("La carpeta de descargas no está configurada.".to_string());
+    }
+    let target_raw = local_image_source_path(task);
+    if target_raw.is_empty() {
+        return Err("La tarea no tiene una ruta de imagen válida.".to_string());
+    }
+    validate_local_image_path_with_limit(
+        Path::new(target_raw),
+        base_raw,
+        &task.id,
+        max_source_bytes,
+    )
+}
+fn generate_local_thumbnail_jpeg(path: &Path, max_edge: u32) -> Option<Vec<u8>> {
+    let image = image::open(path).ok()?;
+    if image.width() == 0 || image.height() == 0 {
+        return None;
+    }
+    let resized = if image.width() > max_edge || image.height() > max_edge {
+        image.thumbnail(max_edge, max_edge)
+    } else {
+        image
+    };
+    let rgb = resized.to_rgb8();
+    let mut bytes = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 82);
+    encoder
+        .encode_image(&image::DynamicImage::ImageRgb8(rgb))
+        .ok()?;
+    if bytes.is_empty() {
+        None
+    } else {
+        Some(bytes)
+    }
 }
 
 /// Devuelve los campos de miniatura normalizados para tareas/paquetes.
@@ -366,6 +546,20 @@ impl ThumbnailCache {
         self.store_bytes(&key, &bytes).ok()?;
         self.read_cached_data_uri(&key)
     }
+
+    /// Devuelve la Data URI de la miniatura local generada (o cacheada).
+    /// Genera un JPEG ligero <= 240x240 en la misma caché LRU.
+    pub fn get_or_generate_local_data_uri(&self, source: &ValidatedLocalImage) -> Option<String> {
+        if let Some(data_uri) = self.read_cached_data_uri(&source.cache_key) {
+            return Some(data_uri);
+        }
+        let bytes = generate_local_thumbnail_jpeg(&source.path, LOCAL_THUMBNAIL_MAX_EDGE)?;
+        if bytes.len() > self.max_file_bytes {
+            return None;
+        }
+        self.store_bytes(&source.cache_key, &bytes).ok()?;
+        self.read_cached_data_uri(&source.cache_key)
+    }
 }
 
 #[cfg(test)]
@@ -461,5 +655,151 @@ mod tests {
         let removed = cache.clear().unwrap();
         assert_eq!(removed, 2);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    fn make_local_image_task(id: &str, path: &Path, status: TaskStatus) -> DownloadTask {
+        DownloadTask {
+            id: id.to_string(),
+            provider: "Pixiv".to_string(),
+            url: "https://example.test/image".to_string(),
+            title: format!("Imagen {id}"),
+            page: 1,
+            page_count: 1,
+            file_name: path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            dest_path: path.to_string_lossy().into_owned(),
+            headers: std::collections::HashMap::new(),
+            status,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            error: None,
+            attempts: 0,
+            courtesy_delay_ms: 0,
+            created_at: 0,
+            group_id: "group-test".to_string(),
+            group_title: "Lote".to_string(),
+            group_dir: String::new(),
+            post_process: None,
+            thumbnail_url: None,
+            thumbnail_cache_key: None,
+            audio_only: false,
+            audio_format: None,
+            audio_quality: None,
+            embed_metadata: true,
+            embed_thumbnail: true,
+            youtube_quality: None,
+            youtube_cookies_browser: None,
+            priority: crate::models::TaskPriority::Normal,
+            queue_order: 0,
+        }
+    }
+
+    fn save_test_png(path: &Path, width: u32, height: u32, seed: u8) {
+        let mut image = image::RgbaImage::new(width, height);
+        for (x, y, pixel) in image.enumerate_pixels_mut() {
+            let value = seed
+                .wrapping_add((x % 251) as u8)
+                .wrapping_add((y % 241) as u8);
+            *pixel = image::Rgba([value, value.wrapping_mul(3), value.wrapping_mul(7), 255]);
+        }
+        image.save(path).unwrap();
+    }
+
+    #[test]
+    fn test_local_thumbnail_rejects_paths_outside_download_dir() {
+        let root = temp_cache_dir("local-security");
+        let downloads = root.join("downloads");
+        let outside = root.join("outside");
+        fs::create_dir_all(&downloads).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let outside_image = outside.join("secret.png");
+        save_test_png(&outside_image, 12, 12, 1);
+        let inside_image = downloads.join("inside.png");
+        save_test_png(&inside_image, 12, 12, 2);
+        let dir_text = downloads.to_string_lossy().into_owned();
+
+        let outside_task = make_local_image_task("outside", &outside_image, TaskStatus::Completed);
+        assert!(validate_local_image_task(&outside_task, &dir_text).is_err());
+
+        let traversal = downloads.join("..").join("outside").join("secret.png");
+        let traversal_task = make_local_image_task("traversal", &traversal, TaskStatus::Completed);
+        assert!(validate_local_image_task(&traversal_task, &dir_text).is_err());
+
+        let queued_task = make_local_image_task("queued", &inside_image, TaskStatus::Queued);
+        assert!(validate_local_image_task(&queued_task, &dir_text).is_err());
+
+        let not_image = downloads.join("file.exe");
+        fs::write(&not_image, b"not an image").unwrap();
+        let exe_task = make_local_image_task("exe", &not_image, TaskStatus::Completed);
+        assert!(validate_local_image_task(&exe_task, &dir_text).is_err());
+
+        let valid_task = make_local_image_task("inside", &inside_image, TaskStatus::Completed);
+        let validated = validate_local_image_task(&valid_task, &dir_text).unwrap();
+        assert!(validated
+            .path
+            .starts_with(fs::canonicalize(&downloads).unwrap()));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn test_local_thumbnail_caches_resized_image_within_lru_quota() {
+        let root = temp_cache_dir("local-cache");
+        let downloads = root.join("downloads");
+        fs::create_dir_all(&downloads).unwrap();
+        let first_source = downloads.join("first.png");
+        let second_source = downloads.join("second.png");
+        save_test_png(&first_source, 800, 600, 17);
+        fs::copy(&first_source, &second_source).unwrap();
+        let dir_text = downloads.to_string_lossy().into_owned();
+        let first_task = make_local_image_task("first", &first_source, TaskStatus::Completed);
+        let second_task = make_local_image_task("second", &second_source, TaskStatus::Completed);
+        let first_validated = validate_local_image_task(&first_task, &dir_text).unwrap();
+        let second_validated = validate_local_image_task(&second_task, &dir_text).unwrap();
+
+        let probe_dir = root.join("probe-cache");
+        let probe_cache =
+            ThumbnailCache::with_limits(&probe_dir, 8 * 1024 * 1024, THUMBNAIL_MAX_FILE_BYTES);
+        let data_uri = probe_cache
+            .get_or_generate_local_data_uri(&first_validated)
+            .expect("debe generar miniatura local");
+        assert!(data_uri.starts_with("data:image/jpeg;base64,"));
+        let generated = probe_cache
+            .read_cached_bytes(&first_validated.cache_key)
+            .unwrap();
+        let decoded = image::load_from_memory(&generated).unwrap();
+        assert!(decoded.width() <= LOCAL_THUMBNAIL_MAX_EDGE);
+        assert!(decoded.height() <= LOCAL_THUMBNAIL_MAX_EDGE);
+        assert_eq!(
+            probe_cache
+                .get_or_generate_local_data_uri(&first_validated)
+                .unwrap(),
+            data_uri
+        );
+        let _ = fs::remove_dir_all(&probe_dir);
+
+        let quota = generated.len() as u64 + (generated.len() as u64 / 2).max(1);
+        let cache_dir = root.join("cache");
+        let cache = ThumbnailCache::with_limits(&cache_dir, quota, THUMBNAIL_MAX_FILE_BYTES);
+        assert!(cache
+            .get_or_generate_local_data_uri(&first_validated)
+            .is_some());
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(cache
+            .get_or_generate_local_data_uri(&second_validated)
+            .is_some());
+        let total: u64 = fs::read_dir(&cache_dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| entry.metadata().ok())
+            .filter(|metadata| metadata.is_file())
+            .map(|metadata| metadata.len())
+            .sum();
+        assert!(total <= quota, "la caché local debe respetar la cuota LRU");
+        assert!(cache
+            .read_cached_bytes(&second_validated.cache_key)
+            .is_some());
+        let _ = fs::remove_dir_all(root);
     }
 }

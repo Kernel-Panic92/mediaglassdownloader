@@ -42,10 +42,25 @@
   const GITHUB_ISSUES_URL = GITHUB_REPO_URL + "/issues";
   const GPL_LICENSE_URL = "https://www.gnu.org/licenses/gpl-3.0.html";
   const DOWNLOADS_FILTER_KEY = "mediaglass.downloads.filter";
+  const DOWNLOADS_TYPE_FILTER_KEY = "mediaglass.downloads.typeFilter";
+  const DOWNLOADS_SORT_KEY = "mediaglass.downloads.sort";
+  const DOWNLOADS_SORT_DIRECTION_KEY = "mediaglass.downloads.sortDirection";
+  const DOWNLOADS_SORT_OPTIONS = [
+    "manual",
+    "name",
+    "platform",
+    "media_type",
+    "size",
+    "status",
+    "created_at",
+  ];
+  const TASK_PRIORITIES = ["high", "normal", "low"];
   const THEME_STORAGE_KEY = "mediaglass.theme";
   const AUTO_UPDATE_CHECK_DELAY_MS = 5000;
-  const AUTO_UPDATE_CHECK_INTERVAL_MS = 12 * 60 * 60 * 1000;
+  const AUTO_UPDATE_CHECK_BETA_INTERVAL_MS = 30 * 60 * 1000;
+  const AUTO_UPDATE_CHECK_STABLE_INTERVAL_MS = 4 * 60 * 60 * 1000;
   const LAST_UPDATE_CHECK_KEY = "mediaglass.lastUpdateCheck";
+  const LAST_UPDATE_CHECK_VERSION_KEY = "mediaglass.lastUpdateCheckVersion";
   const DISMISSED_UPDATE_KEY = "dismissed_update_version";
   const HOSTER_CLASS_MAP = {
     mediafire: "mediafire",
@@ -75,11 +90,25 @@
   const AUTO_AUDIO_PLATFORMS = ["YouTube Music", "SoundCloud", "Bandcamp"];
   const AUDIO_FORMATS = ["mp3", "m4a", "opus", "flac"];
   const AUDIO_QUALITIES = ["best", "320", "192", "128"];
+  const AUDIO_MEDIA_EXTENSIONS = new Set([
+    "mp3",
+    "m4a",
+    "aac",
+    "opus",
+    "ogg",
+    "flac",
+    "wav",
+  ]);
+  const VIDEO_MEDIA_EXTENSIONS = new Set(["mp4", "webm", "mkv", "mov"]);
+  const IMAGE_MEDIA_EXTENSIONS = new Set(["png", "jpg", "jpeg", "webp", "gif"]);
   const SPEED_HISTORY_LIMIT = 120;
   const SPEED_CHART_WIDTH = 640;
   const SPEED_CHART_BASELINE = 128;
   const SPEED_CHART_TOP = 14;
   const DOWNLOADS_PAGE_SIZE = 80;
+  const LIBRARY_PAGE_SIZE = 60;
+  const LIBRARY_TABS = ["all", "audio", "playlists", "video", "images"];
+  const DOWNLOADS_TYPE_FILTERS = ["all", "audio", "video", "image", "other"];
   const GRABBER_PAGE_SIZE = 50;
   // Máximo de filas DOM por página del Capturador (tarjetas de paquete + tareas).
   const GRABBER_MAX_ROWS_PER_PAGE = 80;
@@ -97,6 +126,7 @@
 
   const state = {
     initialized: false,
+    themePreference: "system",
     pendingEvents: [],
     tasks: [],
     linkPackages: [],
@@ -141,6 +171,34 @@
     uiSuspended: false,
     dashboardDirty: false,
     filter: "all",
+    downloadsSortKey: "manual",
+    downloadsSortDirection: "asc",
+    downloadsTypeFilter: "all",
+    dragState: null,
+    dragCancel: null,
+    libraryTab: "all",
+    librarySearchQuery: "",
+    libraryPage: 0,
+    libraryPageCount: 1,
+    libraryAudioIds: [],
+    libraryRenderedKey: "",
+    libraryItems: [],
+    libraryLoaded: false,
+    libraryScanning: false,
+    libraryDirty: true,
+    libraryScanRequestId: 0,
+    libraryRevision: 0,
+    thumbnailDataCache: new Map(),
+    thumbnailPending: new Map(),
+    extractionStatus: new Map(),
+    extractPasswordTaskId: null,
+    archivePasswordsBusy: false,
+    extractionActionBusy: new Set(),
+    runtimeLimitsBusy: false,
+    runtimeLimitsPending: false,
+    groupActionBusy: new Set(),
+    speedLimitUnit: "KB",
+    lastEnabledSpeedKbps: 1024,
     omnibarTarget: "grabber",
     activeView: "dashboard",
     recentLogs: [],
@@ -149,7 +207,13 @@
       hasPixivToken: false,
       hasXSession: false,
       maxConcurrentDownloads: 2,
+      maxConnectionsPerDownload: 4,
       speedLimitKbps: 0,
+      autoExtract: false,
+      deleteAfterExtract: false,
+      createExtractSubfolder: true,
+      maxExtractSizeGb: 16,
+      archivePasswordsCount: 0,
       organizeByPlatform: true,
       minimizeToTray: true,
       clipboardMonitor: false,
@@ -188,6 +252,9 @@
     searchResults: [],
     dismissedUpdateVersion: "",
     autoUpdateTimer: null,
+    autoUpdateInterval: null,
+    autoUpdateInFlight: false,
+    autoUpdateSeq: 0,
     pixivBrowserOpening: false,
     pixivLoggingIn: false,
     pixivLoginSaving: false,
@@ -201,6 +268,8 @@
     accountsXCookiesKey: null,
     accountsXCookiesParams: null,
     accountsXCookiesError: false,
+    accountModalProvider: null,
+    accountModalReturnFocus: null,
     updatingCheck: false,
     updateChannelBusy: false,
     updateInfo: null,
@@ -269,6 +338,31 @@
       "select-all-checkbox",
       "queue-search-input",
       "queue-search-clear",
+      "downloads-type-filter",
+      "downloads-sort-select",
+      "library-search-input",
+      "library-search-clear",
+      "library-refresh-btn",
+      "library-refresh-label",
+      "library-audio-header",
+      "library-audio-title",
+      "library-play-all-btn",
+      "library-shuffle-all-btn",
+      "library-content",
+      "library-empty",
+      "library-empty-title",
+      "library-empty-text",
+      "library-pagination",
+      "library-prev-page",
+      "library-next-page",
+      "library-page-info",
+      "downloads-sort-direction",
+      "downloads-sort-direction-label",
+      "status-max-concurrent",
+      "status-max-connections",
+      "status-speed-toggle",
+      "status-speed-value",
+      "status-speed-unit",
       "stop-btn",
       "batch-bar",
       "batch-count",
@@ -319,10 +413,14 @@
       "accounts-pixiv-browser-btn",
       "accounts-pixiv-login-btn",
       "accounts-pixiv-login-label",
+      "accounts-pixiv-config-btn",
+      "accounts-pixiv-disconnect-btn",
       "accounts-x-status",
       "accounts-x-login-btn",
       "accounts-x-login-label",
       "accounts-x-forget-btn",
+      "accounts-x-config-btn",
+      "accounts-x-disconnect-btn",
       "accounts-x-login-status",
       "accounts-x-login-status-text",
       "accounts-x-auth-token",
@@ -331,11 +429,20 @@
       "accounts-x-import-cookies-btn",
       "accounts-x-cookies-file",
       "accounts-x-cookies-status",
+      "accounts-youtube-config-btn",
+      "accounts-youtube-cookies-status",
       "accounts-ytdlp-status",
       "accounts-youtube-browser",
       "accounts-ytdlp-version",
+      "accounts-ytdlp-update-btn",
+      "account-config-modal",
+      "account-config-dialog",
+      "account-config-title",
+      "account-config-close",
+      "pref-theme",
       "pref-language",
       "pref-max-concurrent",
+      "pref-max-connections",
       "pref-speed-limit",
       "pref-youtube-quality",
       "pref-audio-format",
@@ -343,6 +450,20 @@
       "pref-embed-metadata",
       "pref-embed-thumbnail",
       "config-ffmpeg-status",
+      "pref-auto-extract",
+      "pref-create-extract-subfolder",
+      "pref-delete-after-extract",
+      "pref-max-extract-size",
+      "pref-archive-password-input",
+      "add-archive-password-btn",
+      "clear-archive-passwords-btn",
+      "archive-passwords-count",
+      "extract-password-modal",
+      "extract-password-close",
+      "extract-password-file",
+      "extract-password-input",
+      "extract-password-cancel",
+      "extract-password-confirm",
       "pref-organize",
       "pref-minimize-tray",
       "pref-notifications",
@@ -472,7 +593,11 @@
         showToast(message || t("player.playbackError"), "error");
       },
       openExternal: (taskId) => {
-        void handleOpenTaskFile(taskId);
+        if (typeof taskId === "string" && taskId.startsWith("library:")) {
+          void handleOpenLibraryFile(taskId.slice("library:".length));
+        } else {
+          void handleOpenTaskFile(taskId);
+        }
       },
     });
   }
@@ -483,7 +608,12 @@
     initPlayer();
     state.dismissedUpdateVersion = readDismissedUpdateVersion();
     state.filter = readStoredFilter() || "all";
+    state.downloadsSortKey = readStoredDownloadsSortKey();
+    state.downloadsSortDirection = readStoredDownloadsSortDirection();
+    state.downloadsTypeFilter = readStoredDownloadsTypeFilter();
     syncFilterPills();
+    syncDownloadsSortControls();
+    syncRuntimeLimitControls();
     if (I18N) {
       I18N.onChange(() => {
         document.documentElement.lang = activeLocale();
@@ -524,7 +654,7 @@
     updateAllUi();
     refreshYtDlpVersion();
     refreshFfmpegStatus();
-    scheduleStartupUpdateCheck();
+    scheduleAutoUpdateCheck();
   }
 
   async function attachBackendListeners() {
@@ -566,6 +696,9 @@
     });
     await listen("config-updated", (event) => {
       routeBackendEvent({ type: "config-updated", payload: event ? event.payload : null });
+    });
+    await listen("extraction-progress", (event) => {
+      routeBackendEvent({ type: "extraction-progress", payload: event ? event.payload : null });
     });
     await listen("queue-control-updated", (event) => {
       routeBackendEvent({ type: "queue-control-updated", payload: event ? event.payload : null });
@@ -929,6 +1062,10 @@
       applyPublicConfigUpdate(event.payload);
       return;
     }
+    if (event.type === "extraction-progress") {
+      handleExtractionProgressEvent(event.payload);
+      return;
+    }
     if (event.type === "queue-control-updated") {
       state.control = normalizeControl(event.payload);
       syncQueueView();
@@ -986,8 +1123,13 @@
     state.accountsXCookiesKey = null;
     state.accountsXCookiesParams = null;
     state.accountsXCookiesError = false;
+    state.accountModalProvider = null;
+    state.accountModalReturnFocus = null;
     state.taskSpeeds.clear();
     state.selectedTaskIds.clear();
+    state.extractionStatus.clear();
+    state.extractPasswordTaskId = null;
+    state.extractionActionBusy.clear();
     state.pendingLogEntries = [];
     state.downloadsPage = 0;
     state.linkGrabberPage = 0;
@@ -1003,16 +1145,30 @@
     updateLinkGrabberUi();
     updateConfigUi();
     syncPreferencesInputs();
+    syncDownloadsSortControls();
+    syncDownloadsTypeFilterControl();
   }
 
   function normalizeConfig(config) {
     const source = config && typeof config === "object" ? config : {};
     const concurrencyRaw = Number(source.maxConcurrentDownloads);
     const concurrency = Number.isFinite(concurrencyRaw)
-      ? Math.max(1, Math.min(4, Math.round(concurrencyRaw)))
+      ? Math.max(1, Math.min(8, Math.round(concurrencyRaw)))
       : 2;
+    const connectionsRaw = Number(source.maxConnectionsPerDownload);
+    const connections = Number.isFinite(connectionsRaw)
+      ? Math.max(1, Math.min(16, Math.round(connectionsRaw)))
+      : 4;
     const speedRaw = Number(source.speedLimitKbps);
     const speedLimit = Number.isFinite(speedRaw) && speedRaw > 0 ? Math.round(speedRaw) : 0;
+    const maxExtractRaw = Number(source.maxExtractSizeGb);
+    const maxExtractSizeGb = Number.isFinite(maxExtractRaw)
+      ? Math.max(1, Math.min(256, Math.round(maxExtractRaw)))
+      : 16;
+    const archivePasswordsRaw = Number(source.archivePasswordsCount);
+    const archivePasswordsCount = Number.isFinite(archivePasswordsRaw) && archivePasswordsRaw > 0
+      ? Math.round(archivePasswordsRaw)
+      : 0;
     const browserRaw =
       typeof source.youtubeCookiesBrowser === "string"
         ? source.youtubeCookiesBrowser.trim().toLowerCase()
@@ -1038,7 +1194,13 @@
       hasPixivToken: Boolean(source.hasPixivToken),
       hasXSession: Boolean(source.hasXSession),
       maxConcurrentDownloads: concurrency,
+      maxConnectionsPerDownload: connections,
       speedLimitKbps: speedLimit,
+      autoExtract: Boolean(source.autoExtract),
+      deleteAfterExtract: Boolean(source.deleteAfterExtract),
+      createExtractSubfolder: source.createExtractSubfolder !== false,
+      maxExtractSizeGb,
+      archivePasswordsCount,
       organizeByPlatform: source.organizeByPlatform !== false,
       minimizeToTray: source.minimizeToTray !== false,
       clipboardMonitor: Boolean(source.clipboardMonitor),
@@ -1077,7 +1239,12 @@
     for (const input of [
       els.folderInput,
       els.prefMaxConcurrent,
+      els.prefMaxConnections,
       els.prefSpeedLimit,
+      els.prefAutoExtract,
+      els.prefCreateExtractSubfolder,
+      els.prefDeleteAfterExtract,
+      els.prefMaxExtractSize,
       els.prefYoutubeQuality,
       els.prefAudioFormat,
       els.prefAudioQuality,
@@ -1098,6 +1265,56 @@
     }
     if (els.prefLanguage) {
       els.prefLanguage.addEventListener("change", handleLanguageChange);
+    }
+    if (els.downloadsTypeFilter) {
+      els.downloadsTypeFilter.addEventListener("change", handleDownloadsTypeFilterChange);
+    }
+    for (const tab of document.querySelectorAll(".library-tab")) {
+      tab.addEventListener("click", () => {
+        setLibraryTab(tab.dataset.libraryTab || "all");
+      });
+    }
+    if (els.librarySearchInput) {
+      els.librarySearchInput.addEventListener("input", handleLibrarySearchInput);
+    }
+    if (els.librarySearchClear) {
+      els.librarySearchClear.addEventListener("click", handleLibrarySearchClear);
+    }
+    if (els.libraryRefreshBtn) {
+      els.libraryRefreshBtn.addEventListener("click", handleLibraryRefresh);
+    }
+    if (els.libraryPrevPage) {
+      els.libraryPrevPage.addEventListener("click", () => changeLibraryPage(-1));
+    }
+    if (els.libraryNextPage) {
+      els.libraryNextPage.addEventListener("click", () => changeLibraryPage(1));
+    }
+    if (els.libraryPlayAllBtn) {
+      els.libraryPlayAllBtn.addEventListener("click", () => playLibraryAudioQueue(false));
+    }
+    if (els.libraryShuffleAllBtn) {
+      els.libraryShuffleAllBtn.addEventListener("click", () => playLibraryAudioQueue(true));
+    }
+    if (els.downloadsSortSelect) {
+      els.downloadsSortSelect.addEventListener("change", handleDownloadsSortKeyChange);
+    }
+    if (els.downloadsSortDirection) {
+      els.downloadsSortDirection.addEventListener("click", handleDownloadsSortDirectionToggle);
+    }
+    if (els.statusMaxConcurrent) {
+      els.statusMaxConcurrent.addEventListener("change", handleRuntimeLimitControlChange);
+    }
+    if (els.statusMaxConnections) {
+      els.statusMaxConnections.addEventListener("change", handleRuntimeLimitControlChange);
+    }
+    if (els.statusSpeedToggle) {
+      els.statusSpeedToggle.addEventListener("click", handleSpeedLimitToggle);
+    }
+    if (els.statusSpeedValue) {
+      els.statusSpeedValue.addEventListener("change", handleRuntimeLimitControlChange);
+    }
+    if (els.statusSpeedUnit) {
+      els.statusSpeedUnit.addEventListener("change", handleSpeedUnitChange);
     }
     if (els.aboutKofiBtn) {
       els.aboutKofiBtn.addEventListener("click", handleOpenKofi);
@@ -1174,8 +1391,14 @@
     els.forgetTokenBtn.addEventListener("click", handleForgetToken);
     els.accountsPixivBrowserBtn.addEventListener("click", handlePixivBrowserLogin);
     els.accountsPixivLoginBtn.addEventListener("click", handlePixivLogin);
+    if (els.accountsPixivDisconnectBtn) {
+      els.accountsPixivDisconnectBtn.addEventListener("click", handleForgetToken);
+    }
     els.accountsXLoginBtn.addEventListener("click", handleXLogin);
     els.accountsXForgetBtn.addEventListener("click", handleXForget);
+    if (els.accountsXDisconnectBtn) {
+      els.accountsXDisconnectBtn.addEventListener("click", handleXForget);
+    }
     els.accountsXSaveCookiesBtn.addEventListener("click", handleAccountsXSaveCookies);
     els.accountsXImportCookiesBtn.addEventListener("click", () => {
       if (els.accountsXCookiesFile) {
@@ -1186,6 +1409,24 @@
     els.accountsXCookiesFile.addEventListener("change", handleAccountsXImportCookies);
     els.accountsYoutubeBrowser.addEventListener("change", handleYoutubeBrowserChange);
     els.updateYtdlpBtn.addEventListener("click", handleUpdateYtDlp);
+    if (els.accountsYtdlpUpdateBtn) {
+      els.accountsYtdlpUpdateBtn.addEventListener("click", handleUpdateYtDlp);
+    }
+    for (const button of document.querySelectorAll("[data-account-configure]")) {
+      button.addEventListener("click", () => {
+        openAccountConfigModal(button.dataset.accountConfigure || "");
+      });
+    }
+    if (els.accountConfigModal) {
+      els.accountConfigModal.addEventListener("click", (event) => {
+        if (event.target === els.accountConfigModal) {
+          closeAccountConfigModal();
+        }
+      });
+    }
+    if (els.accountConfigClose) {
+      els.accountConfigClose.addEventListener("click", closeAccountConfigModal);
+    }
     if (els.youtubeQuality) {
       els.youtubeQuality.addEventListener("change", () => {
         state.qualityUserOverride = true;
@@ -1243,6 +1484,44 @@
     }
     if (els.deleteConfirmBtn) {
       els.deleteConfirmBtn.addEventListener("click", handleConfirmDelete);
+    }
+    if (els.addArchivePasswordBtn) {
+      els.addArchivePasswordBtn.addEventListener("click", handleAddArchivePassword);
+    }
+    if (els.clearArchivePasswordsBtn) {
+      els.clearArchivePasswordsBtn.addEventListener("click", handleClearArchivePasswords);
+    }
+    if (els.prefArchivePasswordInput) {
+      els.prefArchivePasswordInput.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          void handleAddArchivePassword();
+        }
+      });
+    }
+    if (els.extractPasswordModal) {
+      els.extractPasswordModal.addEventListener("click", (event) => {
+        if (event.target === els.extractPasswordModal) {
+          closeExtractPasswordModal();
+        }
+      });
+    }
+    if (els.extractPasswordClose) {
+      els.extractPasswordClose.addEventListener("click", closeExtractPasswordModal);
+    }
+    if (els.extractPasswordCancel) {
+      els.extractPasswordCancel.addEventListener("click", closeExtractPasswordModal);
+    }
+    if (els.extractPasswordConfirm) {
+      els.extractPasswordConfirm.addEventListener("click", handleExtractPasswordConfirm);
+    }
+    if (els.extractPasswordInput) {
+      els.extractPasswordInput.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          void handleExtractPasswordConfirm();
+        }
+      });
     }
 
     els.clearLogBtn.addEventListener("click", handleClearLog);
@@ -1307,6 +1586,9 @@
     if (els.themeToggle) {
       els.themeToggle.addEventListener("click", handleThemeToggle);
     }
+    if (els.prefTheme) {
+      els.prefTheme.addEventListener("change", handleThemePreferenceChange);
+    }
     if (els.downloadsPrevPage) {
       els.downloadsPrevPage.addEventListener("click", () => changeDownloadsPage(-1));
     }
@@ -1323,6 +1605,10 @@
     initTheme();
   }
 
+  function normalizeThemePreference(value) {
+    return value === "light" || value === "dark" ? value : "system";
+  }
+
   function getSystemTheme() {
     if (typeof window.matchMedia !== "function") {
       return "light";
@@ -1330,9 +1616,13 @@
     return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
   }
 
-  function getStoredTheme() {
-    const raw = readStorageValue(THEME_STORAGE_KEY);
-    return raw === "light" || raw === "dark" ? raw : null;
+  function getStoredThemePreference() {
+    return normalizeThemePreference(readStorageValue(THEME_STORAGE_KEY));
+  }
+
+  function resolveThemePreference(preference) {
+    const normalized = normalizeThemePreference(preference);
+    return normalized === "system" ? getSystemTheme() : normalized;
   }
 
   function currentTheme() {
@@ -1346,20 +1636,35 @@
     return normalized;
   }
 
+  function applyThemePreference(preference, persist) {
+    const normalized = normalizeThemePreference(preference);
+    state.themePreference = normalized;
+    if (persist) {
+      writeStorageValue(THEME_STORAGE_KEY, normalized);
+    }
+    applyTheme(resolveThemePreference(normalized));
+  }
+
   function handleThemeToggle() {
     const next = currentTheme() === "dark" ? "light" : "dark";
-    writeStorageValue(THEME_STORAGE_KEY, next);
-    applyTheme(next);
+    applyThemePreference(next, true);
+  }
+
+  function handleThemePreferenceChange() {
+    if (!els.prefTheme) {
+      return;
+    }
+    applyThemePreference(els.prefTheme.value, true);
   }
 
   function initTheme() {
-    applyTheme(getStoredTheme() || getSystemTheme());
+    applyThemePreference(getStoredThemePreference(), false);
     if (typeof window.matchMedia !== "function") {
       return;
     }
     const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
     const handleSystemChange = () => {
-      if (!getStoredTheme()) {
+      if (state.themePreference === "system") {
         applyTheme(getSystemTheme());
       }
     };
@@ -1371,16 +1676,22 @@
   }
 
   function updateThemeLabel() {
-    if (!els.themeLabel) {
-      return;
-    }
     const dark = currentTheme() === "dark";
     const label = dark ? t("common.dark") : t("common.light");
-    els.themeLabel.textContent = label;
+    if (els.themeLabel) {
+      els.themeLabel.textContent = label;
+    }
     if (els.themeToggle) {
       els.themeToggle.setAttribute("aria-pressed", dark ? "true" : "false");
       els.themeToggle.setAttribute("title", t("common.themeToggle"));
       els.themeToggle.setAttribute("aria-label", t("common.themeToggleAria", { theme: label }));
+      els.themeToggle.dataset.theme = currentTheme();
+    }
+    if (els.prefTheme) {
+      const preference = normalizeThemePreference(state.themePreference);
+      if (els.prefTheme.value !== preference) {
+        els.prefTheme.value = preference;
+      }
     }
   }
 
@@ -1457,11 +1768,17 @@
       els.saveTokenBtn,
       els.accountsPixivBrowserBtn,
       els.accountsPixivLoginBtn,
+      els.accountsPixivConfigBtn,
+      els.accountsPixivDisconnectBtn,
       els.accountsXLoginBtn,
       els.accountsXForgetBtn,
+      els.accountsXConfigBtn,
+      els.accountsXDisconnectBtn,
+      els.accountsYoutubeConfigBtn,
       els.accountsXSaveCookiesBtn,
       els.accountsXImportCookiesBtn,
       els.updateYtdlpBtn,
+      els.accountsYtdlpUpdateBtn,
       els.newDownloadBtn,
       els.pauseBtn,
       els.retryBtn,
@@ -1491,6 +1808,9 @@
     if (els.tokenInput) {
       els.tokenInput.disabled = true;
     }
+    for (const button of document.querySelectorAll("[data-account-configure]")) {
+      button.disabled = true;
+    }
     if (els.folderInput) {
       els.folderInput.disabled = true;
     }
@@ -1504,6 +1824,7 @@
     dashboard: { titleKey: "nav.titleDashboard", subtitleKey: "nav.subtitleDashboard" },
     linkgrabber: { titleKey: "nav.titleLinkgrabber", subtitleKey: "nav.subtitleLinkgrabber" },
     downloads: { titleKey: "nav.titleDownloads", subtitleKey: "nav.subtitleDownloads" },
+    library: { titleKey: "nav.titleLibrary", subtitleKey: "nav.subtitleLibrary" },
     log: { titleKey: "nav.titleLog", subtitleKey: "nav.subtitleLog" },
     accounts: { titleKey: "nav.titleAccounts", subtitleKey: "nav.subtitleAccounts" },
     config: { titleKey: "nav.titleConfig", subtitleKey: "nav.subtitleConfig" },
@@ -1517,6 +1838,10 @@
     if (state.searchOpen && state.activeView !== view) {
       closeSearchPanel();
     }
+    if (view !== "accounts" && isAccountConfigModalOpen()) {
+      closeAccountConfigModal();
+    }
+    const previousView = state.activeView;
     state.activeView = view;
     for (const panel of els.viewPanels) {
       panel.hidden = panel.dataset.viewPanel !== view;
@@ -1534,14 +1859,129 @@
     els.viewSubtitle.textContent = t(VIEW_META[view].subtitleKey);
     els.mainBody.classList.toggle("is-console", view === "log");
     els.mainBody.scrollTop = 0;
+    if (view === "library") {
+      ensureLibraryLoaded();
+    } else if (previousView === "library") {
+      teardownLibraryView();
+    }
+    if (view === "about") {
+      updateAboutUi();
+    }
     if (view === "log") {
       scrollLogsToBottom();
     }
     return true;
   }
 
+  const ACCOUNT_PROVIDER_NAMES = {
+    pixiv: "accounts.pixivName",
+    x: "accounts.xName",
+    youtube: "accounts.youtubeName",
+  };
+
+  function isAccountConfigModalOpen() {
+    return Boolean(els.accountConfigModal) && !els.accountConfigModal.hidden;
+  }
+
+  function clearAccountSensitiveInputs() {
+    if (els.tokenInput) {
+      els.tokenInput.value = "";
+    }
+    if (els.accountsXAuthToken) {
+      els.accountsXAuthToken.value = "";
+    }
+    if (els.accountsXCt0) {
+      els.accountsXCt0.value = "";
+    }
+  }
+
+  function setAccountConfigProvider(provider) {
+    const active = hasOwn(ACCOUNT_PROVIDER_NAMES, provider) ? provider : "";
+    state.accountModalProvider = active || null;
+    for (const section of document.querySelectorAll("[data-account-section]")) {
+      section.hidden = section.dataset.accountSection !== active;
+    }
+    if (els.accountConfigTitle) {
+      els.accountConfigTitle.textContent = active
+        ? t("accounts.modalTitle", { provider: t(ACCOUNT_PROVIDER_NAMES[active]) })
+        : t("accounts.configure");
+    }
+  }
+
+  function focusAccountConfigModal() {
+    const provider = state.accountModalProvider;
+    const section = provider
+      ? document.querySelector('[data-account-section="' + provider + '"]')
+      : null;
+    const target =
+      (section &&
+        section.querySelector(
+          "input:not([type='hidden']):not([disabled]), select:not([disabled]), button:not([hidden]):not([disabled])"
+        )) ||
+      els.accountConfigClose ||
+      els.accountConfigDialog;
+    if (target && typeof target.focus === "function") {
+      target.focus();
+    }
+  }
+
+  function openAccountConfigModal(provider) {
+    if (!els.accountConfigModal || !hasOwn(ACCOUNT_PROVIDER_NAMES, provider)) {
+      return;
+    }
+    state.accountModalReturnFocus =
+      document.activeElement && typeof document.activeElement.focus === "function"
+        ? document.activeElement
+        : null;
+    clearAccountSensitiveInputs();
+    setAccountConfigProvider(provider);
+    els.accountConfigModal.hidden = false;
+    updateAccountsUi();
+    updateAccountConfigModalTitle();
+    window.requestAnimationFrame(() => {
+      focusAccountConfigModal();
+    });
+  }
+
+  function updateAccountConfigModalTitle() {
+    if (!els.accountConfigTitle) {
+      return;
+    }
+    const provider = state.accountModalProvider;
+    els.accountConfigTitle.textContent =
+      provider && hasOwn(ACCOUNT_PROVIDER_NAMES, provider)
+        ? t("accounts.modalTitle", { provider: t(ACCOUNT_PROVIDER_NAMES[provider]) })
+        : t("accounts.configure");
+  }
+
+  function closeAccountConfigModal() {
+    if (!isAccountConfigModalOpen()) {
+      return;
+    }
+    clearAccountSensitiveInputs();
+    els.accountConfigModal.hidden = true;
+    state.accountModalProvider = null;
+    for (const section of document.querySelectorAll("[data-account-section]")) {
+      section.hidden = true;
+    }
+    const returnFocus = state.accountModalReturnFocus;
+    state.accountModalReturnFocus = null;
+    if (
+      returnFocus &&
+      returnFocus.isConnected &&
+      !returnFocus.disabled &&
+      typeof returnFocus.focus === "function"
+    ) {
+      returnFocus.focus();
+    }
+  }
+
   function isModalOpen() {
-    return Boolean(els.newDownloadModal) && !els.newDownloadModal.hidden;
+    return (
+      (Boolean(els.newDownloadModal) && !els.newDownloadModal.hidden) ||
+      isAccountConfigModalOpen() ||
+      isExtractPasswordModalOpen()
+    );
   }
 
   function openNewDownloadModal() {
@@ -2034,6 +2474,12 @@
   function handleGlobalKeydown(event) {
     const player = window.MediaGlassPlayer || null;
     if (event.key === "Escape") {
+      if (typeof state.dragCancel === "function") {
+        event.preventDefault();
+        const cancelDrag = state.dragCancel;
+        cancelDrag();
+        return;
+      }
       if (
         player &&
         typeof player.closePreviewIfOpen === "function" &&
@@ -2045,6 +2491,16 @@
       if (els.deleteModal && !els.deleteModal.hidden) {
         event.preventDefault();
         closeDeleteModal();
+        return;
+      }
+      if (isExtractPasswordModalOpen()) {
+        event.preventDefault();
+        closeExtractPasswordModal();
+        return;
+      }
+      if (isAccountConfigModalOpen()) {
+        event.preventDefault();
+        closeAccountConfigModal();
         return;
       }
       if (state.searchOpen) {
@@ -2421,6 +2877,1102 @@
   }
 
   /* ---------------------------------------------------------------------
+     Issue #28: ordenamiento, prioridades, lotes, drag & drop y límites
+     --------------------------------------------------------------------- */
+
+  function readStoredDownloadsSortKey() {
+    try {
+      const raw = window.localStorage.getItem(DOWNLOADS_SORT_KEY);
+      return raw && DOWNLOADS_SORT_OPTIONS.includes(raw) ? raw : "manual";
+    } catch (_error) {
+      return "manual";
+    }
+  }
+
+  function readStoredDownloadsSortDirection() {
+    try {
+      const raw = window.localStorage.getItem(DOWNLOADS_SORT_DIRECTION_KEY);
+      return raw === "desc" ? "desc" : "asc";
+    } catch (_error) {
+      return "asc";
+    }
+  }
+
+  function persistDownloadsSort() {
+    try {
+      window.localStorage.setItem(DOWNLOADS_SORT_KEY, state.downloadsSortKey);
+      window.localStorage.setItem(DOWNLOADS_SORT_DIRECTION_KEY, state.downloadsSortDirection);
+    } catch (_error) {
+      // localStorage puede no estar disponible; el orden sigue activo en memoria.
+    }
+  }
+
+  function syncDownloadsSortControls() {
+    if (els.downloadsSortSelect) {
+      els.downloadsSortSelect.value = state.downloadsSortKey;
+    }
+    if (els.downloadsSortDirection) {
+      els.downloadsSortDirection.dataset.direction = state.downloadsSortDirection;
+      els.downloadsSortDirection.setAttribute(
+        "aria-label",
+        t("downloads.sortDirectionAria", {
+          direction: state.downloadsSortDirection === "desc" ? "Desc" : "Asc",
+        })
+      );
+    }
+    if (els.downloadsSortDirectionLabel) {
+      els.downloadsSortDirectionLabel.textContent =
+        state.downloadsSortDirection === "desc"
+          ? t("downloads.sortDirectionDesc")
+          : t("downloads.sortDirectionAsc");
+    }
+  }
+
+  function readStoredDownloadsTypeFilter() {
+    try {
+      const raw = window.localStorage.getItem(DOWNLOADS_TYPE_FILTER_KEY);
+      return raw && DOWNLOADS_TYPE_FILTERS.includes(raw) ? raw : "all";
+    } catch (_error) {
+      return "all";
+    }
+  }
+
+  function persistDownloadsTypeFilter(filter) {
+    try {
+      window.localStorage.setItem(DOWNLOADS_TYPE_FILTER_KEY, filter);
+    } catch (_error) {
+      // localStorage puede no estar disponible; el filtro sigue activo en memoria.
+    }
+  }
+
+  function syncDownloadsTypeFilterControl() {
+    if (els.downloadsTypeFilter && els.downloadsTypeFilter.value !== state.downloadsTypeFilter) {
+      els.downloadsTypeFilter.value = state.downloadsTypeFilter;
+    }
+  }
+
+  function handleDownloadsTypeFilterChange() {
+    const raw = els.downloadsTypeFilter ? els.downloadsTypeFilter.value : "all";
+    state.downloadsTypeFilter = DOWNLOADS_TYPE_FILTERS.includes(raw) ? raw : "all";
+    state.downloadsPage = 0;
+    persistDownloadsTypeFilter(state.downloadsTypeFilter);
+    syncDownloadsTypeFilterControl();
+    applyVisibility();
+  }
+
+  function handleDownloadsSortKeyChange() {
+    const raw = els.downloadsSortSelect ? els.downloadsSortSelect.value : "manual";
+    state.downloadsSortKey = DOWNLOADS_SORT_OPTIONS.includes(raw) ? raw : "manual";
+    state.downloadsPage = 0;
+    persistDownloadsSort();
+    syncDownloadsSortControls();
+    applyVisibility();
+    updateDragHandleState();
+  }
+
+  function handleDownloadsSortDirectionToggle() {
+    state.downloadsSortDirection = state.downloadsSortDirection === "desc" ? "asc" : "desc";
+    state.downloadsPage = 0;
+    persistDownloadsSort();
+    syncDownloadsSortControls();
+    applyVisibility();
+    updateDragHandleState();
+  }
+
+  function normalizeTaskPriority(value) {
+    const normalized = String(value || "").toLowerCase();
+    return TASK_PRIORITIES.includes(normalized) ? normalized : "normal";
+  }
+
+  function taskPriority(task) {
+    return normalizeTaskPriority(task ? task.priority : "normal");
+  }
+
+  function taskPriorityLabel(task) {
+    const priority = taskPriority(task);
+    if (priority === "high") {
+      return t("downloads.priorityHigh");
+    }
+    if (priority === "low") {
+      return t("downloads.priorityLow");
+    }
+    return t("downloads.priorityNormal");
+  }
+
+  function taskQueueOrderValue(task) {
+    const value = Number(task && task.queue_order);
+    return Number.isFinite(value) ? value : 0;
+  }
+
+  function priorityRank(priority) {
+    const normalized = normalizeTaskPriority(priority);
+    return normalized === "high" ? 2 : normalized === "low" ? 0 : 1;
+  }
+
+  function taskStatusRank(task) {
+    const key = statusInfo(task.status).key;
+    const ranks = { downloading: 0, queued: 1, paused: 2, failed: 3, completed: 4 };
+    return hasOwn(ranks, key) ? ranks[key] : 5;
+  }
+
+  function classifyTaskMediaType(task) {
+    if (!task) {
+      return "other";
+    }
+    if (task.audio_only === true) {
+      return "audio";
+    }
+    const value =
+      taskOpenablePath(task) ||
+      (typeof task.file_name === "string" && task.file_name) ||
+      (typeof task.dest_path === "string" && task.dest_path) ||
+      "";
+    const match = /\.([a-z0-9]+)$/i.exec(String(value).trim());
+    const extension = match ? match[1].toLowerCase() : "";
+    if (AUDIO_MEDIA_EXTENSIONS.has(extension)) {
+      return "audio";
+    }
+    if (VIDEO_MEDIA_EXTENSIONS.has(extension)) {
+      return "video";
+    }
+    if (IMAGE_MEDIA_EXTENSIONS.has(extension)) {
+      return "image";
+    }
+    return "other";
+  }
+
+  function taskMediaTypeKey(task) {
+    return classifyTaskMediaType(task);
+  }
+
+  function taskSortText(task) {
+    const title = typeof task.title === "string" && task.title.trim() ? task.title.trim() : "";
+    const fileName = typeof task.file_name === "string" ? task.file_name.trim() : "";
+    return normalizeSearchText(title || fileName || task.id || "");
+  }
+
+  function compareTasksBySort(left, right, key) {
+    if (key === "name") {
+      return taskSortText(left).localeCompare(taskSortText(right));
+    }
+    if (key === "platform") {
+      const leftPlatform = normalizeSearchText(left.provider || "");
+      const rightPlatform = normalizeSearchText(right.provider || "");
+      return leftPlatform.localeCompare(rightPlatform);
+    }
+    if (key === "media_type") {
+      return taskMediaTypeKey(left).localeCompare(taskMediaTypeKey(right));
+    }
+    if (key === "size") {
+      const leftSize =
+        Number(left.total_bytes) > 0 ? Number(left.total_bytes) : Number(left.downloaded_bytes) || 0;
+      const rightSize =
+        Number(right.total_bytes) > 0 ? Number(right.total_bytes) : Number(right.downloaded_bytes) || 0;
+      return leftSize - rightSize;
+    }
+    if (key === "status") {
+      return taskStatusRank(left) - taskStatusRank(right);
+    }
+    if (key === "created_at") {
+      return (Number(left.created_at) || 0) - (Number(right.created_at) || 0);
+    }
+    if (key === "manual") {
+      // Espeja el orden real de claim_next: prioridad (alta -> normal -> baja)
+      // y, a igual prioridad, queue_order ascendente.
+      const priorityDiff =
+        priorityRank(taskPriority(right)) - priorityRank(taskPriority(left));
+      if (priorityDiff !== 0) {
+        return priorityDiff;
+      }
+      const manualOrderDiff = taskQueueOrderValue(left) - taskQueueOrderValue(right);
+      if (manualOrderDiff !== 0) {
+        return manualOrderDiff;
+      }
+      return String(left.id || "").localeCompare(String(right.id || ""));
+    }
+    const orderDiff = taskQueueOrderValue(left) - taskQueueOrderValue(right);
+    if (orderDiff !== 0) {
+      return orderDiff;
+    }
+    return String(left.id || "").localeCompare(String(right.id || ""));
+  }
+
+  function sortedTaskEntries() {
+    const entries = filteredTaskEntries();
+    const key = state.downloadsSortKey;
+    const direction = state.downloadsSortDirection === "desc" ? -1 : 1;
+    return entries.sort((left, right) => {
+      const primary = compareTasksBySort(left.task, right.task, key);
+      if (primary !== 0) {
+        return primary * direction;
+      }
+      // Desempate estable por orden manual/id para que el DOM no baile.
+      const manual = compareTasksBySort(left.task, right.task, "manual");
+      if (manual !== 0) {
+        return manual;
+      }
+      return String(left.task.id).localeCompare(String(right.task.id));
+    });
+  }
+
+  function manualTaskIds(descending) {
+    const indexed = state.tasks.map((task, index) => ({ task, index }));
+    indexed.sort((left, right) => {
+      const diff = compareTasksBySort(left.task, right.task, "manual");
+      if (diff !== 0) {
+        return diff;
+      }
+      return left.index - right.index;
+    });
+    const ids = indexed.map((entry) => entry.task.id);
+    return descending ? ids.reverse() : ids;
+  }
+
+  function clearDropIndicators() {
+    for (const refs of state.groupElements.values()) {
+      if (refs.root) {
+        refs.root.classList.remove("is-drop-before", "is-drop-after");
+      }
+    }
+    for (const refs of state.taskElements.values()) {
+      if (refs.root) {
+        refs.root.classList.remove("is-drop-before", "is-drop-after");
+      }
+    }
+  }
+
+  function applyDragHandleState(handle) {
+    if (!handle) {
+      return;
+    }
+    const manual = state.downloadsSortKey === "manual";
+    const title = manual
+      ? t("downloads.dragHandleTitle")
+      : t("downloads.dragHandleDisabledTitle");
+    handle.classList.toggle("is-disabled", !manual);
+    handle.setAttribute("aria-disabled", manual ? "false" : "true");
+    handle.tabIndex = manual ? 0 : -1;
+    handle.setAttribute("title", title);
+    handle.setAttribute("aria-label", title);
+  }
+
+  function updateDragHandleState() {
+    for (const refs of state.groupElements.values()) {
+      applyDragHandleState(refs.dragHandle);
+    }
+    for (const refs of state.taskElements.values()) {
+      applyDragHandleState(refs.dragHandle);
+    }
+  }
+
+  function setupDragAndDrop(root, handle, dragPayload, targetPayload) {
+    if (!root || !handle) {
+      return;
+    }
+    const DRAG_THRESHOLD_PX = 4;
+    const AUTO_SCROLL_EDGE_PX = 56;
+    const BODY_DRAGGING_CLASS = "is-reorder-dragging";
+    let pointerId = null;
+    let startX = 0;
+    let startY = 0;
+    let dragging = false;
+    let activeTarget = null;
+    let dropAfter = false;
+    let ghostEl = null;
+    let ghostFrame = null;
+    let ghostX = 0;
+    let ghostY = 0;
+    let lastPointerX = 0;
+    let lastPointerY = 0;
+
+    const manualActive = () => state.downloadsSortKey === "manual";
+
+    const targetInfoForRoot = (targetRoot) => {
+      if (!targetRoot) {
+        return null;
+      }
+      if (targetRoot === root) {
+        return targetPayload();
+      }
+      if (state.dragState && state.dragState.kind === "group") {
+        const groupId = targetRoot.dataset ? targetRoot.dataset.groupId : "";
+        return groupId ? { kind: "group", id: groupId } : null;
+      }
+      const taskId = targetRoot.dataset ? targetRoot.dataset.taskId : "";
+      return taskId ? { kind: "task", id: taskId } : null;
+    };
+
+    const clearActiveTarget = () => {
+      if (activeTarget) {
+        activeTarget.classList.remove("is-drop-before", "is-drop-after");
+        activeTarget = null;
+      }
+      dropAfter = false;
+    };
+
+    const resolveDropTarget = (clientX, clientY) => {
+      if (!state.dragState) {
+        return null;
+      }
+      const element = document.elementFromPoint(clientX, clientY);
+      if (!element || typeof element.closest !== "function") {
+        return null;
+      }
+      if (state.dragState.kind === "group") {
+        const candidate = element.closest(".group-card");
+        if (
+          !candidate ||
+          candidate === root ||
+          !els.groupList.contains(candidate) ||
+          !candidate.dataset.groupId
+        ) {
+          return null;
+        }
+        return candidate;
+      }
+      if (state.dragState.kind === "task") {
+        const candidate = element.closest(".task-item");
+        if (!candidate || candidate === root || !candidate.dataset.taskId) {
+          return null;
+        }
+        return candidate;
+      }
+      return null;
+    };
+
+    const updateDropTarget = (clientX, clientY) => {
+      if (!dragging || !state.dragState) {
+        return;
+      }
+      const candidate = resolveDropTarget(clientX, clientY);
+      if (!candidate) {
+        clearActiveTarget();
+        return;
+      }
+      if (candidate !== activeTarget) {
+        clearActiveTarget();
+        activeTarget = candidate;
+      }
+      const rect = candidate.getBoundingClientRect();
+      dropAfter = clientY > rect.top + rect.height / 2;
+      candidate.classList.toggle("is-drop-before", !dropAfter);
+      candidate.classList.toggle("is-drop-after", dropAfter);
+    };
+
+    const createDragGhost = (kind) => {
+      const ghost = makeElement("div", "drag-ghost drag-ghost-" + kind);
+      ghost.setAttribute("aria-hidden", "true");
+      const mark = makeElement("span", "drag-ghost-mark", "⋮⋮");
+      const copy = makeElement("span", "drag-ghost-copy");
+      const titleSource = root.querySelector(
+        kind === "group" ? ".group-title" : ".task-title"
+      );
+      const titleText =
+        (titleSource && titleSource.textContent ? titleSource.textContent.trim() : "") ||
+        (root.dataset
+          ? kind === "group"
+            ? root.dataset.groupId || ""
+            : root.dataset.taskId || ""
+          : "") ||
+        t("downloads.dragHandleTitle");
+      copy.appendChild(makeElement("span", "drag-ghost-title", titleText));
+      const badgeSource =
+        kind === "group"
+          ? root.querySelector(".provider-badge")
+          : root.querySelector(".task-meta");
+      const badgeText =
+        badgeSource && badgeSource.textContent ? badgeSource.textContent.trim() : "";
+      if (badgeText) {
+        copy.appendChild(makeElement("span", "drag-ghost-badge", badgeText));
+      }
+      ghost.append(mark, copy);
+      document.body.appendChild(ghost);
+      return ghost;
+    };
+
+    const applyGhostTransform = () => {
+      if (ghostEl) {
+        ghostEl.style.transform =
+          "translate3d(" + Math.round(ghostX) + "px, " + Math.round(ghostY) + "px, 0)";
+      }
+    };
+
+    const stopGhostFrame = () => {
+      if (ghostFrame !== null) {
+        window.cancelAnimationFrame(ghostFrame);
+        ghostFrame = null;
+      }
+    };
+
+    const removeDragGhost = () => {
+      stopGhostFrame();
+      if (ghostEl) {
+        ghostEl.remove();
+        ghostEl = null;
+      }
+    };
+
+    const dragFrame = () => {
+      ghostFrame = null;
+      if (!dragging) {
+        return;
+      }
+      applyGhostTransform();
+      const scroller = els.mainBody;
+      if (scroller) {
+        const rect = scroller.getBoundingClientRect();
+        const topEdge = rect.top + AUTO_SCROLL_EDGE_PX;
+        const bottomEdge = rect.bottom - AUTO_SCROLL_EDGE_PX;
+        let delta = 0;
+        if (lastPointerY < topEdge) {
+          const strength = Math.min(1, (topEdge - lastPointerY) / AUTO_SCROLL_EDGE_PX);
+          delta = -Math.max(4, Math.round(strength * 22));
+        } else if (lastPointerY > bottomEdge) {
+          const strength = Math.min(1, (lastPointerY - bottomEdge) / AUTO_SCROLL_EDGE_PX);
+          delta = Math.max(4, Math.round(strength * 22));
+        }
+        if (delta !== 0) {
+          const previousScroll = scroller.scrollTop;
+          scroller.scrollTop = previousScroll + delta;
+          if (scroller.scrollTop !== previousScroll) {
+            updateDropTarget(lastPointerX, lastPointerY);
+          }
+        }
+      }
+      if (dragging) {
+        ghostFrame = window.requestAnimationFrame(dragFrame);
+      }
+    };
+
+    const scheduleGhostFrame = () => {
+      if (dragging && ghostFrame === null) {
+        ghostFrame = window.requestAnimationFrame(dragFrame);
+      }
+    };
+
+    const releasePointerCaptureSafe = (id) => {
+      if (id === null || id === undefined) {
+        return;
+      }
+      try {
+        if (
+          typeof handle.hasPointerCapture === "function" &&
+          handle.hasPointerCapture(id)
+        ) {
+          handle.releasePointerCapture(id);
+        }
+      } catch (_error) {
+        // El puntero ya no está activo; no hay captura que liberar.
+      }
+    };
+
+    const removeWindowListeners = () => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerCancel);
+    };
+
+    const cleanup = () => {
+      const id = pointerId;
+      pointerId = null;
+      dragging = false;
+      startX = 0;
+      startY = 0;
+      removeWindowListeners();
+      if (state.dragState && state.dragState.sourceRoot === root) {
+        state.dragState = null;
+      }
+      if (state.dragCancel === cancelDrag) {
+        state.dragCancel = null;
+      }
+      clearActiveTarget();
+      root.classList.remove("is-dragging");
+      clearDropIndicators();
+      document.body.classList.remove(BODY_DRAGGING_CLASS);
+      removeDragGhost();
+      releasePointerCaptureSafe(id);
+    };
+
+    const cancelDrag = () => {
+      cleanup();
+    };
+
+    function onPointerMove(event) {
+      if (pointerId === null || event.pointerId !== pointerId) {
+        return;
+      }
+      if (!manualActive()) {
+        cancelDrag();
+        return;
+      }
+      if (event.cancelable) {
+        event.preventDefault();
+      }
+      if (!dragging) {
+        const dx = event.clientX - startX;
+        const dy = event.clientY - startY;
+        if (dx * dx + dy * dy < DRAG_THRESHOLD_PX * DRAG_THRESHOLD_PX) {
+          return;
+        }
+        const payload = dragPayload();
+        if (!payload) {
+          cancelDrag();
+          return;
+        }
+        dragging = true;
+        state.dragState = {
+          kind: payload.kind,
+          id: payload.id,
+          sourceRoot: root,
+        };
+        root.classList.add("is-dragging");
+        document.body.classList.add(BODY_DRAGGING_CLASS);
+        ghostEl = createDragGhost(payload.kind);
+        ghostX = event.clientX + 14;
+        ghostY = event.clientY + 14;
+        applyGhostTransform();
+        scheduleGhostFrame();
+      }
+      lastPointerX = event.clientX;
+      lastPointerY = event.clientY;
+      ghostX = event.clientX + 14;
+      ghostY = event.clientY + 14;
+      scheduleGhostFrame();
+      updateDropTarget(event.clientX, event.clientY);
+    }
+
+    function onPointerUp(event) {
+      if (pointerId === null || event.pointerId !== pointerId) {
+        return;
+      }
+      if (event.cancelable) {
+        event.preventDefault();
+      }
+      if (dragging && manualActive()) {
+        updateDropTarget(event.clientX, event.clientY);
+        const dragInfo = state.dragState
+          ? { kind: state.dragState.kind, id: state.dragState.id }
+          : null;
+        const targetInfo = targetInfoForRoot(activeTarget);
+        const after = dropAfter;
+        const shouldCommit = Boolean(
+          dragInfo && targetInfo && activeTarget && activeTarget !== root
+        );
+        cleanup();
+        if (shouldCommit) {
+          void performReorderDrop(dragInfo, targetInfo, after);
+        }
+        return;
+      }
+      cleanup();
+    }
+
+    function onPointerCancel(event) {
+      if (pointerId === null || event.pointerId !== pointerId) {
+        return;
+      }
+      cancelDrag();
+    }
+
+    handle.addEventListener("pointerdown", (event) => {
+      if (!manualActive() || handle.classList.contains("is-disabled")) {
+        return;
+      }
+      if (event.pointerType === "mouse" && event.button !== 0) {
+        return;
+      }
+      if (pointerId !== null) {
+        return;
+      }
+      if (event.cancelable) {
+        event.preventDefault();
+      }
+      event.stopPropagation();
+      if (typeof state.dragCancel === "function") {
+        state.dragCancel();
+      }
+      pointerId = event.pointerId;
+      startX = event.clientX;
+      startY = event.clientY;
+      dragging = false;
+      activeTarget = null;
+      dropAfter = false;
+      state.dragCancel = cancelDrag;
+      try {
+        handle.setPointerCapture(pointerId);
+      } catch (_error) {
+        // En eventos sintéticos o navegadores sin captura, los listeners de
+        // window mantienen el arrastre activo hasta pointerup/pointercancel.
+      }
+      window.addEventListener("pointermove", onPointerMove, { passive: false });
+      window.addEventListener("pointerup", onPointerUp);
+      window.addEventListener("pointercancel", onPointerCancel);
+    });
+  }
+
+  function applyQueueTaskPatch(task, patch) {
+    if (!task || !patch || typeof patch !== "object") {
+      return;
+    }
+    if (hasOwn(patch, "priority")) {
+      task.priority = normalizeTaskPriority(patch.priority);
+    }
+    if (hasOwn(patch, "queue_order")) {
+      const order = Number(patch.queue_order);
+      if (Number.isFinite(order)) {
+        task.queue_order = order;
+      }
+    }
+    if (hasOwn(patch, "status")) {
+      task.status = patch.status;
+    }
+    if (hasOwn(patch, "error")) {
+      task.error = typeof patch.error === "string" ? patch.error : null;
+    }
+  }
+
+  function refreshQueueViewAfterDelta() {
+    if (state.uiSuspended) {
+      state.queueSyncPending = true;
+      scheduleVisualFlush();
+      return;
+    }
+    applyVisibility();
+    updateQueueSummary();
+    updateFilterCounts();
+    updateControls();
+    updateDashboard();
+    updateDashboardRecent();
+    refreshLibraryIfChanged();
+  }
+
+  function applyQueueMutationResponse(response, refresh = true) {
+    if (Array.isArray(response)) {
+      // Compatibilidad con respuestas antiguas: snapshot completo de tareas.
+      state.tasks = response.filter(isTaskLike);
+      rebuildGroups();
+      if (refresh) {
+        syncQueueView();
+      }
+      return true;
+    }
+    if (!response || typeof response !== "object") {
+      return false;
+    }
+    const updatedTasks = Array.isArray(response.updatedTasks)
+      ? response.updatedTasks
+      : Array.isArray(response.updated_tasks)
+        ? response.updated_tasks
+        : [];
+    const patches = Array.isArray(response.patches) ? response.patches : [];
+    if (updatedTasks.length === 0 && patches.length === 0) {
+      return true;
+    }
+    let needsResync = false;
+    for (const raw of updatedTasks) {
+      if (!isTaskLike(raw)) {
+        continue;
+      }
+      const existing = state.taskIndex.get(raw.id);
+      if (!existing) {
+        needsResync = true;
+        continue;
+      }
+      const wasLibraryCompleted = isCompletedLibraryTask(existing);
+      Object.assign(existing, raw);
+      if (isCompletedLibraryTask(existing) !== wasLibraryCompleted) {
+        handleLibraryCompletionChanged();
+      }
+      state.taskStatusKeys.set(existing.id, statusInfo(existing.status).key);
+      if (statusInfo(existing.status).key !== "downloading") {
+        state.taskSpeeds.delete(existing.id);
+      }
+    }
+    for (const patch of patches) {
+      if (!patch || typeof patch !== "object" || typeof patch.id !== "string") {
+        continue;
+      }
+      const existing = state.taskIndex.get(patch.id);
+      if (!existing) {
+        needsResync = true;
+        continue;
+      }
+      const wasLibraryCompleted = isCompletedLibraryTask(existing);
+      applyQueueTaskPatch(existing, patch);
+      if (isCompletedLibraryTask(existing) !== wasLibraryCompleted) {
+        handleLibraryCompletionChanged();
+      }
+      state.taskStatusKeys.set(existing.id, statusInfo(existing.status).key);
+      if (statusInfo(existing.status).key !== "downloading") {
+        state.taskSpeeds.delete(existing.id);
+      }
+    }
+    if (needsResync) {
+      void resyncRuntimeState();
+      return false;
+    }
+    if (refresh) {
+      refreshQueueViewAfterDelta();
+    }
+    return true;
+  }
+
+  async function performReorderDrop(dragInfo, targetInfo, after) {
+    if (state.downloadsSortKey !== "manual") {
+      return;
+    }
+    const taskById = (id) =>
+      state.tasks.find((task) => task.id === id) || state.taskIndex.get(id) || null;
+    const idsFor = (info, orderIds) => {
+      if (info.kind === "group") {
+        return orderIds.filter((id) => {
+          const task = taskById(id);
+          return task && taskGroupId(task) === info.id;
+        });
+      }
+      return orderIds.includes(info.id) && taskById(info.id) ? [info.id] : [];
+    };
+
+    let fullIds = manualTaskIds(false);
+    let dragIds = idsFor(dragInfo, fullIds);
+    let targetIds = idsFor(targetInfo, fullIds);
+    if (dragIds.length === 0 || targetIds.length === 0) {
+      return;
+    }
+    if (targetIds.some((id) => dragIds.includes(id))) {
+      return;
+    }
+
+    const targetTask = taskById(targetIds[0]);
+    if (!targetTask) {
+      return;
+    }
+    const targetPriority = taskPriority(targetTask);
+    const movedTasks = dragIds.map((id) => taskById(id)).filter(Boolean);
+    const prioritySyncNeeded = movedTasks.some(
+      (task) => taskPriority(task) !== targetPriority
+    );
+
+    try {
+      if (prioritySyncNeeded) {
+        // El orden manual agrupa por prioridad: sincronizamos la prioridad del
+        // elemento movido con la del destino para que caiga donde se soltó.
+        const priorityResult =
+          dragInfo.kind === "group"
+            ? await invoke("set_batch_priority", {
+                groupId: dragInfo.id,
+                priority: targetPriority,
+              })
+            : await invoke("set_task_priority", {
+                ids: [dragInfo.id],
+                priority: targetPriority,
+              });
+        if (Array.isArray(priorityResult) || (priorityResult && typeof priorityResult === "object")) {
+          applyQueueMutationResponse(priorityResult, false);
+        } else {
+          for (const id of dragIds) {
+            const task = state.taskIndex.get(id);
+            if (task) {
+              task.priority = targetPriority;
+            }
+          }
+        }
+        fullIds = manualTaskIds(false);
+        dragIds = idsFor(dragInfo, fullIds);
+        targetIds = idsFor(targetInfo, fullIds);
+        if (dragIds.length === 0 || targetIds.length === 0) {
+          return;
+        }
+        if (targetIds.some((id) => dragIds.includes(id))) {
+          return;
+        }
+      }
+
+      const backendAfter =
+        state.downloadsSortDirection === "desc" ? !Boolean(after) : Boolean(after);
+      const result = await invoke("move_queue_item", {
+        sourceKind: dragInfo.kind,
+        sourceId: dragInfo.id,
+        targetKind: targetInfo.kind,
+        targetId: targetInfo.id,
+        after: backendAfter,
+      });
+      applyQueueMutationResponse(result);
+    } catch (error) {
+      showToast(normalizeError(error), "error");
+      await resyncRuntimeState();
+    }
+  }
+
+  async function handleMoveToTop(target) {
+    const payload = {
+      ids: target && Array.isArray(target.ids) ? target.ids : null,
+      groupId: target && target.groupId ? target.groupId : null,
+    };
+    if (!payload.ids && !payload.groupId) {
+      return;
+    }
+    try {
+      const result = await invoke("move_to_top", payload);
+      if (applyQueueMutationResponse(result)) {
+        showToast(t("toast.movedToTop"), "success");
+      }
+    } catch (error) {
+      showToast(normalizeError(error), "error");
+      await resyncRuntimeState();
+    }
+  }
+
+  async function handleSetTaskPriority(taskId, priority) {
+    const normalized = normalizeTaskPriority(priority);
+    try {
+      const result = await invoke("set_task_priority", {
+        ids: [taskId],
+        priority: normalized,
+      });
+      if (applyQueueMutationResponse(result)) {
+        showToast(t("toast.priorityUpdated"), "success");
+      }
+    } catch (error) {
+      showToast(normalizeError(error), "error");
+      await resyncRuntimeState();
+    }
+  }
+
+  async function handleSetBatchPriority(groupId, priority) {
+    const normalized = normalizeTaskPriority(priority);
+    try {
+      const result = await invoke("set_batch_priority", {
+        groupId,
+        priority: normalized,
+      });
+      if (applyQueueMutationResponse(result)) {
+        showToast(t("toast.priorityUpdated"), "success");
+      }
+    } catch (error) {
+      showToast(normalizeError(error), "error");
+      await resyncRuntimeState();
+    }
+  }
+
+  async function handleBatchAction(groupId, action) {
+    if (!groupId || state.groupActionBusy.has(groupId)) {
+      return;
+    }
+    const command =
+      action === "pause"
+        ? "pause_batch"
+        : action === "resume"
+          ? "resume_batch"
+          : action === "cancel"
+            ? "cancel_batch"
+            : "";
+    if (!command) {
+      return;
+    }
+    state.groupActionBusy.add(groupId);
+    try {
+      const result = await invoke(command, { groupId });
+      if (action === "resume") {
+        state.control = "running";
+      }
+      applyQueueMutationResponse(result);
+      showToast(
+        action === "pause"
+          ? t("toast.batchPaused")
+          : action === "resume"
+            ? t("toast.batchResumed")
+            : t("toast.batchStopped"),
+        "success"
+      );
+    } catch (error) {
+      showToast(normalizeError(error), "error");
+      await resyncRuntimeState();
+    } finally {
+      state.groupActionBusy.delete(groupId);
+      if (state.groupIndex.has(groupId)) {
+        updateGroupCard(groupId);
+      }
+    }
+  }
+
+  function formatSpeedLimitForUnit(kbps, unit) {
+    const value = Number(kbps) || 0;
+    if (value <= 0) {
+      return "0";
+    }
+    if (unit === "MB") {
+      const megabytes = value / 1024;
+      return String(Math.round(megabytes * 1000) / 1000);
+    }
+    return String(Math.round(value));
+  }
+
+  function readSpeedInputKbps(unit) {
+    const raw = Number.parseFloat(els.statusSpeedValue ? els.statusSpeedValue.value : "0");
+    if (!Number.isFinite(raw) || raw < 0) {
+      return NaN;
+    }
+    const kbps = unit === "MB" ? Math.round(raw * 1024) : Math.round(raw);
+    return kbps;
+  }
+
+  function syncRuntimeLimitControls() {
+    if (!els.statusMaxConcurrent) {
+      return;
+    }
+    const config = state.config;
+    els.statusMaxConcurrent.value = String(config.maxConcurrentDownloads || 2);
+    if (els.statusMaxConnections) {
+      els.statusMaxConnections.value = String(config.maxConnectionsPerDownload || 4);
+    }
+    const enabled = Number(config.speedLimitKbps) > 0;
+    if (els.statusSpeedToggle) {
+      els.statusSpeedToggle.setAttribute("aria-checked", enabled ? "true" : "false");
+    }
+    if (els.statusSpeedUnit) {
+      els.statusSpeedUnit.value = state.speedLimitUnit;
+      els.statusSpeedUnit.disabled = !enabled;
+    }
+    if (els.statusSpeedValue) {
+      els.statusSpeedValue.disabled = !enabled;
+      els.statusSpeedValue.value = enabled
+        ? formatSpeedLimitForUnit(config.speedLimitKbps, state.speedLimitUnit)
+        : "0";
+    }
+  }
+
+  function handleSpeedLimitToggle() {
+    if (!els.statusSpeedToggle) {
+      return;
+    }
+    const enabledNow = els.statusSpeedToggle.getAttribute("aria-checked") === "true";
+    const nextEnabled = !enabledNow;
+    els.statusSpeedToggle.setAttribute("aria-checked", nextEnabled ? "true" : "false");
+    if (nextEnabled) {
+      if (els.statusSpeedValue) {
+        els.statusSpeedValue.disabled = false;
+        const current = readSpeedInputKbps(state.speedLimitUnit);
+        if (!Number.isFinite(current) || current <= 0) {
+          const fallback =
+            state.lastEnabledSpeedKbps > 0 ? state.lastEnabledSpeedKbps : 1024;
+          els.statusSpeedValue.value = formatSpeedLimitForUnit(fallback, state.speedLimitUnit);
+        }
+      }
+      if (els.statusSpeedUnit) {
+        els.statusSpeedUnit.disabled = false;
+      }
+    } else {
+      if (els.statusSpeedValue) {
+        const previousKbps = readSpeedInputKbps(state.speedLimitUnit);
+        if (Number.isFinite(previousKbps) && previousKbps > 0) {
+          state.lastEnabledSpeedKbps = previousKbps;
+        }
+        els.statusSpeedValue.disabled = true;
+        els.statusSpeedValue.value = "0";
+      }
+      if (els.statusSpeedUnit) {
+        els.statusSpeedUnit.disabled = true;
+      }
+    }
+    void applyRuntimeLimitsFromControls();
+  }
+
+  function handleSpeedUnitChange() {
+    if (!els.statusSpeedUnit) {
+      return;
+    }
+    const nextUnit = els.statusSpeedUnit.value === "MB" ? "MB" : "KB";
+    const previousUnit = state.speedLimitUnit;
+    if (nextUnit === previousUnit) {
+      return;
+    }
+    const enabled = els.statusSpeedToggle
+      ? els.statusSpeedToggle.getAttribute("aria-checked") === "true"
+      : false;
+    if (enabled && els.statusSpeedValue) {
+      const currentKbps = readSpeedInputKbps(previousUnit);
+      if (Number.isFinite(currentKbps) && currentKbps > 0) {
+        state.lastEnabledSpeedKbps = currentKbps;
+        els.statusSpeedValue.value = formatSpeedLimitForUnit(currentKbps, nextUnit);
+      }
+    }
+    state.speedLimitUnit = nextUnit;
+  }
+
+  function readRuntimeLimitsFromControls() {
+    const maxConcurrent = Number.parseInt(els.statusMaxConcurrent.value, 10);
+    const maxConnections = els.statusMaxConnections
+      ? Number.parseInt(els.statusMaxConnections.value, 10)
+      : state.config.maxConnectionsPerDownload;
+    const speedEnabled = els.statusSpeedToggle
+      ? els.statusSpeedToggle.getAttribute("aria-checked") === "true"
+      : false;
+    const speedKbps = speedEnabled
+      ? readSpeedInputKbps(state.speedLimitUnit)
+      : 0;
+    const invalidConcurrency =
+      !Number.isFinite(maxConcurrent) || maxConcurrent < 1 || maxConcurrent > 8;
+    const invalidConnections =
+      !Number.isFinite(maxConnections) || maxConnections < 1 || maxConnections > 16;
+    const invalidSpeed =
+      speedEnabled &&
+      (!Number.isFinite(speedKbps) || speedKbps < 0 || speedKbps > 1048576);
+    if (invalidConcurrency || invalidConnections || invalidSpeed) {
+      showToast(t("toast.runtimeLimitsInvalid"), "error");
+      return null;
+    }
+    return {
+      maxConcurrent,
+      maxConnectionsPerDownload: maxConnections,
+      speedLimitEnabled: speedEnabled,
+      speedLimitKbps: speedKbps || 0,
+    };
+  }
+
+  async function applyRuntimeLimitsFromControls() {
+    if (state.runtimeLimitsBusy) {
+      state.runtimeLimitsPending = true;
+      return;
+    }
+    const payload = readRuntimeLimitsFromControls();
+    if (!payload) {
+      syncRuntimeLimitControls();
+      return;
+    }
+    state.runtimeLimitsBusy = true;
+    try {
+      const result = await invoke("update_runtime_limits", {
+        maxConcurrent: payload.maxConcurrent,
+        maxConnectionsPerDownload: payload.maxConnectionsPerDownload,
+        speedLimitEnabled: payload.speedLimitEnabled,
+        speedLimitKbps: payload.speedLimitKbps,
+      });
+      state.config = normalizeConfig(result);
+      if (payload.speedLimitEnabled && payload.speedLimitKbps > 0) {
+        state.lastEnabledSpeedKbps = payload.speedLimitKbps;
+      }
+      syncPreferencesInputs();
+      syncRuntimeLimitControls();
+      updateConfigUi();
+      updateConfigControls();
+    } catch (error) {
+      showToast(normalizeError(error), "error");
+      syncRuntimeLimitControls();
+    } finally {
+      state.runtimeLimitsBusy = false;
+      if (state.runtimeLimitsPending) {
+        state.runtimeLimitsPending = false;
+        void applyRuntimeLimitsFromControls();
+      }
+    }
+  }
+
+  function handleRuntimeLimitControlChange() {
+    void applyRuntimeLimitsFromControls();
+  }
+
+  /* ---------------------------------------------------------------------
      Configuración
      --------------------------------------------------------------------- */
 
@@ -2433,8 +3985,14 @@
   function readPreferenceControls() {
     const concurrencyRaw = Number.parseInt(els.prefMaxConcurrent.value, 10);
     const maxConcurrentDownloads = Number.isFinite(concurrencyRaw)
-      ? Math.max(1, Math.min(4, concurrencyRaw))
+      ? Math.max(1, Math.min(8, concurrencyRaw))
       : 2;
+    const connectionsRaw = els.prefMaxConnections
+      ? Number.parseInt(els.prefMaxConnections.value, 10)
+      : 4;
+    const maxConnectionsPerDownload = Number.isFinite(connectionsRaw)
+      ? Math.max(1, Math.min(16, connectionsRaw))
+      : 4;
     const speedRaw = Number.parseInt(els.prefSpeedLimit.value, 10);
     const speedLimitKbps = Number.isFinite(speedRaw)
       ? Math.max(0, Math.min(1048576, speedRaw))
@@ -2447,9 +4005,24 @@
     const audioFormat = AUDIO_FORMATS.includes(audioFormatRaw) ? audioFormatRaw : "mp3";
     const audioQualityRaw = els.prefAudioQuality ? els.prefAudioQuality.value : "best";
     const audioQuality = AUDIO_QUALITIES.includes(audioQualityRaw) ? audioQualityRaw : "best";
+    const maxExtractRaw = els.prefMaxExtractSize
+      ? Number.parseInt(els.prefMaxExtractSize.value, 10)
+      : 16;
+    const maxExtractSizeGb = Number.isFinite(maxExtractRaw)
+      ? Math.max(1, Math.min(256, maxExtractRaw))
+      : 16;
     return {
       maxConcurrentDownloads,
+      maxConnectionsPerDownload,
       speedLimitKbps,
+      autoExtract: Boolean(els.prefAutoExtract && els.prefAutoExtract.checked),
+      deleteAfterExtract: Boolean(
+        els.prefDeleteAfterExtract && els.prefDeleteAfterExtract.checked
+      ),
+      createExtractSubfolder: Boolean(
+        els.prefCreateExtractSubfolder && els.prefCreateExtractSubfolder.checked
+      ),
+      maxExtractSizeGb,
       organizeByPlatform: Boolean(els.prefOrganize.checked),
       minimizeToTray: Boolean(els.prefMinimizeTray.checked),
       notificationsEnabled: Boolean(els.prefNotifications.checked),
@@ -2473,7 +4046,12 @@
     const prefs = readPreferenceControls();
     return (
       prefs.maxConcurrentDownloads !== state.config.maxConcurrentDownloads ||
+      prefs.maxConnectionsPerDownload !== state.config.maxConnectionsPerDownload ||
       prefs.speedLimitKbps !== state.config.speedLimitKbps ||
+      prefs.autoExtract !== Boolean(state.config.autoExtract) ||
+      prefs.deleteAfterExtract !== Boolean(state.config.deleteAfterExtract) ||
+      prefs.createExtractSubfolder !== (state.config.createExtractSubfolder !== false) ||
+      prefs.maxExtractSizeGb !== (state.config.maxExtractSizeGb || 16) ||
       prefs.organizeByPlatform !== Boolean(state.config.organizeByPlatform) ||
       prefs.minimizeToTray !== Boolean(state.config.minimizeToTray) ||
       prefs.notificationsEnabled !== Boolean(state.config.notificationsEnabled) ||
@@ -2640,6 +4218,8 @@
       return false;
     }
     const prefs = readPreferenceControls();
+    const previousAutoCheckUpdates = state.config.autoCheckUpdates !== false;
+    const previousDownloadDir = state.config.downloadDir;
 
     state.savingConfig = true;
     updateConfigControls();
@@ -2650,7 +4230,12 @@
         refreshToken: null,
         clearRefreshToken: null,
         maxConcurrentDownloads: prefs.maxConcurrentDownloads,
+        maxConnectionsPerDownload: prefs.maxConnectionsPerDownload,
         speedLimitKbps: prefs.speedLimitKbps,
+        autoExtract: prefs.autoExtract,
+        deleteAfterExtract: prefs.deleteAfterExtract,
+        createExtractSubfolder: prefs.createExtractSubfolder,
+        maxExtractSizeGb: prefs.maxExtractSizeGb,
         organizeByPlatform: prefs.organizeByPlatform,
         minimizeToTray: prefs.minimizeToTray,
         clipboardMonitor: prefs.clipboardMonitor,
@@ -2668,9 +4253,21 @@
 
       state.config = normalizeConfig(result);
       state.savedDownloadDir = state.config.downloadDir;
+      if (state.config.downloadDir !== previousDownloadDir) {
+        invalidateLibraryForDownloadDirChange();
+      }
       state.pixivLoginError = null;
       els.folderInput.value = state.config.downloadDir;
       syncPreferencesInputs();
+      syncRuntimeLimitControls();
+      const nextAutoCheckUpdates = state.config.autoCheckUpdates !== false;
+      if (nextAutoCheckUpdates !== previousAutoCheckUpdates) {
+        if (nextAutoCheckUpdates) {
+          scheduleAutoUpdateCheck();
+        } else {
+          clearAutoUpdateTimers();
+        }
+      }
       if (!silent) {
         showToast(t("toast.configSaved"), "success");
       }
@@ -2698,6 +4295,7 @@
   }
 
   const thumbnailLoadState = new WeakMap();
+  const localThumbnailJobs = new WeakMap();
 
   function isValidThumbnailDataUri(value) {
     return (
@@ -2709,6 +4307,23 @@
   function releaseThumbnail(thumbEl) {
     if (!thumbEl) {
       return;
+    }
+    const localJob = localThumbnailJobs.get(thumbEl);
+    if (localJob) {
+      if (localJob.observer) {
+        localJob.observer.disconnect();
+      }
+      if (localJob.controller) {
+        localJob.controller.abort();
+      }
+      if (localJob.blobUrl) {
+        try {
+          URL.revokeObjectURL(localJob.blobUrl);
+        } catch (_error) {
+          // La URL blob ya no estaba disponible.
+        }
+      }
+      localThumbnailJobs.delete(thumbEl);
     }
     const state = thumbnailLoadState.get(thumbEl);
     if (state) {
@@ -2735,17 +4350,62 @@
     }
   }
 
+  function fetchThumbnailData(url) {
+    const cached = state.thumbnailDataCache.get(url);
+    if (isValidThumbnailDataUri(cached)) {
+      return Promise.resolve(cached);
+    }
+    const pending = state.thumbnailPending.get(url);
+    if (pending) {
+      return pending;
+    }
+    const request = invoke("get_thumbnail_data", { url })
+      .then((dataUri) => {
+        if (!isValidThumbnailDataUri(dataUri)) {
+          return null;
+        }
+        const trimmedUri = dataUri.trim();
+        state.thumbnailDataCache.set(url, trimmedUri);
+        if (state.thumbnailDataCache.size > 400) {
+          const oldest = state.thumbnailDataCache.keys().next().value;
+          if (oldest !== undefined) {
+            state.thumbnailDataCache.delete(oldest);
+          }
+        }
+        return trimmedUri;
+      })
+      .catch(() => null)
+      .finally(() => {
+        state.thumbnailPending.delete(url);
+      });
+    state.thumbnailPending.set(url, request);
+    return request;
+  }
+
   async function loadThumbnailData(thumbEl, url) {
+    const cached = state.thumbnailDataCache.get(url);
+    if (isValidThumbnailDataUri(cached)) {
+      const container = thumbEl.parentElement;
+      thumbEl.dataset.thumbState = "loaded";
+      thumbEl.hidden = false;
+      thumbEl.classList.add("is-loaded");
+      if (container) {
+        container.classList.add("has-thumb");
+      }
+      thumbEl.src = cached;
+      return;
+    }
     const controller = new AbortController();
     thumbnailLoadState.set(thumbEl, { controller, url });
     try {
-      const dataUri = await invoke("get_thumbnail_data", { url });
+      const trimmedUri = await fetchThumbnailData(url);
       if (thumbnailLoadState.get(thumbEl)?.controller !== controller) {
         return;
       }
-      if (!isValidThumbnailDataUri(dataUri)) {
+      if (!isValidThumbnailDataUri(trimmedUri)) {
         thumbnailLoadState.delete(thumbEl);
         thumbEl.dataset.thumbState = "failed";
+        scheduleLocalThumbnailLoad(thumbEl);
         return;
       }
       const container = thumbEl.parentElement;
@@ -2773,17 +4433,139 @@
           releaseThumbnail(thumbEl);
           thumbEl.dataset.thumbUrl = url;
           thumbEl.dataset.thumbState = "failed";
+          scheduleLocalThumbnailLoad(thumbEl);
         },
         { once: true, signal: controller.signal }
       );
       thumbEl.hidden = false;
-      thumbEl.src = dataUri.trim();
+      thumbEl.src = trimmedUri;
     } catch (_error) {
       if (thumbnailLoadState.get(thumbEl)?.controller === controller) {
         thumbnailLoadState.delete(thumbEl);
         thumbEl.dataset.thumbState = "failed";
+        scheduleLocalThumbnailLoad(thumbEl);
       }
     }
+  }
+
+  function localThumbnailDataUriToBlob(dataUri) {
+    const match = /^data:(image\/[a-z0-9.+-]+);base64,(.+)$/i.exec(String(dataUri || "").trim());
+    if (!match) {
+      return null;
+    }
+    try {
+      const binary = window.atob(match[2]);
+      const bytes = new Uint8Array(binary.length);
+      for (let index = 0; index < binary.length; index += 1) {
+        bytes[index] = binary.charCodeAt(index);
+      }
+      return new Blob([bytes], { type: match[1] });
+    } catch (_error) {
+      return null;
+    }
+  }
+
+  async function loadLocalThumbnail(thumbEl, job) {
+    if (localThumbnailJobs.get(thumbEl) !== job || job.loading || job.loaded) {
+      return;
+    }
+    job.loading = true;
+    const controller = new AbortController();
+    job.controller = controller;
+    try {
+      const cacheKey =
+        job.kind === "library" ? "library-thumb:" + job.key : "local-thumb:" + job.key;
+      let dataUri = state.thumbnailDataCache.get(cacheKey);
+      if (!isValidThumbnailDataUri(dataUri)) {
+        dataUri =
+          job.kind === "library"
+            ? await invoke("get_library_item_thumbnail", { relativePath: job.key })
+            : await invoke("get_local_task_thumbnail", { taskId: job.key });
+        if (localThumbnailJobs.get(thumbEl) !== job || controller.signal.aborted) {
+          return;
+        }
+        if (!isValidThumbnailDataUri(dataUri)) {
+          job.loading = false;
+          thumbEl.dataset.thumbState = "failed";
+          return;
+        }
+        dataUri = dataUri.trim();
+        state.thumbnailDataCache.set(cacheKey, dataUri);
+        if (state.thumbnailDataCache.size > 400) {
+          const oldest = state.thumbnailDataCache.keys().next().value;
+          if (oldest !== undefined) {
+            state.thumbnailDataCache.delete(oldest);
+          }
+        }
+      }
+      let source = dataUri.trim();
+      const blob = localThumbnailDataUriToBlob(source);
+      if (blob) {
+        try {
+          const blobUrl = URL.createObjectURL(blob);
+          job.blobUrl = blobUrl;
+          source = blobUrl;
+        } catch (_error) {
+          job.blobUrl = null;
+        }
+      }
+      const container = thumbEl.parentElement;
+      thumbEl.dataset.thumbState = "loaded";
+      thumbEl.hidden = false;
+      thumbEl.classList.add("is-loaded");
+      if (container) {
+        container.classList.add("has-thumb");
+      }
+      thumbEl.src = source;
+      job.loaded = true;
+      job.loading = false;
+    } catch (_error) {
+      if (localThumbnailJobs.get(thumbEl) === job) {
+        job.loading = false;
+        thumbEl.dataset.thumbState = "failed";
+      }
+    }
+  }
+
+  function scheduleLocalThumbnailLoad(thumbEl) {
+    const libraryPath = thumbEl && thumbEl.dataset ? thumbEl.dataset.localLibraryPath : "";
+    const taskId = thumbEl && thumbEl.dataset ? thumbEl.dataset.localTaskId : "";
+    if (!thumbEl || !thumbEl.dataset || (!libraryPath && !taskId)) {
+      return;
+    }
+    const existing = localThumbnailJobs.get(thumbEl);
+    if (existing && (existing.observer || existing.loading || existing.loaded)) {
+      return;
+    }
+    const job = {
+      kind: libraryPath ? "library" : "task",
+      key: libraryPath || taskId,
+      observer: null,
+      controller: null,
+      blobUrl: null,
+      loading: false,
+      loaded: false,
+    };
+    localThumbnailJobs.set(thumbEl, job);
+    if (typeof window.IntersectionObserver === "function") {
+      const target = thumbEl.parentElement || thumbEl;
+      const observer = new window.IntersectionObserver(
+        (entries) => {
+          if (entries.some((entry) => entry.isIntersecting || entry.intersectionRatio > 0)) {
+            observer.disconnect();
+            job.observer = null;
+            if (localThumbnailJobs.get(thumbEl) === job) {
+              void loadLocalThumbnail(thumbEl, job);
+            }
+          }
+        },
+        { root: null, rootMargin: "80px" }
+      );
+      job.observer = observer;
+      observer.observe(target);
+      return;
+    }
+    void loadLocalThumbnail(thumbEl, job);
   }
 
   function applyThumbnail(thumbEl, rawUrl) {
@@ -2798,6 +4580,7 @@
       if (thumbEl.dataset.thumbUrl || thumbEl.getAttribute("src")) {
         releaseThumbnail(thumbEl);
       }
+      scheduleLocalThumbnailLoad(thumbEl);
       return;
     }
     if (
@@ -2820,6 +4603,8 @@
     button.disabled = true;
     try {
       const removed = await invoke("clear_thumbnail_cache");
+      state.thumbnailDataCache.clear();
+      state.thumbnailPending.clear();
       const count = Number(removed) || 0;
       showToast(t("toast.thumbnailCacheCleared", { count }), "success");
     } catch (error) {
@@ -3589,6 +5374,7 @@
     updateXLoginUi();
     updateAccountsUi();
     updateFfmpegUi();
+    updateArchivePasswordsUi();
     updateModalContext();
     updateNavConfigIndicator();
   }
@@ -3711,10 +5497,14 @@
     const pixivConnected = Boolean(state.config.hasPixivToken);
     setText(
       els.accountsPixivStatus,
-      pixivConnected ? t("accounts.connected") : t("accounts.notConnected")
+      pixivConnected ? t("accounts.connected") : t("accounts.notConfigured")
     );
     setClass(els.accountsPixivStatus, "is-online", pixivConnected);
     setClass(els.accountsPixivStatus, "is-offline", !pixivConnected);
+    if (els.accountsPixivDisconnectBtn) {
+      els.accountsPixivDisconnectBtn.disabled = accountBusy;
+      setHidden(els.accountsPixivDisconnectBtn, !pixivConnected);
+    }
     if (els.accountsPixivBrowserBtn) {
       els.accountsPixivBrowserBtn.disabled = accountBusy;
       els.accountsPixivBrowserBtn.classList.toggle("is-busy", state.pixivBrowserOpening);
@@ -3748,10 +5538,14 @@
     const xConnected = Boolean(state.config.hasXSession);
     setText(
       els.accountsXStatus,
-      xConnected ? t("accounts.connected") : t("accounts.notConnected")
+      xConnected ? t("accounts.connected") : t("accounts.notConfigured")
     );
     setClass(els.accountsXStatus, "is-online", xConnected);
     setClass(els.accountsXStatus, "is-offline", !xConnected);
+    if (els.accountsXDisconnectBtn) {
+      els.accountsXDisconnectBtn.disabled = accountBusy;
+      setHidden(els.accountsXDisconnectBtn, !xConnected);
+    }
     if (els.accountsXLoginBtn) {
       els.accountsXLoginBtn.disabled = accountBusy;
       els.accountsXLoginBtn.classList.toggle("is-busy", state.xLoggingIn);
@@ -3793,8 +5587,29 @@
       setText(els.accountsXCookiesStatus, cookieStatus);
     }
 
+    const browser = state.config.youtubeCookiesBrowser || "";
+    const browserNames = {
+      edge: "Edge",
+      chrome: "Chrome",
+      firefox: "Firefox",
+      brave: "Brave",
+    };
+    const browserName = hasOwn(browserNames, browser) ? browserNames[browser] : "";
+    if (els.accountsYoutubeCookiesStatus) {
+      setText(
+        els.accountsYoutubeCookiesStatus,
+        browserName
+          ? t("accounts.youtubeBrowserActive", { browser: browserName })
+          : t("accounts.noCookies")
+      );
+      setClass(els.accountsYoutubeCookiesStatus, "is-online", Boolean(browserName));
+      setClass(els.accountsYoutubeCookiesStatus, "is-offline", !browserName);
+    }
     if (els.accountsYoutubeBrowser) {
-      els.accountsYoutubeBrowser.value = state.config.youtubeCookiesBrowser || "";
+      els.accountsYoutubeBrowser.value = browser;
+    }
+    if (isAccountConfigModalOpen()) {
+      updateAccountConfigModalTitle();
     }
     updateYtDlpUi();
   }
@@ -3899,26 +5714,32 @@
       : state.ytDlpVersion
         ? t("accounts.ytdlpVersion", { version: state.ytDlpVersion })
         : t("accounts.youtubeNotInstalled");
-    setText(els.configYtdlpVersion, versionText);
-    setText(els.accountsYtdlpVersion, versionText);
+    if (els.configYtdlpVersion) {
+      setText(els.configYtdlpVersion, versionText);
+    }
+    if (els.accountsYtdlpVersion) {
+      setText(els.accountsYtdlpVersion, versionText);
+    }
     if (els.accountsYtdlpStatus) {
       setText(
         els.accountsYtdlpStatus,
         !state.ytDlpVersionLoaded
           ? t("accounts.checkingYtDlp")
           : state.ytDlpVersion
-            ? t("accounts.connected")
-            : t("accounts.notConnected")
+            ? t("accounts.installed")
+            : t("accounts.youtubeNotInstalled")
       );
       setClass(els.accountsYtdlpStatus, "is-online", Boolean(state.ytDlpVersion));
       setClass(els.accountsYtdlpStatus, "is-offline", !state.ytDlpVersion);
     }
-    if (els.updateYtdlpBtn) {
-      els.updateYtdlpBtn.disabled = state.updatingYtDlp;
-      setText(
-        els.updateYtdlpBtn,
-        state.updatingYtDlp ? t("accounts.updatingYtdlp") : t("accounts.updateYtdlp")
-      );
+    const updateLabel = state.updatingYtDlp
+      ? t("accounts.updatingYtdlp")
+      : t("accounts.updateYtdlp");
+    for (const button of [els.updateYtdlpBtn, els.accountsYtdlpUpdateBtn]) {
+      if (button) {
+        button.disabled = state.updatingYtDlp;
+        setText(button, updateLabel);
+      }
     }
   }
 
@@ -3991,7 +5812,22 @@
       return;
     }
     els.prefMaxConcurrent.value = String(state.config.maxConcurrentDownloads);
+    if (els.prefMaxConnections) {
+      els.prefMaxConnections.value = String(state.config.maxConnectionsPerDownload || 4);
+    }
     els.prefSpeedLimit.value = String(state.config.speedLimitKbps || 0);
+    if (els.prefAutoExtract) {
+      els.prefAutoExtract.checked = Boolean(state.config.autoExtract);
+    }
+    if (els.prefCreateExtractSubfolder) {
+      els.prefCreateExtractSubfolder.checked = state.config.createExtractSubfolder !== false;
+    }
+    if (els.prefDeleteAfterExtract) {
+      els.prefDeleteAfterExtract.checked = Boolean(state.config.deleteAfterExtract);
+    }
+    if (els.prefMaxExtractSize) {
+      els.prefMaxExtractSize.value = String(state.config.maxExtractSizeGb || 16);
+    }
     els.prefYoutubeQuality.value = state.config.defaultYoutubeQuality || "best";
     if (els.prefAudioFormat) {
       els.prefAudioFormat.value = state.config.audioFormat || "mp3";
@@ -4035,6 +5871,8 @@
       els.youtubeEmbedThumbnail.checked = state.config.embedThumbnail !== false;
     }
     updateAudioOptionsRow();
+    syncRuntimeLimitControls();
+    updateArchivePasswordsUi();
   }
 
   async function applyLanguageSetting(setting, persistRemote) {
@@ -4086,6 +5924,10 @@
     updateConfigUi();
     updateConfigControls();
     updateAboutUi();
+    syncDownloadsSortControls();
+    syncRuntimeLimitControls();
+    updateArchivePasswordsUi();
+    refreshExtractionUi();
     updateAddButton();
     updateLinkGrabberUi();
     updateModalContext();
@@ -4157,9 +5999,13 @@
       return;
     }
     const previousLanguage = normalizeLanguageSetting(state.config.language);
+    const previousDownloadDir = state.config.downloadDir;
     state.config = normalizeConfig(payload);
     if (state.config.language !== previousLanguage) {
       void applyLanguageSetting(state.config.language, false);
+    }
+    if (state.config.downloadDir !== previousDownloadDir) {
+      invalidateLibraryForDownloadDirChange();
     }
     state.savedDownloadDir = state.config.downloadDir;
     if (els.folderInput) {
@@ -4170,6 +6016,1253 @@
     updateConfigControls();
     if (isModalOpen()) {
       updateModalContext();
+    }
+  }
+
+  /* ---------------------------------------------------------------------
+     Issue #6: extracción automática y gestor de contraseñas
+     --------------------------------------------------------------------- */
+
+  function updateArchivePasswordsUi() {
+    const count = Number(state.config.archivePasswordsCount) || 0;
+    if (els.archivePasswordsCount) {
+      setText(els.archivePasswordsCount, t("settings.archivePasswordsCount", { count }));
+    }
+    if (els.addArchivePasswordBtn) {
+      els.addArchivePasswordBtn.disabled = state.archivePasswordsBusy;
+    }
+    if (els.clearArchivePasswordsBtn) {
+      els.clearArchivePasswordsBtn.disabled = state.archivePasswordsBusy || count === 0;
+    }
+  }
+
+  async function handleAddArchivePassword() {
+    if (state.archivePasswordsBusy) {
+      return;
+    }
+    const input = els.prefArchivePasswordInput;
+    const password = input ? input.value : "";
+    if (!password) {
+      showToast(t("settings.archivePasswordRequired"), "info");
+      if (input) {
+        input.focus();
+      }
+      return;
+    }
+    state.archivePasswordsBusy = true;
+    updateArchivePasswordsUi();
+    try {
+      const result = await invoke("add_archive_password", { password });
+      if (result && typeof result === "object") {
+        state.config = normalizeConfig(result);
+      } else {
+        state.config = {
+          ...state.config,
+          archivePasswordsCount: (Number(state.config.archivePasswordsCount) || 0) + 1,
+        };
+      }
+      if (input) {
+        input.value = "";
+      }
+      syncPreferencesInputs();
+      showToast(t("settings.archivePasswordSaved"), "success");
+    } catch (error) {
+      showToast(normalizeError(error), "error");
+    } finally {
+      state.archivePasswordsBusy = false;
+      syncPreferencesInputs();
+      updateConfigUi();
+      updateConfigControls();
+    }
+  }
+
+  async function handleClearArchivePasswords() {
+    if (state.archivePasswordsBusy || (Number(state.config.archivePasswordsCount) || 0) === 0) {
+      return;
+    }
+    state.archivePasswordsBusy = true;
+    updateArchivePasswordsUi();
+    try {
+      const result = await invoke("clear_archive_passwords");
+      if (result && typeof result === "object") {
+        state.config = normalizeConfig(result);
+      } else {
+        state.config = { ...state.config, archivePasswordsCount: 0 };
+      }
+      if (els.prefArchivePasswordInput) {
+        els.prefArchivePasswordInput.value = "";
+      }
+      syncPreferencesInputs();
+      showToast(t("settings.archivePasswordsCleared"), "success");
+    } catch (error) {
+      showToast(normalizeError(error), "error");
+    } finally {
+      state.archivePasswordsBusy = false;
+      syncPreferencesInputs();
+      updateConfigUi();
+      updateConfigControls();
+    }
+  }
+
+  function isExtractPasswordModalOpen() {
+    return Boolean(els.extractPasswordModal) && !els.extractPasswordModal.hidden;
+  }
+
+  function openExtractPasswordModal(taskId, fileName) {
+    if (!els.extractPasswordModal || !taskId) {
+      return;
+    }
+    state.extractPasswordTaskId = taskId;
+    const task = state.taskIndex.get(taskId);
+    const displayName =
+      fileName || (task && typeof task.file_name === "string" ? task.file_name : "");
+    setText(
+      els.extractPasswordFile,
+      t("downloads.extractPasswordFile", { name: displayName || "—" })
+    );
+    if (els.extractPasswordInput) {
+      els.extractPasswordInput.value = "";
+    }
+    els.extractPasswordModal.hidden = false;
+    window.requestAnimationFrame(() => {
+      if (els.extractPasswordInput) {
+        els.extractPasswordInput.focus();
+        els.extractPasswordInput.select();
+      }
+    });
+  }
+
+  function closeExtractPasswordModal() {
+    if (!els.extractPasswordModal) {
+      return;
+    }
+    els.extractPasswordModal.hidden = true;
+    state.extractPasswordTaskId = null;
+    if (els.extractPasswordInput) {
+      els.extractPasswordInput.value = "";
+    }
+  }
+
+  function extractionStatusEntry(status) {
+    if (!status || typeof status !== "object") {
+      return null;
+    }
+    const stateKey = String(status.state || "").trim().toLowerCase();
+    if (stateKey === "extracting") {
+      const percent = Math.max(0, Math.min(100, Math.round(Number(status.percent) || 0)));
+      return { state: "extracting", percent, outputDir: "", message: "" };
+    }
+    if (stateKey === "needs_password") {
+      return { state: "needs_password", percent: 0, outputDir: "", message: "" };
+    }
+    if (stateKey === "extracted") {
+      return {
+        state: "extracted",
+        percent: 100,
+        outputDir: String(status.output_dir || status.outputDir || ""),
+        message: "",
+      };
+    }
+    if (stateKey === "error") {
+      return {
+        state: "error",
+        percent: 0,
+        outputDir: "",
+        message: String(status.message || ""),
+      };
+    }
+    return null;
+  }
+
+  function applyExtractionStatus(taskId, fileName, status) {
+    const entry = extractionStatusEntry(status);
+    if (!entry || !taskId) {
+      return;
+    }
+    const task = state.taskIndex.get(taskId);
+    entry.fileName =
+      fileName || (task && typeof task.file_name === "string" ? task.file_name : "");
+    state.extractionStatus.set(taskId, entry);
+    refreshExtractionUi();
+  }
+
+  function handleExtractionProgressEvent(payload) {
+    if (!payload || typeof payload !== "object") {
+      return;
+    }
+    const taskId = String(payload.task_id || payload.taskId || "").trim();
+    if (!taskId) {
+      return;
+    }
+    const fileName = String(payload.file_name || payload.fileName || "");
+    applyExtractionStatus(taskId, fileName, payload.status);
+    const entry = state.extractionStatus.get(taskId);
+    if (entry && entry.state === "needs_password" && !isExtractPasswordModalOpen()) {
+      openExtractPasswordModal(taskId, fileName);
+    }
+  }
+
+  function isArchiveFileName(name) {
+    const lower = String(name || "")
+      .trim()
+      .toLowerCase();
+    if (!lower) {
+      return false;
+    }
+    if (lower.endsWith(".zip") || lower.endsWith(".rar") || lower.endsWith(".7z")) {
+      return true;
+    }
+    if (/\.(zip|7z)\.\d{3,}$/.test(lower)) {
+      return true;
+    }
+    if (/\.part\d+\.rar$/.test(lower)) {
+      return true;
+    }
+    if (/\.r\d{2,}$/.test(lower)) {
+      return true;
+    }
+    if (/\.z\d{2,}$/.test(lower)) {
+      return true;
+    }
+    return false;
+  }
+
+  function isArchiveTask(task) {
+    if (!task) {
+      return false;
+    }
+    return isArchiveFileName(task.file_name) || isArchiveFileName(task.dest_path);
+  }
+
+  function taskExtractionBadgeInfo(task) {
+    if (!task) {
+      return null;
+    }
+    const entry = state.extractionStatus.get(task.id);
+    if (!entry) {
+      return null;
+    }
+    if (entry.state === "extracting") {
+      return {
+        text: t("downloads.extractionExtracting", { percent: entry.percent }),
+        className: "is-extracting",
+        title: t("downloads.extractionExtracting", { percent: entry.percent }),
+      };
+    }
+    if (entry.state === "needs_password") {
+      return {
+        text: t("downloads.extractionNeedsPassword"),
+        className: "is-needs-password",
+        title: t("downloads.extractNeedsPassword"),
+      };
+    }
+    if (entry.state === "extracted") {
+      return {
+        text: t("downloads.extractionExtracted"),
+        className: "is-extracted",
+        title: entry.outputDir || "",
+      };
+    }
+    if (entry.state === "error") {
+      return {
+        text: t("downloads.extractionError"),
+        className: "is-error",
+        title: entry.message || t("downloads.extractionError"),
+      };
+    }
+    return null;
+  }
+
+  function groupExtractionBadgeInfo(group) {
+    if (!group || !Array.isArray(group.tasks)) {
+      return null;
+    }
+    const entries = group.tasks
+      .map((task) => state.extractionStatus.get(task.id))
+      .filter(Boolean);
+    if (entries.length === 0) {
+      return null;
+    }
+    const extracting = entries
+      .filter((entry) => entry.state === "extracting")
+      .sort((left, right) => right.percent - left.percent)[0];
+    if (extracting) {
+      return {
+        text: t("downloads.extractionExtracting", { percent: extracting.percent }),
+        className: "is-extracting",
+        title: "",
+      };
+    }
+    if (entries.some((entry) => entry.state === "needs_password")) {
+      return {
+        text: t("downloads.extractionNeedsPassword"),
+        className: "is-needs-password",
+        title: t("downloads.extractNeedsPassword"),
+      };
+    }
+    const errorEntry = entries.find((entry) => entry.state === "error");
+    if (errorEntry) {
+      return {
+        text: t("downloads.extractionError"),
+        className: "is-error",
+        title: errorEntry.message || "",
+      };
+    }
+    const extracted = entries.find((entry) => entry.state === "extracted");
+    if (extracted) {
+      return {
+        text: t("downloads.extractionExtracted"),
+        className: "is-extracted",
+        title: extracted.outputDir || "",
+      };
+    }
+    return null;
+  }
+
+  function applyTaskExtractionUi(task) {
+    if (!task) {
+      return;
+    }
+    const refs = state.taskElements.get(task.id);
+    if (!refs) {
+      return;
+    }
+    if (refs.extractionBadge) {
+      const info = taskExtractionBadgeInfo(task);
+      if (!info) {
+        setHidden(refs.extractionBadge, true);
+        setText(refs.extractionBadge, "");
+        refs.extractionBadge.className = "extraction-badge task-extraction-badge";
+        removeAttr(refs.extractionBadge, "title");
+      } else {
+        refs.extractionBadge.className =
+          "extraction-badge task-extraction-badge " + info.className;
+        setText(refs.extractionBadge, info.text);
+        if (info.title) {
+          setAttr(refs.extractionBadge, "title", info.title);
+        } else {
+          removeAttr(refs.extractionBadge, "title");
+        }
+        setHidden(refs.extractionBadge, false);
+      }
+    }
+    if (refs.extractBtn) {
+      const completed = statusInfo(task.status).key === "completed";
+      const show = completed && isArchiveTask(task);
+      setHidden(refs.extractBtn, !show);
+      if (show) {
+        const entry = state.extractionStatus.get(task.id);
+        refs.extractBtn.disabled =
+          state.extractionActionBusy.has(task.id) ||
+          (entry && entry.state === "extracting");
+        setAttr(refs.extractBtn, "title", t("downloads.extractNowTitle"));
+        setAttr(refs.extractBtn, "aria-label", t("downloads.extractNowAria"));
+      } else {
+        refs.extractBtn.disabled = false;
+      }
+    }
+  }
+
+  function refreshExtractionUi() {
+    for (const taskId of state.taskElements.keys()) {
+      const task = state.taskIndex.get(taskId);
+      if (task) {
+        applyTaskExtractionUi(task);
+      }
+    }
+    for (const groupId of state.groupElements.keys()) {
+      updateGroupCard(groupId);
+    }
+  }
+
+  function handleExtractCommandResult(taskId, fileName, result) {
+    const entry = extractionStatusEntry(result);
+    if (!entry) {
+      return;
+    }
+    applyExtractionStatus(taskId, fileName, result);
+    if (entry.state === "needs_password") {
+      openExtractPasswordModal(taskId, fileName);
+    } else if (entry.state === "extracted") {
+      if (state.extractPasswordTaskId === taskId) {
+        closeExtractPasswordModal();
+      }
+      showToast(t("downloads.extractCompleted"), "success");
+    } else if (entry.state === "error") {
+      showToast(entry.message || t("downloads.extractionError"), "error");
+    }
+  }
+
+  async function handleExtractTaskNow(taskId) {
+    if (!taskId || state.extractionActionBusy.has(taskId)) {
+      return;
+    }
+    const task = state.taskIndex.get(taskId);
+    const fileName = task && typeof task.file_name === "string" ? task.file_name : "";
+    state.extractionActionBusy.add(taskId);
+    applyExtractionStatus(taskId, fileName, { state: "extracting", percent: 0 });
+    try {
+      const result = await invoke("extract_archive_now", { taskId, password: null });
+      handleExtractCommandResult(taskId, fileName, result);
+    } catch (error) {
+      const message = normalizeError(error);
+      showToast(message, "error");
+    } finally {
+      state.extractionActionBusy.delete(taskId);
+      refreshExtractionUi();
+    }
+  }
+
+  async function handleExtractPasswordConfirm() {
+    if (!state.extractPasswordTaskId) {
+      return;
+    }
+    const taskId = state.extractPasswordTaskId;
+    const task = state.taskIndex.get(taskId);
+    const fileName =
+      (task && typeof task.file_name === "string" && task.file_name) ||
+      (state.extractionStatus.get(taskId) || {}).fileName ||
+      "";
+    const input = els.extractPasswordInput;
+    const password = input ? input.value : "";
+    if (!password) {
+      showToast(t("settings.archivePasswordRequired"), "info");
+      if (input) {
+        input.focus();
+      }
+      return;
+    }
+    if (els.extractPasswordConfirm) {
+      els.extractPasswordConfirm.disabled = true;
+    }
+    state.extractionActionBusy.add(taskId);
+    try {
+      const result = await invoke("retry_extract_with_password", { taskId, password });
+      const entry = extractionStatusEntry(result);
+      if (entry) {
+        applyExtractionStatus(taskId, fileName, result);
+      }
+      if (entry && entry.state === "extracted") {
+        closeExtractPasswordModal();
+        showToast(t("downloads.extractCompleted"), "success");
+      } else if (entry && entry.state === "needs_password") {
+        showToast(t("downloads.extractNeedsPassword"), "info");
+        if (input) {
+          input.value = "";
+          input.focus();
+        }
+      } else if (entry && entry.state === "error") {
+        showToast(entry.message || t("downloads.extractionError"), "error");
+      }
+    } catch (error) {
+      showToast(normalizeError(error), "error");
+    } finally {
+      state.extractionActionBusy.delete(taskId);
+      if (els.extractPasswordConfirm) {
+        els.extractPasswordConfirm.disabled = false;
+      }
+      refreshExtractionUi();
+    }
+  }
+
+  /* ---------------------------------------------------------------------
+     Issue #24 + #55: Biblioteca persistente escaneada desde download_dir
+     --------------------------------------------------------------------- */
+
+  function normalizeLibraryItem(raw) {
+    if (!raw || typeof raw !== "object") {
+      return null;
+    }
+    const type = String(raw.mediaType || raw.media_type || "").toLowerCase();
+    if (type !== "audio" && type !== "video" && type !== "image") {
+      return null;
+    }
+    const relativePath = String(raw.relativePath || raw.relative_path || "")
+      .replace(/\\/g, "/")
+      .trim();
+    if (
+      !relativePath ||
+      relativePath.startsWith("/") ||
+      relativePath.split("/").some((part) => part === ".." || part === "")
+    ) {
+      return null;
+    }
+    const fileName = String(
+      raw.fileName || raw.file_name || relativePath.split("/").pop() || ""
+    );
+    const title = String(raw.title || fileName.replace(/\.[^.]+$/, "") || fileName || relativePath);
+    const folderName = String(raw.folderName || raw.folder_name || "");
+    const extension = String(raw.extension || "").toLowerCase();
+    const sizeBytes = Number(raw.sizeBytes ?? raw.size_bytes) || 0;
+    const modifiedAt = Number(raw.modifiedAt ?? raw.modified_at) || 0;
+    const provider = typeof raw.provider === "string" ? raw.provider.trim() : "";
+    const rawThumbnail = raw.thumbnailUrl || raw.thumbnail_url;
+    const thumbnailUrl =
+      typeof rawThumbnail === "string" && /^https:\/\//i.test(rawThumbnail.trim())
+        ? rawThumbnail.trim()
+        : "";
+    return {
+      id: String(raw.id || relativePath),
+      title,
+      fileName,
+      relativePath,
+      folderName,
+      extension,
+      type,
+      sizeBytes,
+      modifiedAt,
+      provider,
+      thumbnailUrl,
+    };
+  }
+
+  function librarySearchTerms() {
+    const query = normalizeSearchText(state.librarySearchQuery);
+    return query ? query.split(/\s+/).filter(Boolean) : [];
+  }
+
+  function libraryQueueKey(item) {
+    return "library:" + item.relativePath;
+  }
+
+  function buildLibraryTaskMaps() {
+    const byRelative = new Map();
+    const byFileName = new Map();
+    const baseDir = String(state.config.downloadDir || "")
+      .replace(/\\/g, "/")
+      .replace(/\/+$/, "")
+      .toLowerCase();
+    for (const task of state.tasks) {
+      if (statusInfo(task.status).key !== "completed") {
+        continue;
+      }
+      const type = classifyTaskMediaType(task);
+      if (type !== "audio" && type !== "video" && type !== "image") {
+        continue;
+      }
+      const rawPath = String(taskOpenablePath(task) || task.dest_path || "").replace(/\\/g, "/");
+      if (baseDir && rawPath.toLowerCase().startsWith(baseDir + "/")) {
+        byRelative.set(rawPath.slice(baseDir.length + 1).toLowerCase(), task);
+      }
+      const fileName = String(task.file_name || rawPath.split("/").pop() || "").toLowerCase();
+      if (fileName && !byFileName.has(fileName)) {
+        byFileName.set(fileName, task);
+      }
+    }
+    return { byRelative, byFileName };
+  }
+
+  function libraryMediaEntries() {
+    const taskMaps = buildLibraryTaskMaps();
+    const entries = [];
+    for (const item of state.libraryItems) {
+      if (item.type !== "audio" && item.type !== "video" && item.type !== "image") {
+        continue;
+      }
+      const task =
+        taskMaps.byRelative.get(item.relativePath.toLowerCase()) ||
+        taskMaps.byFileName.get(item.fileName.toLowerCase()) ||
+        null;
+      const taskThumbnail =
+        task &&
+        typeof task.thumbnail_url === "string" &&
+        /^https:\/\//i.test(task.thumbnail_url.trim())
+          ? task.thumbnail_url.trim()
+          : "";
+      const persistentThumbnail =
+        typeof item.thumbnailUrl === "string" && /^https:\/\//i.test(item.thumbnailUrl.trim())
+          ? item.thumbnailUrl.trim()
+          : "";
+      const persistentProvider =
+        typeof item.provider === "string" && item.provider.trim() ? item.provider.trim() : "";
+      entries.push({
+        item,
+        type: item.type,
+        task,
+        provider:
+          persistentProvider ||
+          (task && typeof task.provider === "string" && task.provider.trim()
+            ? task.provider.trim()
+            : ""),
+        thumbnailUrl: persistentThumbnail || taskThumbnail,
+      });
+    }
+    return entries;
+  }
+
+  function libraryEntryMatchesSearch(entry, terms) {
+    if (!terms || terms.length === 0) {
+      return true;
+    }
+    const item = entry.item;
+    const haystack = normalizeSearchText(
+      [item.title, item.fileName, item.relativePath, item.folderName, entry.provider]
+        .filter((value) => typeof value === "string" && value)
+        .join(" ")
+    );
+    return terms.every((term) => haystack.includes(term));
+  }
+
+  function buildLibraryPlaylists(audioEntries) {
+    const groups = new Map();
+    for (const entry of audioEntries) {
+      const folderKey = entry.item.folderName || "__root__";
+      let bucket = groups.get(folderKey);
+      if (!bucket) {
+        bucket = {
+          groupId: "folder:" + folderKey,
+          folderName: entry.item.folderName || "",
+          title: entry.item.folderName || t("library.playlistFallbackTitle"),
+          items: [],
+        };
+        groups.set(folderKey, bucket);
+      }
+      bucket.items.push(entry);
+    }
+    const playlists = [];
+    for (const bucket of groups.values()) {
+      if (bucket.items.length >= 2) {
+        playlists.push(bucket);
+      }
+    }
+    return playlists;
+  }
+
+  function playlistMatchesSearch(playlist, terms) {
+    if (!terms || terms.length === 0) {
+      return true;
+    }
+    const title = normalizeSearchText(playlist.title || "");
+    if (terms.every((term) => title.includes(term))) {
+      return true;
+    }
+    return playlist.items.some((entry) => libraryEntryMatchesSearch(entry, terms));
+  }
+
+  function libraryTypeLabel(type) {
+    if (type === "audio") {
+      return t("library.typeAudio");
+    }
+    if (type === "video") {
+      return t("library.typeVideo");
+    }
+    if (type === "image") {
+      return t("library.typeImage");
+    }
+    return t("library.typeOther");
+  }
+
+  function makeLibraryThumb(entry, fallbackGlyph) {
+    const wrapper = makeElement("div", "library-thumb");
+    const image = makeElement("img", "item-thumb library-thumb-img");
+    image.alt = "";
+    image.loading = "lazy";
+    image.decoding = "async";
+    image.hidden = true;
+    const fallback = makeElement("span", "library-thumb-fallback", fallbackGlyph);
+    fallback.setAttribute("aria-hidden", "true");
+    wrapper.appendChild(image);
+    wrapper.appendChild(fallback);
+    const type = entry.type;
+    const item = entry.item;
+    const isLocalImage = type === "image" && item && item.relativePath;
+    if (isLocalImage) {
+      image.dataset.localLibraryPath = item.relativePath;
+    }
+    const remoteUrl =
+      typeof entry.thumbnailUrl === "string" && /^https:\/\//i.test(entry.thumbnailUrl.trim())
+        ? entry.thumbnailUrl.trim()
+        : "";
+    if (remoteUrl) {
+      applyThumbnail(image, remoteUrl);
+    } else if (isLocalImage) {
+      Promise.resolve().then(() => {
+        if (image.isConnected) {
+          scheduleLocalThumbnailLoad(image);
+        }
+      });
+    }
+    return wrapper;
+  }
+
+  function libraryPlayer() {
+    const player = window.MediaGlassPlayer;
+    if (!player || typeof player.openTask !== "function") {
+      return null;
+    }
+    return player;
+  }
+
+  function openLibraryAudioTask(item) {
+    const player = libraryPlayer();
+    if (!player) {
+      return;
+    }
+    const queueKeys = libraryMediaEntries()
+      .filter((entry) => entry.type === "audio")
+      .map((entry) => libraryQueueKey(entry.item));
+    const key = libraryQueueKey(item);
+    if (!queueKeys.includes(key)) {
+      queueKeys.unshift(key);
+    }
+    player.openTask(key, { queue: queueKeys, shuffle: false });
+  }
+
+  function openLibraryMediaTask(item, type) {
+    const player = libraryPlayer();
+    if (!player) {
+      return;
+    }
+    if (type === "audio") {
+      openLibraryAudioTask(item);
+    } else {
+      player.openTask(libraryQueueKey(item));
+    }
+  }
+
+  function openLibraryAudioQueue(keys, shuffle) {
+    const player = libraryPlayer();
+    const queueKeys = Array.isArray(keys)
+      ? keys.filter((key) => typeof key === "string" && key)
+      : [];
+    if (!player || queueKeys.length === 0) {
+      return;
+    }
+    const firstKey = shuffle
+      ? queueKeys[Math.floor(Math.random() * queueKeys.length)]
+      : queueKeys[0];
+    player.openTask(firstKey, { queue: queueKeys, shuffle: Boolean(shuffle) });
+  }
+
+  function playLibraryAudioQueue(shuffle) {
+    const terms = librarySearchTerms();
+    const keys = libraryMediaEntries()
+      .filter((entry) => entry.type === "audio" && libraryEntryMatchesSearch(entry, terms))
+      .map((entry) => libraryQueueKey(entry.item));
+    openLibraryAudioQueue(keys, shuffle);
+  }
+
+  async function handleOpenLibraryFile(relativePath) {
+    if (!relativePath) {
+      return;
+    }
+    try {
+      await invoke("open_library_item_file", { relativePath });
+    } catch (error) {
+      showToast(normalizeError(error), "error");
+    }
+  }
+
+  async function openLibraryItemFolder(item) {
+    if (!item || !item.relativePath) {
+      return;
+    }
+    try {
+      await invoke("open_library_item_folder", { relativePath: item.relativePath });
+    } catch (error) {
+      showToast(normalizeError(error), "error");
+    }
+  }
+
+  function createLibraryMediaCard(entry) {
+    const { item, type } = entry;
+    const card = makeElement(
+      "article",
+      "library-card library-media-card library-media-" + type
+    );
+    card.dataset.libraryCard = "media";
+    card.dataset.libraryId = item.id;
+    card.dataset.relativePath = item.relativePath;
+    card.dataset.mediaType = type;
+    if (entry.task && entry.task.id) {
+      card.dataset.taskId = entry.task.id;
+    }
+    const glyph = type === "audio" ? "♪" : type === "video" ? "▶" : "▣";
+    card.appendChild(makeLibraryThumb(entry, glyph));
+    const body = makeElement("div", "library-card-body");
+    const titleText = item.title || item.fileName || item.relativePath;
+    const title = makeElement("p", "library-card-title", titleText);
+    title.title = titleText;
+    body.appendChild(title);
+    const metaParts = [];
+    if (entry.provider) {
+      metaParts.push(entry.provider);
+    }
+    metaParts.push(libraryTypeLabel(type));
+    if (item.fileName && item.fileName !== titleText) {
+      metaParts.push(item.fileName);
+    }
+    const dedupedMeta = [];
+    for (const part of metaParts) {
+      if (part && !dedupedMeta.includes(part)) {
+        dedupedMeta.push(part);
+      }
+    }
+    body.appendChild(makeElement("p", "library-card-meta", dedupedMeta.join(" · ")));
+    const actions = makeElement("div", "library-card-actions");
+    const actionButton = makeElement(
+      "button",
+      "btn btn-glass btn-tiny library-card-action-btn",
+      type === "audio" ? t("library.play") : t("library.preview")
+    );
+    actionButton.type = "button";
+    actionButton.dataset.libraryAction = type === "audio" ? "play" : "preview";
+    actionButton.setAttribute(
+      "aria-label",
+      type === "audio"
+        ? t("library.playAria", { name: titleText })
+        : t("library.previewAria", { name: titleText })
+    );
+    actionButton.addEventListener("click", (event) => {
+      event.stopPropagation();
+      openLibraryMediaTask(item, type);
+    });
+    actions.appendChild(actionButton);
+    const folderButton = makeElement(
+      "button",
+      "btn btn-ghost btn-tiny library-card-folder-btn",
+      t("library.openFolder")
+    );
+    folderButton.type = "button";
+    folderButton.dataset.libraryAction = "open-folder";
+    folderButton.setAttribute(
+      "aria-label",
+      t("library.openFolderAria", { name: titleText })
+    );
+    folderButton.addEventListener("click", (event) => {
+      event.stopPropagation();
+      void openLibraryItemFolder(item);
+    });
+    actions.appendChild(folderButton);
+    body.appendChild(actions);
+    card.appendChild(body);
+    return card;
+  }
+
+  function createLibraryPlaylistCard(playlist) {
+    const entries = playlist.items;
+    const keys = entries.map((entry) => libraryQueueKey(entry.item));
+    const cover = entries.find((entry) => entry.thumbnailUrl) || entries[0];
+    const card = makeElement("article", "library-card library-playlist-card");
+    card.dataset.libraryCard = "playlist";
+    card.dataset.groupId = playlist.groupId;
+    card.dataset.folderName = playlist.folderName || "";
+    card.appendChild(makeLibraryThumb(cover, "♫"));
+    const body = makeElement("div", "library-card-body");
+    const title = makeElement(
+      "p",
+      "library-card-title",
+      playlist.title || t("library.playlistFallbackTitle")
+    );
+    title.title = title.textContent;
+    body.appendChild(title);
+    body.appendChild(
+      makeElement(
+        "p",
+        "library-card-meta",
+        t("library.playlistTrackCount", { count: entries.length })
+      )
+    );
+    const actions = makeElement("div", "library-card-actions");
+    const playAll = makeElement(
+      "button",
+      "btn btn-primary btn-tiny library-playlist-play-all",
+      t("library.playAll")
+    );
+    playAll.type = "button";
+    playAll.dataset.libraryAction = "playlist-play-all";
+    playAll.setAttribute("aria-label", t("library.playAllAria", { title: playlist.title }));
+    playAll.addEventListener("click", (event) => {
+      event.stopPropagation();
+      openLibraryAudioQueue(keys, false);
+    });
+    const shuffle = makeElement(
+      "button",
+      "btn btn-glass btn-tiny library-playlist-shuffle",
+      t("library.shuffle")
+    );
+    shuffle.type = "button";
+    shuffle.dataset.libraryAction = "playlist-shuffle";
+    shuffle.setAttribute("aria-label", t("library.shuffleAria", { title: playlist.title }));
+    shuffle.addEventListener("click", (event) => {
+      event.stopPropagation();
+      openLibraryAudioQueue(keys, true);
+    });
+    actions.appendChild(playAll);
+    actions.appendChild(shuffle);
+    const folderButton = makeElement(
+      "button",
+      "btn btn-ghost btn-tiny library-playlist-folder-btn",
+      t("library.openFolder")
+    );
+    folderButton.type = "button";
+    folderButton.dataset.libraryAction = "playlist-open-folder";
+    folderButton.setAttribute(
+      "aria-label",
+      t("library.openFolderAria", { name: playlist.title })
+    );
+    folderButton.addEventListener("click", (event) => {
+      event.stopPropagation();
+      if (entries[0]) {
+        void openLibraryItemFolder(entries[0].item);
+      }
+    });
+    actions.appendChild(folderButton);
+    body.appendChild(actions);
+    card.appendChild(body);
+    return card;
+  }
+
+  function isCompletedLibraryTask(task) {
+    if (!task) {
+      return false;
+    }
+    const type = classifyTaskMediaType(task);
+    if (type !== "audio" && type !== "video" && type !== "image") {
+      return false;
+    }
+    return statusInfo(task.status).key === "completed";
+  }
+
+  function markLibraryDataChanged() {
+    state.libraryRevision = (state.libraryRevision || 0) + 1;
+  }
+
+  function libraryRenderKey() {
+    return [
+      activeLocale(),
+      state.libraryTab,
+      state.libraryRevision || 0,
+      state.librarySearchQuery,
+      state.libraryPage,
+      state.libraryLoaded ? "1" : "0",
+    ].join("|");
+  }
+
+  function updateLibraryRefreshUi() {
+    if (!els.libraryRefreshBtn) {
+      return;
+    }
+    const busy = Boolean(state.libraryScanning);
+    els.libraryRefreshBtn.disabled = busy;
+    els.libraryRefreshBtn.classList.toggle("is-busy", busy);
+    setText(
+      els.libraryRefreshLabel || els.libraryRefreshBtn,
+      busy ? t("library.refreshing") : t("library.refresh")
+    );
+    els.libraryRefreshBtn.setAttribute("title", t("library.refreshTitle"));
+    els.libraryRefreshBtn.setAttribute("aria-label", t("library.refreshAria"));
+  }
+
+  function refreshLibraryIfChanged() {
+    if (state.activeView !== "library" || !els.libraryContent) {
+      return;
+    }
+    if (state.libraryRenderedKey === libraryRenderKey()) {
+      return;
+    }
+    renderLibrary();
+  }
+
+  function handleLibraryCompletionChanged() {
+    state.libraryDirty = true;
+    if (state.activeView === "library" && !state.libraryScanning) {
+      void scanLibraryFolder();
+    }
+  }
+
+  function invalidateLibraryForDownloadDirChange() {
+    state.libraryScanRequestId = (state.libraryScanRequestId || 0) + 1;
+    state.libraryItems = [];
+    state.libraryLoaded = false;
+    state.libraryDirty = true;
+    state.libraryScanning = false;
+    state.libraryPage = 0;
+    markLibraryDataChanged();
+    updateLibraryRefreshUi();
+    if (state.activeView === "library") {
+      void scanLibraryFolder();
+    }
+  }
+
+  async function scanLibraryFolder() {
+    if (typeof invoke !== "function") {
+      return;
+    }
+    if (state.libraryScanning) {
+      state.libraryDirty = true;
+      return;
+    }
+    const requestId = (state.libraryScanRequestId || 0) + 1;
+    state.libraryScanRequestId = requestId;
+    state.libraryScanning = true;
+    state.libraryDirty = false;
+    updateLibraryRefreshUi();
+    try {
+      const rawItems = await invoke("scan_library_folder");
+      if (requestId !== state.libraryScanRequestId) {
+        return;
+      }
+      const items = Array.isArray(rawItems)
+        ? rawItems.map(normalizeLibraryItem).filter(Boolean)
+        : [];
+      state.libraryItems = items;
+      state.libraryLoaded = true;
+      markLibraryDataChanged();
+      if (state.activeView === "library") {
+        renderLibrary();
+      }
+    } catch (error) {
+      if (requestId !== state.libraryScanRequestId) {
+        return;
+      }
+      state.libraryLoaded = true;
+      appendLog({
+        level: "warn",
+        message: t("library.scanFailedLog", { error: normalizeError(error) }),
+        timestamp: Date.now(),
+      });
+      markLibraryDataChanged();
+      if (state.activeView === "library") {
+        renderLibrary();
+      }
+    } finally {
+      if (requestId === state.libraryScanRequestId) {
+        state.libraryScanning = false;
+        updateLibraryRefreshUi();
+        if (state.libraryDirty && state.activeView === "library") {
+          state.libraryDirty = false;
+          void scanLibraryFolder();
+        }
+      }
+    }
+  }
+
+  function ensureLibraryLoaded(force) {
+    if (force) {
+      state.libraryDirty = true;
+    }
+    updateLibraryRefreshUi();
+    if (state.libraryScanning) {
+      if (state.libraryDirty && !state.libraryItems.length) {
+        renderLibrary();
+      }
+      return;
+    }
+    if (!state.libraryLoaded || state.libraryDirty) {
+      void scanLibraryFolder();
+      if (!state.libraryLoaded) {
+        renderLibrary();
+      }
+      return;
+    }
+    renderLibrary();
+  }
+
+  function handleLibraryRefresh() {
+    state.libraryDirty = true;
+    if (state.libraryScanning) {
+      updateLibraryRefreshUi();
+      return;
+    }
+    void scanLibraryFolder();
+  }
+
+  function syncLibraryTabs() {
+    const current = LIBRARY_TABS.includes(state.libraryTab) ? state.libraryTab : "all";
+    state.libraryTab = current;
+    for (const tab of document.querySelectorAll(".library-tab")) {
+      const active = tab.dataset.libraryTab === current;
+      tab.classList.toggle("is-active", active);
+      tab.setAttribute("aria-selected", active ? "true" : "false");
+    }
+  }
+
+  function setLibraryTab(tab) {
+    const next = LIBRARY_TABS.includes(tab) ? tab : "all";
+    state.libraryTab = next;
+    state.libraryPage = 0;
+    renderLibrary();
+  }
+
+  function handleLibrarySearchInput() {
+    state.librarySearchQuery = els.librarySearchInput ? els.librarySearchInput.value : "";
+    state.libraryPage = 0;
+    if (els.librarySearchClear) {
+      els.librarySearchClear.hidden = state.librarySearchQuery.length === 0;
+    }
+    renderLibrary();
+  }
+
+  function handleLibrarySearchClear() {
+    if (els.librarySearchInput) {
+      els.librarySearchInput.value = "";
+      els.librarySearchInput.focus();
+    }
+    handleLibrarySearchInput();
+  }
+
+  function changeLibraryPage(delta) {
+    const pageCount = Math.max(1, state.libraryPageCount || 1);
+    const next = Math.max(0, Math.min(pageCount - 1, state.libraryPage + delta));
+    if (next === state.libraryPage) {
+      return;
+    }
+    state.libraryPage = next;
+    renderLibrary();
+    if (els.mainBody) {
+      els.mainBody.scrollTop = 0;
+    }
+  }
+
+  function teardownLibraryView() {
+    if (els.libraryContent) {
+      releaseThumbnailsIn(els.libraryContent);
+      els.libraryContent.replaceChildren();
+    }
+    state.libraryRenderedKey = "";
+  }
+
+  function renderLibrary() {
+    if (!els.libraryContent) {
+      return;
+    }
+    const requestedKey = libraryRenderKey();
+    if (state.libraryRenderedKey === requestedKey) {
+      return;
+    }
+    syncLibraryTabs();
+    updateLibraryRefreshUi();
+    releaseThumbnailsIn(els.libraryContent);
+    els.libraryContent.replaceChildren();
+    if (els.librarySearchClear) {
+      els.librarySearchClear.hidden = state.librarySearchQuery.length === 0;
+    }
+    const terms = librarySearchTerms();
+    const allEntries = libraryMediaEntries();
+    const noMedia = allEntries.length === 0;
+    const allAudio = allEntries.filter((entry) => entry.type === "audio");
+    const allPlaylists = buildLibraryPlaylists(allAudio);
+    const audioEntries = allAudio.filter((entry) =>
+      libraryEntryMatchesSearch(entry, terms)
+    );
+    const videoEntries = allEntries.filter(
+      (entry) => entry.type === "video" && libraryEntryMatchesSearch(entry, terms)
+    );
+    const imageEntries = allEntries.filter(
+      (entry) => entry.type === "image" && libraryEntryMatchesSearch(entry, terms)
+    );
+    const filteredPlaylists = allPlaylists.filter((playlist) =>
+      playlistMatchesSearch(playlist, terms)
+    );
+    const tab = state.libraryTab;
+    const items = [];
+    if (tab === "all" || tab === "playlists") {
+      for (const playlist of filteredPlaylists) {
+        items.push({ kind: "playlist", playlist });
+      }
+    }
+    if (tab === "all" || tab === "audio") {
+      for (const entry of audioEntries) {
+        items.push({ kind: "media", entry });
+      }
+    }
+    if (tab === "all" || tab === "video") {
+      for (const entry of videoEntries) {
+        items.push({ kind: "media", entry });
+      }
+    }
+    if (tab === "all" || tab === "images") {
+      for (const entry of imageEntries) {
+        items.push({ kind: "media", entry });
+      }
+    }
+
+    const showAudioHeader = (tab === "all" || tab === "audio") && audioEntries.length > 0;
+    if (els.libraryAudioHeader) {
+      setHidden(els.libraryAudioHeader, !showAudioHeader);
+    }
+    if (showAudioHeader) {
+      setText(
+        els.libraryAudioTitle,
+        t("library.audioHeaderCount", { count: audioEntries.length })
+      );
+      if (els.libraryPlayAllBtn) {
+        els.libraryPlayAllBtn.disabled = audioEntries.length === 0;
+      }
+      if (els.libraryShuffleAllBtn) {
+        els.libraryShuffleAllBtn.disabled = audioEntries.length === 0;
+      }
+    }
+    state.libraryAudioIds = audioEntries.map((entry) => libraryQueueKey(entry.item));
+
+    const totalItems = items.length;
+    const pageCount = Math.max(1, Math.ceil(totalItems / LIBRARY_PAGE_SIZE));
+    state.libraryPageCount = pageCount;
+    state.libraryPage = Math.max(0, Math.min(state.libraryPage, pageCount - 1));
+    const showEmpty = totalItems === 0;
+    if (els.libraryEmpty) {
+      setHidden(els.libraryEmpty, !showEmpty);
+      if (showEmpty) {
+        if (state.libraryScanning && !state.libraryLoaded) {
+          setText(els.libraryEmptyTitle, t("library.scanningTitle"));
+          setText(els.libraryEmptyText, t("library.scanningText"));
+        } else if (noMedia) {
+          setText(els.libraryEmptyTitle, t("library.emptyTitle"));
+          setText(els.libraryEmptyText, t("library.emptyText"));
+        } else if (tab === "playlists") {
+          setText(els.libraryEmptyTitle, t("library.emptyPlaylistsTitle"));
+          setText(els.libraryEmptyText, t("library.emptyPlaylistsText"));
+        } else {
+          const query = state.librarySearchQuery.trim();
+          setText(els.libraryEmptyTitle, t("library.emptyFilteredTitle"));
+          setText(
+            els.libraryEmptyText,
+            query
+              ? t("library.emptyFilteredSearchText", { query })
+              : t("library.emptyFilteredText")
+          );
+        }
+      }
+    }
+    setHidden(els.libraryContent, showEmpty);
+    if (!showEmpty) {
+      const pageStart = state.libraryPage * LIBRARY_PAGE_SIZE;
+      const pageItems = items.slice(pageStart, pageStart + LIBRARY_PAGE_SIZE);
+      const fragment = document.createDocumentFragment();
+      for (const item of pageItems) {
+        if (item.kind === "playlist") {
+          fragment.appendChild(createLibraryPlaylistCard(item.playlist));
+        } else {
+          fragment.appendChild(createLibraryMediaCard(item.entry));
+        }
+      }
+      els.libraryContent.appendChild(fragment);
+    }
+    state.libraryRenderedKey = libraryRenderKey();
+    if (els.libraryPagination) {
+      const showPagination = totalItems > LIBRARY_PAGE_SIZE;
+      setHidden(els.libraryPagination, !showPagination);
+      if (showPagination) {
+        const pageStart = state.libraryPage * LIBRARY_PAGE_SIZE;
+        const pageEnd = Math.min(totalItems, pageStart + LIBRARY_PAGE_SIZE);
+        setText(
+          els.libraryPageInfo,
+          t("common.paginationInfo", {
+            from: pageStart + 1,
+            to: pageEnd,
+            total: totalItems,
+            page: state.libraryPage + 1,
+            pages: pageCount,
+          })
+        );
+        if (els.libraryPrevPage) {
+          els.libraryPrevPage.disabled = state.libraryPage <= 0;
+        }
+        if (els.libraryNextPage) {
+          els.libraryNextPage.disabled = state.libraryPage >= pageCount - 1;
+        }
+      }
     }
   }
 
@@ -4435,6 +7528,7 @@
     updateAboutUi();
     try {
       await invoke("install_live_update");
+      clearLastUpdateCheck();
       state.liveUpdateStage = "restarting";
       state.liveUpdatePercent = 100;
       updateLiveUpdateProgressUi();
@@ -4476,13 +7570,59 @@
     showToast(t("updater.dismissedToast", { version }), "info");
   }
 
+  function currentAppVersionLabel() {
+    const versionEl = document.querySelector(".sidebar-version");
+    const raw = versionEl && versionEl.textContent ? versionEl.textContent.trim() : "";
+    return raw.replace(/^MediaGlass\s+/i, "").trim();
+  }
+
+  function clearLastUpdateCheck() {
+    try {
+      window.localStorage.removeItem(LAST_UPDATE_CHECK_KEY);
+      window.localStorage.removeItem(LAST_UPDATE_CHECK_VERSION_KEY);
+    } catch (_error) {
+      // localStorage puede no estar disponible; la marca en memoria se ignora.
+    }
+  }
+
   function readLastUpdateCheck() {
+    const currentVersion = currentAppVersionLabel();
+    const storedVersion = readStorageValue(LAST_UPDATE_CHECK_VERSION_KEY) || "";
+    if (currentVersion && storedVersion && storedVersion !== currentVersion) {
+      // Se acaba de instalar una versión nueva: reinicia el cooldown.
+      clearLastUpdateCheck();
+      return 0;
+    }
     const value = Number(readStorageValue(LAST_UPDATE_CHECK_KEY));
     return Number.isFinite(value) && value > 0 ? value : 0;
   }
 
   function markUpdateCheckNow() {
     writeStorageValue(LAST_UPDATE_CHECK_KEY, String(Date.now()));
+    const version = currentAppVersionLabel();
+    if (version) {
+      writeStorageValue(LAST_UPDATE_CHECK_VERSION_KEY, version);
+    }
+  }
+
+  function autoUpdateCheckIntervalMs(channel) {
+    const normalized = normalizeUpdateChannel(
+      channel === undefined ? state.config.updateChannel : channel
+    );
+    return normalized === "beta"
+      ? AUTO_UPDATE_CHECK_BETA_INTERVAL_MS
+      : AUTO_UPDATE_CHECK_STABLE_INTERVAL_MS;
+  }
+
+  function clearAutoUpdateTimers() {
+    if (state.autoUpdateTimer !== null) {
+      window.clearTimeout(state.autoUpdateTimer);
+      state.autoUpdateTimer = null;
+    }
+    if (state.autoUpdateInterval !== null) {
+      window.clearInterval(state.autoUpdateInterval);
+      state.autoUpdateInterval = null;
+    }
   }
 
   async function fetchLiveUpdateInfo() {
@@ -4510,35 +7650,69 @@
   }
 
   async function performAutoUpdateCheck() {
+    state.autoUpdateInFlight = true;
+    state.autoUpdateSeq += 1;
+    const seq = state.autoUpdateSeq;
     try {
       const info = await fetchUpdateInfo();
+      if (seq !== state.autoUpdateSeq) {
+        return;
+      }
       state.updateInfo = info;
+      state.updateError = null;
       applyUpdateNotification(info);
       if (state.activeView === "about") {
         updateAboutUi();
       }
-    } catch (_error) {
-      // Los fallos de red o de la API se ignoran silenciosamente en segundo plano.
+    } catch (error) {
+      if (seq !== state.autoUpdateSeq) {
+        return;
+      }
+      // Fallo silencioso en segundo plano: solo un aviso discreto en Registro.
+      appendLog({
+        level: "warn",
+        message: t("updater.autoCheckFailedLog", { error: normalizeError(error) }),
+        timestamp: Date.now(),
+      });
+    } finally {
+      if (seq === state.autoUpdateSeq) {
+        state.autoUpdateInFlight = false;
+      }
     }
   }
 
-  function scheduleStartupUpdateCheck() {
+  function triggerAutoUpdateCheck() {
+    markUpdateCheckNow();
+    void performAutoUpdateCheck();
+  }
+
+  function scheduleAutoUpdateCheck(options) {
+    const settings = options && typeof options === "object" ? options : {};
+    clearAutoUpdateTimers();
     if (!state.config.autoCheckUpdates) {
       return;
     }
+    const intervalMs = autoUpdateCheckIntervalMs();
     const now = Date.now();
     const lastCheck = readLastUpdateCheck();
-    if (lastCheck > 0 && now - lastCheck < AUTO_UPDATE_CHECK_INTERVAL_MS) {
-      return;
+    const due =
+      Boolean(settings.immediate) || lastCheck <= 0 || now - lastCheck >= intervalMs;
+    if (due) {
+      const delay = settings.immediate ? 0 : AUTO_UPDATE_CHECK_DELAY_MS;
+      state.autoUpdateTimer = window.setTimeout(() => {
+        state.autoUpdateTimer = null;
+        if (!state.config.autoCheckUpdates) {
+          return;
+        }
+        triggerAutoUpdateCheck();
+      }, delay);
     }
-    state.autoUpdateTimer = window.setTimeout(() => {
-      state.autoUpdateTimer = null;
+    state.autoUpdateInterval = window.setInterval(() => {
       if (!state.config.autoCheckUpdates) {
         return;
       }
-      markUpdateCheckNow();
-      void performAutoUpdateCheck();
-    }, AUTO_UPDATE_CHECK_DELAY_MS);
+      triggerAutoUpdateCheck();
+    }, intervalMs);
   }
 
   async function handleUpdateChannelChange(channel) {
@@ -4558,6 +7732,12 @@
       state.liveUpdate = null;
       state.updateError = null;
       applyUpdateNotification(null);
+      clearLastUpdateCheck();
+      if (state.config.autoCheckUpdates) {
+        scheduleAutoUpdateCheck({ immediate: true });
+      } else {
+        triggerAutoUpdateCheck();
+      }
       showToast(
         t("toast.updateChannelChanged", {
           channel: t(
@@ -4683,7 +7863,12 @@
     els.saveConfigBtn.classList.toggle("is-busy", state.savingConfig);
     for (const input of [
       els.prefMaxConcurrent,
+      els.prefMaxConnections,
       els.prefSpeedLimit,
+      els.prefAutoExtract,
+      els.prefCreateExtractSubfolder,
+      els.prefDeleteAfterExtract,
+      els.prefMaxExtractSize,
       els.prefYoutubeQuality,
       els.prefAudioFormat,
       els.prefAudioQuality,
@@ -4722,6 +7907,9 @@
     }
     if (els.updateYtdlpBtn) {
       els.updateYtdlpBtn.disabled = state.updatingYtDlp;
+    }
+    if (els.accountsYtdlpUpdateBtn) {
+      els.accountsYtdlpUpdateBtn.disabled = state.updatingYtDlp;
     }
     updateYtDlpUi();
     updateAccountsUi();
@@ -4874,6 +8062,7 @@
       typeof task.provider === "string" ? task.provider : "",
       typeof task.dest_path === "string" ? task.dest_path : "",
       typeof task.thumbnail_url === "string" ? task.thumbnail_url : "",
+      taskPriority(task),
     ].join("|");
   }
 
@@ -4938,6 +8127,11 @@
     for (const taskId of Array.from(state.selectedTaskIds)) {
       if (!taskIndex.has(taskId)) {
         state.selectedTaskIds.delete(taskId);
+      }
+    }
+    for (const taskId of Array.from(state.extractionStatus.keys())) {
+      if (!taskIndex.has(taskId)) {
+        state.extractionStatus.delete(taskId);
       }
     }
 
@@ -5110,6 +8304,13 @@
       removeLabel: hit(".group-remove-label"),
       toggleBtn: hit('[data-group-action="toggle"]'),
       toggleLabel: hit(".group-toggle-label"),
+      dragHandle: hit(".group-drag-handle"),
+      prioritySelect: hit(".group-priority-select"),
+      pauseBtn: hit('[data-group-action="pause"]'),
+      resumeBtn: hit('[data-group-action="resume"]'),
+      cancelBtn: hit('[data-group-action="cancel"]'),
+      topBtn: hit('[data-group-action="top"]'),
+      extractionBadge: hit(".group-extraction-badge"),
     };
     const gid = group.id;
     refs.openBtn.addEventListener("click", () => {
@@ -5126,6 +8327,42 @@
         setGroupSelection(gid, refs.checkbox.checked);
       });
     }
+    if (refs.prioritySelect) {
+      refs.prioritySelect.addEventListener("change", () => {
+        void handleSetBatchPriority(gid, refs.prioritySelect.value);
+      });
+    }
+    if (refs.pauseBtn) {
+      refs.pauseBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        void handleBatchAction(gid, "pause");
+      });
+    }
+    if (refs.resumeBtn) {
+      refs.resumeBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        void handleBatchAction(gid, "resume");
+      });
+    }
+    if (refs.cancelBtn) {
+      refs.cancelBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        void handleBatchAction(gid, "cancel");
+      });
+    }
+    if (refs.topBtn) {
+      refs.topBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        void handleMoveToTop({ groupId: gid });
+      });
+    }
+    setupDragAndDrop(
+      root,
+      refs.dragHandle,
+      () => ({ kind: "group", id: gid }),
+      () => ({ kind: "group", id: gid })
+    );
+    applyDragHandleState(refs.dragHandle);
     state.groupElements.set(gid, refs);
     els.groupList.appendChild(root);
     return refs;
@@ -5253,6 +8490,11 @@
       folderBtn: hit(".task-folder-btn"),
       openBtn: hit(".task-open-btn"),
       removeBtn: hit(".task-remove-btn"),
+      topBtn: hit(".task-top-btn"),
+      extractBtn: hit(".task-extract-btn"),
+      extractionBadge: hit(".task-extraction-badge"),
+      prioritySelect: hit(".task-priority-select"),
+      dragHandle: hit(".task-drag-handle"),
     };
     if (refs.checkbox) {
       refs.checkbox.addEventListener("change", () => {
@@ -5283,6 +8525,31 @@
         openDeleteModal({ kind: "tasks", ids: [task.id] });
       });
     }
+    if (refs.prioritySelect) {
+      refs.prioritySelect.addEventListener("change", (event) => {
+        event.stopPropagation();
+        void handleSetTaskPriority(task.id, refs.prioritySelect.value);
+      });
+    }
+    if (refs.topBtn) {
+      refs.topBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        void handleMoveToTop({ ids: [task.id] });
+      });
+    }
+    if (refs.extractBtn) {
+      refs.extractBtn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        void handleExtractTaskNow(task.id);
+      });
+    }
+    setupDragAndDrop(
+      root,
+      refs.dragHandle,
+      () => ({ kind: "task", id: task.id }),
+      () => ({ kind: "task", id: task.id })
+    );
+    applyDragHandleState(refs.dragHandle);
     root.addEventListener("dblclick", (event) => {
       if (
         event.target &&
@@ -5483,12 +8750,22 @@
       removeAttr(refs.openBtn, "aria-label");
     }
 
+    if (refs.prioritySelect) {
+      const priority = taskPriority(task);
+      if (refs.prioritySelect.value !== priority) {
+        refs.prioritySelect.value = priority;
+      }
+      refs.prioritySelect.dataset.priority = priority;
+      refs.prioritySelect.setAttribute("aria-label", t("downloads.taskPriorityAria"));
+    }
+
     const selected = state.selectedTaskIds.has(task.id);
     if (refs.checkbox) {
       refs.checkbox.checked = selected;
     }
     setClass(refs.root, "is-selected", selected);
 
+    applyTaskExtractionUi(task);
     state.taskSignatures.set(task.id, taskVisualSignature(task));
     state.taskStatusKeys.set(task.id, info.key);
   }
@@ -5501,6 +8778,12 @@
     }
     const stats = groupStats(group);
     const removing = state.removingGroups.has(groupId);
+    const groupPriority = group.tasks.length > 0 ? taskPriority(group.tasks[0]) : "normal";
+    const actionBusy = state.groupActionBusy.has(groupId);
+    const extractionInfo = groupExtractionBadgeInfo(group);
+    const extractionKey = extractionInfo
+      ? extractionInfo.className + ":" + extractionInfo.text + ":" + extractionInfo.title
+      : "";
     const signature = [
       group.provider,
       group.title,
@@ -5512,6 +8795,9 @@
       stats.downloading,
       stats.paused,
       removing ? "1" : "0",
+      groupPriority,
+      actionBusy ? "1" : "0",
+      extractionKey,
       activeLocale(),
     ].join("|");
     if (state.groupSignatures.get(groupId) === signature) {
@@ -5573,6 +8859,45 @@
       removing ? t("downloads.groupRemoving") : t("downloads.groupRemoveLabel")
     );
 
+    if (refs.prioritySelect) {
+      if (refs.prioritySelect.value !== groupPriority) {
+        refs.prioritySelect.value = groupPriority;
+      }
+      refs.prioritySelect.dataset.priority = groupPriority;
+      refs.prioritySelect.setAttribute("aria-label", t("downloads.groupPriorityAria"));
+    }
+    if (refs.pauseBtn) {
+      refs.pauseBtn.disabled = actionBusy || stats.queued + stats.downloading === 0;
+    }
+    if (refs.resumeBtn) {
+      refs.resumeBtn.disabled = actionBusy || stats.paused + stats.failed === 0;
+    }
+    if (refs.cancelBtn) {
+      refs.cancelBtn.disabled =
+        actionBusy || stats.queued + stats.downloading + stats.paused === 0;
+    }
+    if (refs.topBtn) {
+      refs.topBtn.disabled = actionBusy;
+    }
+    if (refs.extractionBadge) {
+      if (!extractionInfo) {
+        setHidden(refs.extractionBadge, true);
+        setText(refs.extractionBadge, "");
+        refs.extractionBadge.className = "extraction-badge group-extraction-badge";
+        removeAttr(refs.extractionBadge, "title");
+      } else {
+        refs.extractionBadge.className =
+          "extraction-badge group-extraction-badge " + extractionInfo.className;
+        setText(refs.extractionBadge, extractionInfo.text);
+        if (extractionInfo.title) {
+          setAttr(refs.extractionBadge, "title", extractionInfo.title);
+        } else {
+          removeAttr(refs.extractionBadge, "title");
+        }
+        setHidden(refs.extractionBadge, false);
+      }
+    }
+
     state.groupSignatures.set(groupId, signature);
   }
 
@@ -5591,6 +8916,7 @@
     updateFilterCounts();
     updateDashboard();
     updateControls();
+    refreshLibraryIfChanged();
   }
 
   function readStoredFilter() {
@@ -5647,7 +8973,16 @@
   }
 
   function matchesCurrentView(task, group, terms) {
-    return matchesFilter(task, state.filter) && taskMatchesSearch(task, group, terms);
+    if (!matchesFilter(task, state.filter)) {
+      return false;
+    }
+    if (
+      state.downloadsTypeFilter !== "all" &&
+      classifyTaskMediaType(task) !== state.downloadsTypeFilter
+    ) {
+      return false;
+    }
+    return taskMatchesSearch(task, group, terms);
   }
 
   function visibleTaskIdsForCurrentView() {
@@ -5817,13 +9152,14 @@
       return;
     }
 
-    const entries = filteredTaskEntries();
+    const entries = sortedTaskEntries();
     const totalTasks = entries.length;
     const visibleTaskIds = new Set(entries.map((entry) => entry.task.id));
     const searching = state.downloadsSearchQuery.trim().length > 0;
 
     const groupMatchCounts = new Map();
     const matchedGroups = new Map();
+    const orderedGroups = [];
     for (const entry of entries) {
       groupMatchCounts.set(
         entry.group.id,
@@ -5833,13 +9169,14 @@
       if (!bucket) {
         bucket = { group: entry.group, tasks: [] };
         matchedGroups.set(entry.group.id, bucket);
+        orderedGroups.push(entry.group);
       }
       bucket.tasks.push(entry.task);
     }
 
     // Inicializa el estado colapsado antes de calcular las filas visibles.
     const collapsedState = new Map();
-    for (const group of state.groups) {
+    for (const group of orderedGroups) {
       if (!matchedGroups.has(group.id)) {
         continue;
       }
@@ -5856,7 +9193,7 @@
     // Una descarga individual o un lote colapsado ocupan 1 fila; un lote
     // expandido ocupa su cabecera + una fila por cada tarea hija filtrada.
     const visibleRows = [];
-    for (const group of state.groups) {
+    for (const group of orderedGroups) {
       const bucket = matchedGroups.get(group.id);
       if (!bucket) {
         continue;
@@ -6020,6 +9357,7 @@
 
     updateDownloadsPagination(totalRows, pageStart, pageRows.length);
     updateSelectionUi(visibleTaskIds);
+    updateDragHandleState();
   }
 
   function setFilter(filter) {
@@ -6592,11 +9930,20 @@
         continue;
       }
       const previousGroupId = taskGroupId(existing);
+      const previousPriority = existing.priority;
+      const previousOrder = existing.queue_order;
+      const wasLibraryCompleted = isCompletedLibraryTask(existing);
       Object.assign(existing, raw);
+      if (isCompletedLibraryTask(existing) !== wasLibraryCompleted) {
+        handleLibraryCompletionChanged();
+      }
       const nextGroupId = taskGroupId(existing);
       if (previousGroupId !== nextGroupId) {
         needsResync = true;
         continue;
+      }
+      if (previousPriority !== existing.priority || previousOrder !== existing.queue_order) {
+        state.queueSyncPending = true;
       }
       if (statusInfo(existing.status).key !== "downloading") {
         state.taskSpeeds.delete(existing.id);
@@ -6636,6 +9983,7 @@
     if (currentTerminal && incomingEarlier) {
       return;
     }
+    const wasLibraryCompleted = isCompletedLibraryTask(task);
 
     if (typeof payload.downloaded_bytes === "number" && Number.isFinite(payload.downloaded_bytes)) {
       task.downloaded_bytes = payload.downloaded_bytes;
@@ -6651,6 +9999,9 @@
     }
     if (hasOwn(payload, "error")) {
       task.error = typeof payload.error === "string" ? payload.error : null;
+    }
+    if (isCompletedLibraryTask(task) !== wasLibraryCompleted) {
+      handleLibraryCompletionChanged();
     }
 
     const newKey = statusInfo(task.status).key;
@@ -6733,6 +10084,7 @@
       updateQueueSummary();
       updateFilterCounts();
       updateControls();
+      refreshLibraryIfChanged();
     }
   }
 
@@ -7229,6 +10581,10 @@
   function updateAllUi() {
     updateConfigUi();
     updateConfigControls();
+    syncDownloadsSortControls();
+    syncRuntimeLimitControls();
+    updateArchivePasswordsUi();
+    refreshExtractionUi();
     updateAddButton();
     syncQueueView();
     updateLogMeta();

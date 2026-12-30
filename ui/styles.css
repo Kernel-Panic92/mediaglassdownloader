@@ -8603,3 +8603,1279 @@ body:has(#mini-player:not([hidden])):has(#batch-bar:not([hidden])) .toast-stack 
   background: var(--danger-soft);
   border-color: transparent;
 }
+
+
+/* ==========================================================================
+   Issue #28: controles por lote, prioridades, drag & drop, barra de estado
+   y ordenamiento de descargas.
+   ========================================================================== */
+
+.downloads-toolbar-meta {
+  gap: 8px 12px;
+}
+
+.downloads-sort-controls {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-left: auto;
+}
+
+.downloads-sort-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-faint);
+}
+
+.sort-select {
+  height: 30px;
+  max-width: 160px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid var(--input-border);
+  background: var(--input-bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  box-shadow: var(--input-shadow);
+  cursor: pointer;
+}
+
+.sort-select:focus-visible,
+.sort-direction-btn:focus-visible,
+.priority-select:focus-visible,
+.status-runtime-input:focus-visible,
+.status-unit-select:focus-visible,
+.status-speed-toggle:focus-visible,
+.drag-handle:focus-visible,
+.batch-ghost:focus-visible {
+  outline: 2px solid var(--accent-strong);
+  outline-offset: 2px;
+}
+
+.sort-direction-btn {
+  height: 30px;
+  min-width: 56px;
+  padding: 0 8px;
+  justify-content: center;
+  gap: 4px;
+  border-radius: 8px;
+  font-size: 10.5px;
+  font-weight: 650;
+}
+
+.sort-direction-icon {
+  width: 12px;
+  height: 12px;
+  transition: transform 0.16s ease;
+}
+
+.sort-direction-btn[data-direction="desc"] .sort-direction-icon {
+  transform: rotate(180deg);
+}
+
+/* ---------- Drag & drop y prioridad ---------- */
+
+.drag-handle {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  min-width: 16px;
+  height: 26px;
+  padding: 0;
+  margin: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-faint);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -2px;
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+  transition: opacity 0.16s ease, background 0.16s ease, color 0.16s ease;
+}
+
+.drag-handle:hover:not(.is-disabled) {
+  background: var(--chip-bg-hover);
+  color: var(--text);
+}
+
+.drag-handle.is-disabled {
+  opacity: 0.28;
+  cursor: not-allowed;
+}
+
+.drag-handle:active:not(.is-disabled) {
+  cursor: grabbing;
+}
+
+
+/* ---------- Ghost flotante del drag & drop ---------- */
+
+.drag-ghost {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 9999;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 300px;
+  padding: 8px 12px;
+  border-radius: 13px;
+  border: 1px solid var(--glass-border);
+  background: var(--glass-bg);
+  box-shadow: var(--glass-shadow), var(--glass-inset), 0 14px 34px rgba(16, 24, 48, 0.24);
+  -webkit-backdrop-filter: blur(20px) saturate(160%);
+  backdrop-filter: blur(20px) saturate(160%);
+  pointer-events: none;
+  will-change: transform;
+  opacity: 0.94;
+}
+
+.drag-ghost-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 22px;
+  height: 26px;
+  border-radius: 7px;
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -2px;
+}
+
+.drag-ghost-copy {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.drag-ghost-title {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 190px;
+}
+
+.drag-ghost-badge {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--chip-bg);
+  border: 1px solid var(--chip-border);
+  color: var(--text-soft);
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+body.is-reorder-dragging,
+body.is-reorder-dragging * {
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+
+body.is-reorder-dragging .drag-handle {
+  cursor: grabbing;
+  color: var(--accent-strong);
+}
+
+.is-dragging {
+  opacity: 0.5;
+}
+
+.group-card.is-dragging,
+.task-item.is-dragging {
+  transform: scale(0.995);
+}
+
+.is-drop-before,
+.is-drop-after {
+  position: relative;
+  z-index: 2;
+}
+
+.is-drop-before {
+  box-shadow: inset 0 2px 0 0 var(--accent-strong), 0 -6px 14px -12px var(--accent-strong) !important;
+}
+
+.is-drop-after {
+  box-shadow: inset 0 -2px 0 0 var(--accent-strong), 0 6px 14px -12px var(--accent-strong) !important;
+}
+
+.priority-control {
+  display: inline-flex;
+  align-items: center;
+}
+
+.priority-select {
+  appearance: none;
+  -webkit-appearance: none;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--chip-border);
+  background: var(--chip-bg);
+  color: var(--text-soft);
+  font: inherit;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+  box-shadow: none;
+}
+
+.priority-select[data-priority="high"] {
+  color: var(--danger);
+  background: var(--danger-soft);
+  border-color: transparent;
+}
+
+.priority-select[data-priority="normal"] {
+  color: var(--text-soft);
+  background: var(--chip-bg);
+  border-color: var(--chip-border);
+}
+
+.priority-select[data-priority="low"] {
+  color: var(--text-faint);
+  background: transparent;
+  border-color: var(--chip-border);
+}
+
+/* ---------- Cabecera y controles de lote ---------- */
+
+.group-batch-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  margin-top: 6px;
+}
+
+.group-batch-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 1px;
+}
+
+.batch-ghost {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-faint);
+  font: inherit;
+  font-size: 10px;
+  font-weight: 650;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease,
+    opacity 0.16s ease;
+}
+
+.batch-ghost svg {
+  width: 11px;
+  height: 11px;
+  flex: 0 0 auto;
+}
+
+.batch-ghost:hover:not(:disabled) {
+  background: var(--chip-bg-hover);
+  color: var(--text);
+}
+
+.batch-ghost:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.group-batch-danger:hover:not(:disabled) {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.group-move-top-btn {
+  margin-left: auto;
+}
+
+.group-card.is-dragging,
+.task-item.is-dragging {
+  cursor: grabbing;
+}
+
+/* ---------- Fila de tarea con handle, prioridad y mover al inicio ---------- */
+
+.task-item,
+.group-card:not(.is-single) .task-item {
+  grid-template-columns: 16px 22px 28px minmax(0, 1fr) auto;
+}
+
+.group-card.is-single .task-item {
+  grid-template-columns: 16px 22px 34px minmax(0, 1fr) auto;
+}
+
+.task-footer {
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.task-footer .priority-select {
+  height: 19px;
+  padding: 0 6px;
+  font-size: 9.5px;
+}
+
+.task-top-btn {
+  height: 25px;
+  padding: 0 6px;
+  gap: 3px;
+  border-radius: 7px;
+  font-size: 10px;
+  color: var(--text-soft);
+}
+
+.task-top-btn .btn-icon {
+  width: 12px;
+  height: 12px;
+}
+
+.task-top-btn:hover:not(:disabled) {
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+
+/* ---------- Barra de estado: límites rápidos ---------- */
+
+.status-runtime-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.status-runtime-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+}
+
+.status-runtime-label {
+  color: var(--text-faint);
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.status-runtime-input {
+  width: 38px;
+  height: 22px;
+  padding: 0 4px;
+  border-radius: 6px;
+  border: 1px solid var(--chip-border);
+  background: var(--chip-bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 650;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  box-shadow: none;
+  -moz-appearance: textfield;
+}
+
+.status-runtime-input::-webkit-outer-spin-button,
+.status-runtime-input::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.status-runtime-input:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.status-speed-input {
+  width: 44px;
+}
+
+.status-unit-select {
+  height: 22px;
+  padding: 0 3px;
+  border-radius: 6px;
+  border: 1px solid var(--chip-border);
+  background: var(--chip-bg);
+  color: var(--text-soft);
+  font: inherit;
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.status-unit-select:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.status-speed-toggle {
+  position: relative;
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  width: 30px;
+  height: 16px;
+  padding: 2px;
+  border-radius: 999px;
+  border: 1px solid var(--chip-border);
+  background: var(--chip-bg);
+  cursor: pointer;
+  transition: background 0.16s ease, border-color 0.16s ease;
+}
+
+.status-speed-toggle-thumb {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--text-faint);
+  transition: transform 0.16s ease, background 0.16s ease;
+}
+
+.status-speed-toggle[aria-checked="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent-strong);
+}
+
+.status-speed-toggle[aria-checked="true"] .status-speed-toggle-thumb {
+  background: var(--accent-strong);
+  transform: translateX(14px);
+}
+
+@media (max-width: 1180px) {
+  .status-runtime-label {
+    display: none;
+  }
+}
+
+@media (max-width: 760px) {
+  .downloads-sort-controls {
+    margin-left: 0;
+  }
+
+  .group-move-top-btn {
+    margin-left: 0;
+  }
+}
+
+
+/* ==========================================================================
+   Issue #24: Biblioteca de archivos descargados y filtro por tipo
+   ========================================================================== */
+
+.downloads-type-filter-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.downloads-type-select {
+  max-width: 118px;
+}
+
+.library-surface {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  border-radius: 16px;
+}
+
+.library-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.library-tabs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+}
+
+.library-search {
+  flex: 1 1 220px;
+  max-width: 360px;
+  margin-left: auto;
+}
+
+.library-search input {
+  width: 100%;
+}
+
+.library-audio-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px 12px;
+  border-radius: 12px;
+}
+
+.library-audio-copy .eyebrow {
+  margin: 0;
+}
+
+.library-audio-copy h3 {
+  margin: 1px 0 0;
+  font-size: 13px;
+  letter-spacing: -0.01em;
+}
+
+.library-audio-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.library-content {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+.library-content[hidden] {
+  display: none;
+}
+
+.library-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 9px;
+  border-radius: 12px;
+  border: 1px solid var(--chip-border);
+  background: var(--chip-bg);
+  box-shadow: inset 0 1px 0 var(--specular);
+  transition: background 0.16s ease, border-color 0.16s ease;
+}
+
+.library-card:hover {
+  background: var(--chip-bg-hover);
+}
+
+.library-playlist-card {
+  border-color: var(--accent-strong);
+  background: var(--accent-soft);
+}
+
+.library-thumb {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 54px;
+  height: 54px;
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--chip-bg);
+  border: 1px solid var(--chip-border);
+}
+
+.library-thumb-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.library-thumb-fallback {
+  font-size: 20px;
+  line-height: 1;
+  color: var(--text-faint);
+}
+
+.library-thumb.has-thumb .library-thumb-fallback {
+  opacity: 0;
+}
+
+.library-card-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.library-card-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.library-card-meta {
+  margin: 0;
+  font-size: 10.5px;
+  color: var(--text-faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.library-card-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.library-card-actions .btn {
+  height: 25px;
+  padding: 0 8px;
+  border-radius: 7px;
+  font-size: 10.5px;
+}
+
+.library-empty {
+  padding: 30px 16px;
+}
+
+.mini-player-mode-btn {
+  position: relative;
+  width: 27px;
+  flex: 0 0 auto;
+  opacity: 0.72;
+}
+
+.mini-player-mode-btn.is-active {
+  opacity: 1;
+  color: var(--accent-strong);
+  background: var(--accent-soft);
+  border-color: transparent;
+}
+
+.mini-player-repeat-one {
+  position: absolute;
+  top: 1px;
+  right: 2px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--accent-strong);
+  color: #ffffff;
+  font-size: 8px;
+  font-weight: 750;
+  line-height: 1;
+}
+
+
+/* ==========================================================================
+   Issue #6: extracción automática de archivos comprimidos
+   ========================================================================== */
+
+.archive-passwords-manager {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border: 1px solid var(--chip-border);
+  border-radius: 11px;
+  background: var(--chip-bg);
+}
+
+.archive-passwords-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.archive-passwords-count {
+  font-size: 10.5px;
+  font-weight: 650;
+  color: var(--text-soft);
+  font-variant-numeric: tabular-nums;
+}
+
+.archive-passwords-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.archive-passwords-row .text-input {
+  flex: 1 1 190px;
+  min-width: 140px;
+  height: 30px;
+}
+
+.archive-passwords-row .btn {
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 8px;
+  font-size: 10.5px;
+}
+
+.extraction-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--chip-border);
+  background: var(--chip-bg);
+  color: var(--text-soft);
+  font-size: 9.5px;
+  font-weight: 650;
+  line-height: 1;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.extraction-badge.is-extracting {
+  color: var(--accent-strong);
+  background: var(--accent-soft);
+  border-color: transparent;
+}
+
+.extraction-badge.is-extracted {
+  color: var(--success);
+  background: var(--success-soft);
+  border-color: transparent;
+}
+
+.extraction-badge.is-needs-password {
+  color: var(--warning);
+  background: var(--warning-soft);
+  border-color: transparent;
+}
+
+.extraction-badge.is-error {
+  color: var(--danger);
+  background: var(--danger-soft);
+  border-color: transparent;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.task-extract-btn {
+  height: 25px;
+  padding: 0 6px;
+  gap: 3px;
+  border-radius: 7px;
+  font-size: 10px;
+  color: var(--accent-strong);
+}
+
+.task-extract-btn .btn-icon {
+  width: 12px;
+  height: 12px;
+}
+
+.task-extract-btn:hover:not(:disabled) {
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+}
+
+#extract-password-input {
+  width: 100%;
+  height: 32px;
+  margin: 4px 0 12px;
+}
+
+/* ==========================================================================
+   Issue #34: Cuentas como lista plana y modal de configuración por servicio
+   ========================================================================== */
+
+.accounts-surface {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+  max-width: 920px;
+  margin: 0 auto;
+}
+
+.accounts-list {
+  display: flex;
+  flex-direction: column;
+  border-radius: 18px;
+  overflow: hidden;
+}
+
+.account-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 64px;
+  padding: 11px 16px;
+  min-width: 0;
+  transition: background 0.16s ease;
+}
+
+.account-row + .account-row {
+  border-top: 1px solid var(--divider);
+}
+
+.account-row:hover {
+  background: var(--chip-bg);
+}
+
+.account-row-mark {
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 38px;
+  height: 38px;
+  border-radius: 11px;
+  color: #ffffff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.32), 0 2px 8px rgba(0, 0, 0, 0.12);
+}
+
+.account-row-mark svg {
+  width: 20px;
+  height: 20px;
+}
+
+.account-mark-pixiv {
+  background: linear-gradient(135deg, #4c7dff 0%, #9a5cf6 100%);
+}
+
+.account-mark-x {
+  background: linear-gradient(135deg, #242a33 0%, #0b0e13 100%);
+}
+
+:root[data-theme="dark"] .account-mark-x {
+  color: #0b0e13;
+  background: linear-gradient(135deg, #f7f9fc 0%, #dfe5ee 100%);
+}
+
+.account-mark-youtube {
+  background: linear-gradient(135deg, #ff5a5f 0%, #c9182b 100%);
+}
+
+.account-mark-ytdlp {
+  background: linear-gradient(135deg, #65758a 0%, #3e4c5e 100%);
+}
+
+.account-row-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.account-row-name {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 14px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  color: var(--text);
+}
+
+.account-row-subtitle {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--text-faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.account-row .account-status {
+  flex: 0 0 auto;
+}
+
+.account-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.account-row-actions .btn {
+  height: 30px;
+}
+
+.account-row-quick {
+  color: var(--text-faint);
+}
+
+.account-row-quick:hover:not(:disabled) {
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.account-tool-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 60px;
+  padding: 10px 16px;
+  min-width: 0;
+  border-radius: 16px;
+}
+
+.account-tool-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+}
+
+.account-tool-row .account-row-subtitle {
+  white-space: normal;
+}
+
+.account-tool-row .account-row-actions .btn {
+  white-space: nowrap;
+}
+
+/* ---------- Modal de configuración de cuenta ---------- */
+
+.account-config-dialog {
+  width: min(560px, 100%);
+  padding: 20px 20px 18px;
+}
+
+.account-config-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.account-config-section[hidden] {
+  display: none;
+}
+
+.account-config-section .account-desc {
+  font-size: 12.5px;
+}
+
+.account-config-section .account-actions .btn {
+  min-height: 34px;
+}
+
+.account-config-section .account-field {
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--chip-border);
+  border-radius: 14px;
+  background: var(--chip-bg);
+}
+
+.account-config-section .account-field .youtube-quality-select {
+  max-width: none;
+  width: 100%;
+}
+
+.account-config-section .account-fallback-note {
+  margin-top: 2px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  color: var(--text-soft);
+}
+
+.account-config-section .x-manual {
+  margin-top: 0;
+  border-radius: 14px;
+}
+
+@media (max-width: 720px) {
+  .account-row {
+    flex-wrap: wrap;
+  }
+
+  .account-row-main {
+    flex-basis: calc(100% - 52px);
+  }
+
+  .account-row .account-status {
+    margin-left: 50px;
+  }
+
+  .account-row-actions {
+    margin-left: auto;
+  }
+
+  .account-tool-row {
+    flex-wrap: wrap;
+  }
+
+  .account-tool-row .account-row-actions {
+    margin-left: 50px;
+  }
+}
+
+/* ==========================================================================
+   Issue #48: Tema en sidebar/Configuración y barra de estado responsiva
+   ========================================================================== */
+
+.sidebar-foot {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.sidebar-theme-toggle {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 7px;
+  width: 100%;
+  padding: 6px 9px;
+  border: 1px solid var(--chip-border);
+  border-radius: 9px;
+  background: var(--chip-bg);
+  color: var(--text-soft);
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  box-shadow: inset 0 1px 0 var(--specular);
+  transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+}
+
+.sidebar-theme-toggle svg {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 auto;
+}
+
+.sidebar-theme-toggle:hover {
+  background: var(--chip-bg-hover);
+  color: var(--text);
+}
+
+.sidebar-theme-toggle:focus-visible {
+  outline: 2px solid var(--accent-strong);
+  outline-offset: 2px;
+}
+
+.sidebar-theme-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.sidebar-theme-text strong {
+  color: var(--text);
+  font-weight: 650;
+}
+
+.status-bar {
+  min-width: 0;
+  gap: 8px;
+  padding: 0 10px;
+  overflow: hidden;
+}
+
+.status-bar > * {
+  min-width: 0;
+}
+
+.status-group,
+.status-sep,
+.status-runtime-controls,
+.status-global-controls {
+  flex-shrink: 0;
+}
+
+.status-group {
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.status-runtime-controls {
+  flex: 0 0 auto;
+  min-width: 0;
+}
+
+.status-runtime-field {
+  flex: 0 0 auto;
+  min-width: 0;
+}
+
+.status-global-controls {
+  margin-left: auto;
+  min-width: 0;
+}
+
+.status-progress-group {
+  min-width: 0;
+}
+
+.status-progress-group strong {
+  white-space: nowrap;
+}
+
+@media (max-width: 1180px) {
+  .status-bar {
+    gap: 7px;
+    padding: 0 10px;
+  }
+
+  .status-runtime-label {
+    display: none;
+  }
+
+  .status-mini-bar {
+    display: none !important;
+  }
+}
+
+@media (max-width: 1020px) {
+  .status-bar {
+    gap: 6px;
+    padding: 0 8px;
+    font-size: 10.5px;
+  }
+
+  .status-global-controls {
+    gap: 4px;
+  }
+
+  .status-btn {
+    gap: 0;
+    padding: 0 6px;
+  }
+
+  .status-btn > span {
+    display: none;
+  }
+
+  .status-progress-group {
+    gap: 0;
+  }
+
+  .status-progress-group .status-key {
+    display: none;
+  }
+
+  .status-runtime-controls {
+    gap: 4px;
+  }
+}
+
+@media (max-width: 940px) {
+  .sidebar-foot {
+    align-items: center;
+    width: 100%;
+    padding: 0;
+    gap: 6px;
+    text-align: center;
+  }
+
+  .sidebar-theme-toggle {
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    justify-content: center;
+    gap: 0;
+    border-radius: 12px;
+  }
+
+  .sidebar-theme-text {
+    display: none;
+  }
+}
+
+@media (max-width: 900px) {
+  .status-bar {
+    gap: 5px;
+    padding: 0 7px;
+  }
+
+  .status-engine #status-engine-label {
+    display: none;
+  }
+}
+
+/* ==========================================================================
+   Issue #55: Biblioteca persistente desde download_dir
+   ========================================================================== */
+
+.library-refresh-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
+  height: 28px;
+  padding: 0 9px;
+  font-size: 10.5px;
+}
+
+.library-refresh-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  line-height: 1;
+  color: var(--text-faint);
+}
+
+.library-refresh-btn.is-busy .library-refresh-icon {
+  opacity: 0.55;
+}
+
+.library-card-folder-btn,
+.library-playlist-folder-btn {
+  color: var(--text-faint);
+}
+
+.library-card-folder-btn:hover:not(:disabled),
+.library-playlist-folder-btn:hover:not(:disabled) {
+  color: var(--text);
+}

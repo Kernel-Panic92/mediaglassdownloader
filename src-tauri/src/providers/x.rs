@@ -37,6 +37,8 @@ const GQL_URL: &str = "https://x.com/i/api/graphql";
 // Query IDs públicos usados por el cliente web de X (actualizados en twscrape).
 const OP_USER_BY_SCREEN_NAME: &str = "AMIBMjtxEEATh4z8V9GtRg/UserByScreenName";
 const OP_USER_MEDIA: &str = "o3AFZstutfMe1EMu7T_Rqg/UserMedia";
+const OP_TWEET_RESULT_BY_REST_ID: &str = "7xflPyRi8vB7cW1f6X4z2A/TweetResultByRestId";
+const OP_TWEET_DETAIL: &str = "xd_EMdYvB9hfZsZz8v9r6g/TweetDetail";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const X_COURTESY_DELAY_MS: u64 = 250;
@@ -50,6 +52,10 @@ const EMPTY_MEDIA_ERROR: &str =
 /// Mensaje exacto cuando se pide un perfil sin sesión de X configurada.
 pub const X_LOGIN_REQUIRED_ERROR: &str =
     "Para descargar perfiles completos de X necesitas iniciar sesión en Configuración > X / Twitter.";
+
+/// Mensaje accionable cuando un post restringido falla sin sesión de X.
+pub const X_STATUS_RESTRICTED_LOGIN_ERROR: &str =
+    "No se pudo acceder a esta publicación de X; puede estar restringida por edad o pertenecer a una cuenta privada. Conecta tu cuenta de X en Configuración > Cuentas para descargarla.";
 
 /// Rutas del sistema que nunca deben interpretarse como perfiles.
 const X_RESERVED_ROUTES: &[&str] = &[
@@ -706,6 +712,8 @@ fn tasks_for_media(
             youtube_quality: None,
 
             youtube_cookies_browser: None,
+            priority: crate::models::TaskPriority::Normal,
+            queue_order: 0,
         });
     }
 
@@ -803,30 +811,140 @@ impl XProvider {
         parse_syndication_response(&body)
     }
 
-    /// Flujo público para posts individuales (no requiere sesión).
+    /// Flujo público para posts individuales con fallback autenticado si hay sesión.
     async fn resolve_status(
         &self,
         tweet_id: u64,
         dest_dir: &Path,
+        session: Option<&XSession>,
     ) -> Result<Vec<DownloadTask>, String> {
-        let primary = self.fetch_fxtwitter(tweet_id).await;
-        let parsed = match primary {
-            Ok(tweet) if !tweet.media.is_empty() => tweet,
-            Ok(empty_tweet) => match self.fetch_syndication(tweet_id).await {
-                Ok(fallback) if !fallback.media.is_empty() => fallback,
-                _ => empty_tweet,
+        let mut primary_error: Option<String> = None;
+        let mut fallback_error: Option<String> = None;
+        let mut parsed_public: Option<ParsedTweet> = None;
+        match self.fetch_fxtwitter(tweet_id).await {
+            Ok(tweet) if !tweet.media.is_empty() => parsed_public = Some(tweet),
+            Ok(empty_tweet) => parsed_public = Some(empty_tweet),
+            Err(error) => primary_error = Some(error),
+        }
+        if parsed_public
+            .as_ref()
+            .map(|tweet| tweet.media.is_empty())
+            .unwrap_or(true)
+        {
+            match self.fetch_syndication(tweet_id).await {
+                Ok(fallback) if !fallback.media.is_empty() => parsed_public = Some(fallback),
+                Ok(empty_fallback) => {
+                    if parsed_public.is_none() {
+                        parsed_public = Some(empty_fallback);
+                    }
+                }
+                Err(error) => fallback_error = Some(error),
+            }
+        }
+        if let Some(tweet) = parsed_public {
+            if !tweet.media.is_empty() {
+                return build_tasks(tweet, tweet_id, dest_dir);
+            }
+            if session.is_none() {
+                return Err(EMPTY_MEDIA_ERROR.to_string());
+            }
+        }
+        if let Some(x_session) = session {
+            let authenticated = self
+                .fetch_tweet_authenticated(tweet_id, x_session)
+                .await
+                .map_err(|error| redact_x_session_error(&error, x_session))?;
+            if authenticated.media.is_empty() {
+                return Err(EMPTY_MEDIA_ERROR.to_string());
+            }
+            return build_tasks(authenticated, tweet_id, dest_dir);
+        }
+        Err(x_public_status_error(
+            primary_error.as_deref(),
+            fallback_error.as_deref(),
+        ))
+    }
+
+    /// Consulta un post individual con la sesión de X (TweetResultByRestId y TweetDetail).
+    async fn fetch_tweet_authenticated(
+        &self,
+        tweet_id: u64,
+        session: &XSession,
+    ) -> Result<ParsedTweet, String> {
+        let features = tweet_gql_features();
+        let field_toggles = Some(json!({
+            "withArticleRichContentState": true,
+            "withArticlePlainText": false,
+            "withGrokAnalyze": false,
+            "withDisallowedReplyControls": false
+        }));
+        let by_id_variables = json!({
+            "tweetId": tweet_id.to_string(),
+            "withCommunity": false,
+            "includePromotedContent": false,
+            "withVoice": true
+        });
+        let mut last_parsed: Option<ParsedTweet> = None;
+        let mut last_error: Option<String> = None;
+        match self
+            .gql_get(
+                OP_TWEET_RESULT_BY_REST_ID,
+                by_id_variables,
+                features.clone(),
+                field_toggles.clone(),
+                session,
+            )
+            .await
+        {
+            Ok(value) => match parse_tweet_graphql_value(&value, Some(tweet_id)) {
+                Ok(parsed) if !parsed.media.is_empty() => return Ok(parsed),
+                Ok(parsed) => last_parsed = Some(parsed),
+                Err(error) => last_error = Some(error),
             },
-            Err(primary_error) => match self.fetch_syndication(tweet_id).await {
-                Ok(fallback) => fallback,
-                Err(fallback_error) => {
-                    return Err(format!(
-                        "No se pudieron obtener los metadatos de la publicación de X. {primary_error} {fallback_error}"
-                    ));
+            Err(error) => last_error = Some(error),
+        }
+
+        let detail_variables = json!({
+            "focalTweetId": tweet_id.to_string(),
+            "referrer": "tweet",
+            "with_rux_injections": false,
+            "includePromotedContent": true,
+            "withCommunity": true,
+            "withQuickPromoteEligibilityTweetFields": true,
+            "withBirdwatchNotes": true,
+            "withVoice": true,
+            "withV2Timeline": true
+        });
+        match self
+            .gql_get(
+                OP_TWEET_DETAIL,
+                detail_variables,
+                features,
+                field_toggles,
+                session,
+            )
+            .await
+        {
+            Ok(value) => match parse_tweet_graphql_value(&value, Some(tweet_id)) {
+                Ok(parsed) => Ok(parsed),
+                Err(error) => {
+                    if let Some(parsed) = last_parsed {
+                        Ok(parsed)
+                    } else {
+                        Err(error)
+                    }
                 }
             },
-        };
-
-        build_tasks(parsed, tweet_id, dest_dir)
+            Err(error) => {
+                if let Some(parsed) = last_parsed {
+                    Ok(parsed)
+                } else if let Some(previous) = last_error {
+                    Err(format!("{previous} {error}"))
+                } else {
+                    Err(error)
+                }
+            }
+        }
     }
 
     /// Consulta GraphQL de X con las cookies de sesión (auth_token + ct0).
@@ -1190,7 +1308,8 @@ impl XProvider {
                         "Selecciona una carpeta de destino antes de agregar descargas.".to_string(),
                     );
                 }
-                self.resolve_status(tweet_id, Path::new(dest_dir)).await
+                self.resolve_status(tweet_id, Path::new(dest_dir), x_session)
+                    .await
             }
             XTarget::Profile { handle, media_only } => {
                 let Some(session) = x_session else {
@@ -1309,11 +1428,18 @@ fn unwrap_tweet_result(result: &Value) -> Option<&Value> {
 fn collect_tweet_results(value: &Value, out: &mut Vec<Value>) {
     match value {
         Value::Object(map) => {
-            if let Some(result) = map.get("tweet_results").and_then(|item| item.get("result")) {
-                if let Some(tweet) = unwrap_tweet_result(result) {
-                    out.push(tweet.clone());
+            for key in [
+                "tweet_results",
+                "tweet_result_by_rest_id",
+                "tweetResultByRestId",
+                "tweetResult",
+            ] {
+                if let Some(result) = map.get(key).and_then(|item| item.get("result")) {
+                    if let Some(tweet) = unwrap_tweet_result(result) {
+                        out.push(tweet.clone());
+                    }
+                    return;
                 }
-                return;
             }
             for child in map.values() {
                 collect_tweet_results(child, out);
@@ -1465,6 +1591,114 @@ fn parse_user_media_page(response: &Value) -> (Vec<ParsedMediaTweet>, Option<Str
     }
 
     (tweets, find_bottom_cursor(response))
+}
+
+/// Features GraphQL para publicaciones individuales (TweetResultByRestId / TweetDetail).
+fn tweet_gql_features() -> Value {
+    with_features(
+        base_gql_features(),
+        json!({
+            "creator_subscriptions_tweet_preview_api_enabled": true,
+            "responsive_web_grok_analyze_post_followups_enabled": false,
+            "responsive_web_grok_image_annotation_enabled": false
+        }),
+    )
+}
+
+/// Extrae una publicación individual de una respuesta GraphQL de X.
+fn parse_tweet_graphql_value(
+    response: &Value,
+    expected_tweet_id: Option<u64>,
+) -> Result<ParsedTweet, String> {
+    let mut raw_tweets = Vec::new();
+    collect_tweet_results(response, &mut raw_tweets);
+    if raw_tweets.is_empty() {
+        return Err("X no devolvió la publicación solicitada.".to_string());
+    }
+    let selected = if let Some(expected) = expected_tweet_id {
+        raw_tweets
+            .iter()
+            .find(|tweet| graphql_tweet_id(tweet) == Some(expected))
+            .or_else(|| raw_tweets.first())
+    } else {
+        raw_tweets.first()
+    }
+    .ok_or_else(|| "X no devolvió la publicación solicitada.".to_string())?;
+    let legacy = selected
+        .get("legacy")
+        .ok_or_else(|| "La publicación de X no contiene datos legibles.".to_string())?;
+    let media = extract_media_from_legacy(legacy);
+    let author_handle = selected
+        .pointer("/core/user_results/result/legacy/screen_name")
+        .or_else(|| selected.pointer("/core/user_results/result/core/screen_name"))
+        .or_else(|| selected.pointer("/legacy/user/screen_name"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let text = selected
+        .pointer("/note_tweet/note_tweet_results/result/text")
+        .and_then(Value::as_str)
+        .or_else(|| legacy.get("full_text").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_string();
+    Ok(ParsedTweet {
+        author_handle,
+        text,
+        media,
+    })
+}
+
+fn graphql_tweet_id(tweet: &Value) -> Option<u64> {
+    let legacy = tweet.get("legacy");
+    legacy
+        .and_then(|value| value.get("id_str"))
+        .and_then(Value::as_str)
+        .or_else(|| tweet.get("rest_id").and_then(Value::as_str))
+        .and_then(|id| id.parse::<u64>().ok())
+}
+
+/// Detecta errores públicos típicos de posts NSFW/restringidos por edad.
+fn looks_like_restricted_public_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("http 404")
+        || lower.contains("http 403")
+        || lower.contains("no devolvió la publicación")
+        || lower.contains("not found")
+        || lower.contains("forbidden")
+        || lower.contains("age-restricted")
+        || lower.contains("sensitive")
+}
+
+/// Construye el error público final, priorizando el mensaje accionable de sesión.
+fn x_public_status_error(primary_error: Option<&str>, fallback_error: Option<&str>) -> String {
+    let errors: Vec<&str> = [primary_error, fallback_error]
+        .into_iter()
+        .flatten()
+        .collect();
+    if errors.is_empty() {
+        return EMPTY_MEDIA_ERROR.to_string();
+    }
+    if errors
+        .iter()
+        .any(|error| looks_like_restricted_public_error(error))
+    {
+        return X_STATUS_RESTRICTED_LOGIN_ERROR.to_string();
+    }
+    format!(
+        "No se pudieron obtener los metadatos de la publicación de X. {}",
+        errors.join(" ")
+    )
+}
+
+/// Evita filtrar cookies de sesión de X en mensajes de error.
+fn redact_x_session_error(error: &str, session: &XSession) -> String {
+    let mut redacted = error.to_string();
+    for secret in [&session.auth_token, &session.ct0] {
+        if !secret.is_empty() {
+            redacted = redacted.replace(secret, "[redactado]");
+        }
+    }
+    redacted
 }
 
 #[cfg(test)]
@@ -2000,5 +2234,173 @@ mod tests {
         let rate_limited = x_http_error_message(StatusCode::TOO_MANY_REQUESTS);
         assert!(rate_limited.contains("429"));
         assert!(rate_limited.contains("limitó"));
+    }
+
+    #[test]
+    fn parses_authenticated_tweet_graphql_response_with_media() {
+        let response = json!({
+            "data": {
+                "tweet_result_by_rest_id": {
+                    "result": {
+                        "__typename": "Tweet",
+                        "rest_id": "555",
+                        "core": {
+                            "user_results": {
+                                "result": {
+                                    "legacy": { "screen_name": "artista_nsfw" }
+                                }
+                            }
+                        },
+                        "legacy": {
+                            "id_str": "555",
+                            "full_text": "texto corto",
+                            "extended_entities": {
+                                "media": [
+                                    {
+                                        "type": "photo",
+                                        "media_url_https": "https://pbs.twimg.com/media/P1?format=jpg&name=large"
+                                    },
+                                    {
+                                        "type": "video",
+                                        "media_url_https": "https://pbs.twimg.com/thumb.jpg",
+                                        "video_info": {
+                                            "variants": [
+                                                { "content_type": "video/mp4", "bit_rate": 832000, "url": "https://video.twimg.com/low.mp4" },
+                                                { "content_type": "video/mp4", "bit_rate": 2176000, "url": "https://video.twimg.com/high.mp4" }
+                                            ]
+                                        }
+                                    }
+                                ]
+                            }
+                        },
+                        "note_tweet": {
+                            "note_tweet_results": {
+                                "result": { "text": "Texto completo de la publicación" }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let parsed = parse_tweet_graphql_value(&response, Some(555)).unwrap();
+        assert_eq!(parsed.author_handle, "artista_nsfw");
+        assert_eq!(parsed.text, "Texto completo de la publicación");
+        assert_eq!(
+            parsed.media[0],
+            XMediaItem::Photo {
+                url: "https://pbs.twimg.com/media/P1?format=jpg&name=orig".to_string(),
+                format_hint: None,
+            }
+        );
+        assert_eq!(
+            parsed.media[1],
+            XMediaItem::Video {
+                url: "https://video.twimg.com/high.mp4".to_string(),
+                thumbnail_url: Some("https://pbs.twimg.com/thumb.jpg?name=small".to_string()),
+            }
+        );
+        let tasks = build_tasks(parsed, 555, Path::new("C:/Descargas")).unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0].group_id, "x-user-artista_nsfw");
+    }
+
+    #[test]
+    fn authenticated_parse_selects_focal_tweet_in_detail_and_handles_empty_media() {
+        let response = json!({
+            "data": {
+                "threaded_conversation_with_injections_v2": {
+                    "instructions": [
+                        {
+                            "entries": [
+                                {
+                                    "content": {
+                                        "itemContent": {
+                                            "tweet_results": {
+                                                "result": {
+                                                    "__typename": "Tweet",
+                                                    "rest_id": "1",
+                                                    "legacy": { "id_str": "1", "full_text": "otro" }
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                                {
+                                    "content": {
+                                        "itemContent": {
+                                            "tweet_results": {
+                                                "result": {
+                                                    "__typename": "TweetWithVisibilityResults",
+                                                    "tweet": {
+                                                        "rest_id": "777",
+                                                        "legacy": {
+                                                            "id_str": "777",
+                                                            "full_text": "focal",
+                                                            "extended_entities": {
+                                                                "media": [
+                                                                    {
+                                                                        "type": "photo",
+                                                                        "media_url_https": "https://pbs.twimg.com/media/F?format=png"
+                                                                    }
+                                                                ]
+                                                            }
+                                                        },
+                                                        "core": {
+                                                            "user_results": {
+                                                                "result": { "core": { "screen_name": "focal_user" } }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        });
+        let parsed = parse_tweet_graphql_value(&response, Some(777)).unwrap();
+        assert_eq!(parsed.author_handle, "focal_user");
+        assert_eq!(parsed.text, "focal");
+        assert_eq!(parsed.media.len(), 1);
+
+        let empty = json!({ "data": {} });
+        assert!(parse_tweet_graphql_value(&empty, Some(777)).is_err());
+    }
+
+    #[test]
+    fn detects_restricted_public_errors_and_redacts_session_secrets() {
+        assert!(looks_like_restricted_public_error(
+            "la API pública de X respondió HTTP 403."
+        ));
+        assert!(looks_like_restricted_public_error(
+            "fxtwitter respondió HTTP 404."
+        ));
+        assert!(!looks_like_restricted_public_error(
+            "No se pudo conectar con fxtwitter: time out"
+        ));
+        let actionable = x_public_status_error(
+            Some("fxtwitter respondió HTTP 404."),
+            Some("la API pública de X respondió HTTP 403."),
+        );
+        assert!(actionable.contains("Configuración > Cuentas"));
+        assert!(actionable.contains("publicación de X"));
+        let generic = x_public_status_error(Some("fxtwitter devolvió JSON inválido"), None);
+        assert!(generic.contains("No se pudieron obtener los metadatos"));
+        assert_eq!(x_public_status_error(None, None), EMPTY_MEDIA_ERROR);
+        let session = XSession {
+            auth_token: "secreto_auth_123".to_string(),
+            ct0: "secreto_ct0_456".to_string(),
+        };
+        let message = redact_x_session_error(
+            "fallo con cookie auth_token=secreto_auth_123 y ct0=secreto_ct0_456",
+            &session,
+        );
+        assert!(!message.contains("secreto_auth_123"));
+        assert!(!message.contains("secreto_ct0_456"));
+        assert!(message.contains("[redactado]"));
     }
 }

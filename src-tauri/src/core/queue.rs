@@ -4,20 +4,29 @@
 //! temporal y un rename. QueueManager protege la cola en memoria, persiste cada
 //! cambio de estado y despierta al motor de descargas con tokio::sync::Notify.
 
+use std::cmp::Reverse;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::hash::{Hash, Hasher};
-use std::io::ErrorKind;
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Mutex, Notify};
 use uuid::Uuid;
 
-use crate::core::secrets::{SecretStore, PIXIV_REFRESH_TOKEN_KEY, X_AUTH_TOKEN_KEY, X_CT0_KEY};
-use crate::models::{part_path_for, AppConfig, DownloadTask, PostProcess, TaskStatus};
+use crate::core::downloader::MultipartMeta;
+use crate::core::secrets::{
+    clear_archive_passwords, load_archive_passwords, save_archive_passwords, SecretStore,
+    PIXIV_REFRESH_TOKEN_KEY, X_AUTH_TOKEN_KEY, X_CT0_KEY,
+};
+use crate::models::{
+    part_meta_path_for, part_path_for, AppConfig, DownloadTask, PostProcess, TaskPriority,
+    TaskStatus,
+};
 
 /// Estado reactivo del motor, compartido con tokio::sync::watch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -55,19 +64,104 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Persistencia en disco de la cola (queue.json).
+/// Nombre del Write-Ahead Log append-only ubicado junto a queue.json.
+pub const QUEUE_WAL_FILE_NAME: &str = "queue.wal.jsonl";
+/// Número de entradas WAL que dispara una compactación automática.
+pub const WAL_COMPACT_THRESHOLD_OPS: usize = 500;
+/// Tiempo máximo que un WAL con actividad puede permanecer sin compactarse.
+pub const WAL_COMPACT_INTERVAL: Duration = Duration::from_secs(60);
+/// Espaciado disperso para queue_order: deja huecos para reordenar en O(k).
+pub const QUEUE_ORDER_STEP: u64 = 1024;
+
+/// Entrada incremental del WAL de la cola.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum WalEntry {
+    Upsert { task: DownloadTask },
+    UpsertMany { tasks: Vec<DownloadTask> },
+    Remove { id: String },
+    RemoveMany { ids: Vec<String> },
+    ClearCompleted,
+    ClearAll,
+}
+
+fn upsert_task(tasks: &mut Vec<DownloadTask>, task: DownloadTask) {
+    if let Some(existing) = tasks.iter_mut().find(|existing| existing.id == task.id) {
+        *existing = task;
+    } else {
+        tasks.push(task);
+    }
+}
+
+fn apply_wal_entry(tasks: &mut Vec<DownloadTask>, entry: WalEntry) {
+    match entry {
+        WalEntry::Upsert { task } => upsert_task(tasks, task),
+        WalEntry::UpsertMany { tasks: incoming } => {
+            for task in incoming {
+                upsert_task(tasks, task);
+            }
+        }
+        WalEntry::Remove { id } => tasks.retain(|task| task.id != id),
+        WalEntry::RemoveMany { ids } => {
+            let targets: HashSet<&str> = ids.iter().map(String::as_str).collect();
+            tasks.retain(|task| !targets.contains(task.id.as_str()));
+        }
+        WalEntry::ClearCompleted => {
+            tasks.retain(|task| !matches!(task.status, TaskStatus::Completed));
+        }
+        WalEntry::ClearAll => tasks.clear(),
+    }
+}
+
+/// Escribe el snapshot completo mediante queue.json.tmp + sync + rename.
+fn write_snapshot_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|error| {
+                format!(
+                    "No se pudo crear la carpeta '{}': {error}",
+                    parent.display()
+                )
+            })?;
+        }
+    }
+    let mut temp_name = path.as_os_str().to_os_string();
+    temp_name.push(".tmp");
+    let temp_path = PathBuf::from(temp_name);
+    let mut file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&temp_path)
+        .map_err(|error| format!("No se pudo escribir '{}': {error}", temp_path.display()))?;
+    file.write_all(bytes)
+        .map_err(|error| format!("No se pudo escribir '{}': {error}", temp_path.display()))?;
+    file.sync_all()
+        .map_err(|error| format!("No se pudo sincronizar '{}': {error}", temp_path.display()))?;
+    drop(file);
+    if let Err(error) = fs::rename(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(format!("No se pudo guardar '{}': {error}", path.display()));
+    }
+    Ok(())
+}
+
+/// Persistencia en disco de la cola (queue.json + queue.wal.jsonl).
 #[derive(Debug, Clone)]
 pub struct QueueStore {
     path: PathBuf,
+    wal_path: PathBuf,
 }
 
 impl QueueStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        let path = path.into();
+        let wal_path = path.with_file_name(QUEUE_WAL_FILE_NAME);
+        Self { path, wal_path }
     }
 
-    /// Carga la cola. Un archivo inexistente o vacío produce una cola vacía.
-    pub fn load(&self) -> Result<Vec<DownloadTask>, String> {
+    fn load_snapshot(&self) -> Result<Vec<DownloadTask>, String> {
         match fs::read_to_string(&self.path) {
             Ok(raw) if raw.trim().is_empty() => Ok(Vec::new()),
             Ok(raw) => serde_json::from_str(&raw).map_err(|error| {
@@ -84,11 +178,121 @@ impl QueueStore {
         }
     }
 
-    /// Guarda la cola de forma atómica.
+    /// Carga el snapshot base y reproduce el WAL línea por línea. Devuelve
+    /// también si el WAL tenía contenido (para compactarlo al inicializar).
+    pub(crate) fn load_with_wal(&self) -> Result<(Vec<DownloadTask>, bool), String> {
+        let mut tasks = self.load_snapshot()?;
+        let mut had_wal_content = false;
+        match fs::File::open(&self.wal_path) {
+            Ok(file) => {
+                for (index, line_result) in BufReader::new(file).lines().enumerate() {
+                    let line = match line_result {
+                        Ok(line) => line,
+                        Err(error) => {
+                            had_wal_content = true;
+                            eprintln!(
+                                "[MediaGlass] Advertencia: no se pudo leer la línea {} del WAL '{}': {error}",
+                                index + 1,
+                                self.wal_path.display()
+                            );
+                            continue;
+                        }
+                    };
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    had_wal_content = true;
+                    match serde_json::from_str::<WalEntry>(trimmed) {
+                        Ok(entry) => apply_wal_entry(&mut tasks, entry),
+                        Err(error) => eprintln!(
+                            "[MediaGlass] Advertencia: línea {} truncada o corrupta en '{}'; se omite: {error}",
+                            index + 1,
+                            self.wal_path.display()
+                        ),
+                    }
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "No se pudo leer '{}': {error}",
+                    self.wal_path.display()
+                ));
+            }
+        }
+        Ok((tasks, had_wal_content))
+    }
+
+    /// Carga la cola lógica: snapshot base + entradas válidas del WAL.
+    /// Un archivo inexistente o vacío produce una cola vacía.
+    #[allow(dead_code)]
+    pub fn load(&self) -> Result<Vec<DownloadTask>, String> {
+        self.load_with_wal().map(|(tasks, _)| tasks)
+    }
+
+    /// Guarda un snapshot completo atómico y elimina el WAL pendiente.
+    #[allow(dead_code)]
     pub fn save(&self, tasks: &[DownloadTask]) -> Result<(), String> {
-        let json = serde_json::to_vec_pretty(tasks)
+        self.compact_snapshot(tasks)
+    }
+
+    /// Escribe queue.json en formato compacto (tmp + sync + rename) y limpia
+    /// el WAL; el llamador debe serializar el acceso con el mutex de I/O.
+    pub(crate) fn compact_snapshot(&self, tasks: &[DownloadTask]) -> Result<(), String> {
+        let json = serde_json::to_vec(tasks)
             .map_err(|error| format!("No se pudo serializar la cola: {error}"))?;
-        write_atomic(&self.path, &json)
+        write_snapshot_atomic(&self.path, &json)?;
+        self.clear_wal()
+    }
+
+    pub(crate) fn clear_wal(&self) -> Result<(), String> {
+        match fs::remove_file(&self.wal_path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!(
+                "No se pudo limpiar '{}': {error}",
+                self.wal_path.display()
+            )),
+        }
+    }
+
+    /// Añade las entradas serializadas como JSONL en una única escritura append.
+    pub(crate) fn append_raw(&self, entries: &[WalEntry]) -> Result<usize, String> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let mut buffer = String::new();
+        for entry in entries {
+            let line = serde_json::to_string(entry)
+                .map_err(|error| format!("No se pudo serializar la entrada WAL: {error}"))?;
+            buffer.push_str(&line);
+            buffer.push('\n');
+        }
+        if let Some(parent) = self.wal_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|error| {
+                    format!(
+                        "No se pudo crear la carpeta '{}': {error}",
+                        parent.display()
+                    )
+                })?;
+            }
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.wal_path)
+            .map_err(|error| {
+                format!(
+                    "No se pudo abrir '{}' para escritura: {error}",
+                    self.wal_path.display()
+                )
+            })?;
+        file.write_all(buffer.as_bytes()).map_err(|error| {
+            format!("No se pudo escribir '{}': {error}", self.wal_path.display())
+        })?;
+        Ok(entries.len())
     }
 }
 
@@ -228,6 +432,21 @@ impl ConfigStore {
     pub fn save_settings(&self, config: &AppConfig) -> Result<(), String> {
         self.write_config_file(config)
     }
+
+    /// Devuelve la lista de contraseñas frecuentes de archivos desde el vault.
+    pub fn archive_passwords(&self) -> Result<Vec<String>, String> {
+        load_archive_passwords(self.secrets.as_ref())
+    }
+
+    /// Reemplaza la lista de contraseñas frecuentes en el vault.
+    pub fn set_archive_passwords(&self, passwords: &[String]) -> Result<usize, String> {
+        save_archive_passwords(self.secrets.as_ref(), passwords)
+    }
+
+    /// Limpia todas las contraseñas frecuentes del vault.
+    pub fn clear_archive_passwords(&self) -> Result<(), String> {
+        clear_archive_passwords(self.secrets.as_ref())
+    }
 }
 
 /// Progreso resumido de la tarea que se está descargando ahora.
@@ -254,6 +473,13 @@ pub struct GroupCompletion {
     pub completed_count: usize,
 }
 
+/// Selección de tareas para operaciones de prioridad u orden manual.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueueSelection {
+    Tasks(Vec<String>),
+    Group(String),
+}
+
 /// Resultado de una mutación de cola: snapshot completo para la respuesta del
 /// comando y solo las tareas modificadas para emitir el delta de UI.
 #[derive(Debug, Clone)]
@@ -262,10 +488,134 @@ pub struct QueueMutation {
     pub changed: Vec<DownloadTask>,
 }
 
-/// Cola en memoria respaldada por queue.json.
+/// Resultado compacto de una mutación de cola: solo las tareas modificadas.
+#[derive(Debug, Clone)]
+pub struct QueueDeltaMutation {
+    pub changed: Vec<DownloadTask>,
+}
+
+#[derive(Debug)]
+struct WalIoState {
+    wal_ops: usize,
+    /// Marca el inicio de la ventana actual de WAL o la última compactación.
+    last_compact: Instant,
+}
+
+fn upsert_entry(changed: &[DownloadTask]) -> Option<WalEntry> {
+    match changed {
+        [] => None,
+        [task] => Some(WalEntry::Upsert { task: task.clone() }),
+        tasks => Some(WalEntry::UpsertMany {
+            tasks: tasks.to_vec(),
+        }),
+    }
+}
+
+/// Resuelve una selección de cola a IDs de tareas existentes.
+fn selection_task_ids(
+    tasks: &[DownloadTask],
+    selection: QueueSelection,
+) -> Result<Vec<String>, String> {
+    match selection {
+        QueueSelection::Tasks(ids) => {
+            let mut out = Vec::new();
+            for raw in ids {
+                let id = raw.trim();
+                if id.is_empty() || out.iter().any(|existing| existing == id) {
+                    continue;
+                }
+                if tasks.iter().any(|task| task.id == id) {
+                    out.push(id.to_string());
+                }
+            }
+            Ok(out)
+        }
+        QueueSelection::Group(group_id) => {
+            let gid = group_id.trim();
+            if gid.is_empty() {
+                return Err("El identificador del lote no es válido.".to_string());
+            }
+            let mut members: Vec<(u64, usize, String)> = tasks
+                .iter()
+                .enumerate()
+                .filter(|(_, task)| task.group_id.trim() == gid)
+                .map(|(index, task)| (task.queue_order, index, task.id.clone()))
+                .collect();
+            members.sort();
+            Ok(members.into_iter().map(|(_, _, id)| id).collect())
+        }
+    }
+}
+
+/// Calcula hasta `count` valores de queue_order estrictamente entre `prev` y `next`.
+/// Devuelve `None` si no hay hueco suficiente y hace falta reindexar.
+fn assign_sparse_orders(prev: Option<u64>, next: Option<u64>, count: usize) -> Option<Vec<u64>> {
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    let count_u64 = count as u64;
+    let mut out = Vec::with_capacity(count);
+    match (prev, next) {
+        (None, Some(next_order)) => {
+            if next_order <= count_u64 {
+                return None;
+            }
+            let step = next_order / (count_u64 + 1);
+            if step == 0 {
+                return None;
+            }
+            for index in 1..=count_u64 {
+                let value = step.checked_mul(index)?;
+                if value == 0 || value >= next_order {
+                    return None;
+                }
+                out.push(value);
+            }
+        }
+        (Some(prev_order), Some(next_order)) => {
+            if next_order <= prev_order {
+                return None;
+            }
+            let gap = next_order - prev_order;
+            if gap <= count_u64 {
+                return None;
+            }
+            let step = gap / (count_u64 + 1);
+            if step == 0 {
+                return None;
+            }
+            for index in 1..=count_u64 {
+                let value = prev_order.checked_add(step.checked_mul(index)?)?;
+                if value <= prev_order || value >= next_order {
+                    return None;
+                }
+                out.push(value);
+            }
+        }
+        (Some(prev_order), None) => {
+            let mut current = prev_order;
+            for _ in 0..count {
+                current = current.checked_add(QUEUE_ORDER_STEP)?;
+                out.push(current);
+            }
+        }
+        (None, None) => {
+            let mut current = 0u64;
+            for _ in 0..count {
+                current = current.checked_add(QUEUE_ORDER_STEP)?;
+                out.push(current);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Cola en memoria respaldada por queue.json + queue.wal.jsonl.
 pub struct QueueManager {
     store: QueueStore,
     tasks: Mutex<Vec<DownloadTask>>,
+    /// Mutex dedicado de I/O para serializar append_wal y compact_snapshot.
+    io_state: Mutex<WalIoState>,
     notify: Notify,
     /// Canales de cancelación por tarea activa (para quitar lotes en caliente).
     cancel_senders: Mutex<HashMap<String, watch::Sender<bool>>>,
@@ -281,6 +631,10 @@ impl QueueManager {
         Self {
             store,
             tasks: Mutex::new(Vec::new()),
+            io_state: Mutex::new(WalIoState {
+                wal_ops: 0,
+                last_compact: Instant::now(),
+            }),
             notify: Notify::new(),
             cancel_senders: Mutex::new(HashMap::new()),
             cancelled_pending: Mutex::new(HashSet::new()),
@@ -294,13 +648,19 @@ impl QueueManager {
     /// - Las tareas no completadas sincronizan downloaded_bytes con el tamaño
     ///   real de su archivo .part para reanudar con HTTP Range.
     pub fn load(store: QueueStore) -> Result<Self, String> {
-        let mut tasks = store.load()?;
-        if normalize_loaded_tasks(&mut tasks) {
-            store.save(&tasks)?;
+        let (mut tasks, had_wal) = store.load_with_wal()?;
+        let normalized = normalize_loaded_tasks(&mut tasks);
+        if normalized || had_wal {
+            // Compacta el WAL reproducido (o la normalización) al arrancar.
+            store.compact_snapshot(&tasks)?;
         }
         Ok(Self {
             store,
             tasks: Mutex::new(tasks),
+            io_state: Mutex::new(WalIoState {
+                wal_ops: 0,
+                last_compact: Instant::now(),
+            }),
             notify: Notify::new(),
             cancel_senders: Mutex::new(HashMap::new()),
             cancelled_pending: Mutex::new(HashSet::new()),
@@ -311,6 +671,114 @@ impl QueueManager {
     /// Devuelve una copia de la cola completa.
     pub async fn snapshot(&self) -> Vec<DownloadTask> {
         self.tasks.lock().await.clone()
+    }
+
+    /// Devuelve el número total de tareas sin clonar la cola.
+    pub async fn task_count(&self) -> usize {
+        self.tasks.lock().await.len()
+    }
+
+    /// Devuelve una copia de una sola tarea por ID (sin clonar toda la cola).
+    pub async fn get_task(&self, id: &str) -> Option<DownloadTask> {
+        let target = id.trim();
+        if target.is_empty() {
+            return None;
+        }
+        self.tasks
+            .lock()
+            .await
+            .iter()
+            .find(|task| task.id == target)
+            .cloned()
+    }
+
+    fn should_compact(io: &WalIoState) -> bool {
+        io.wal_ops >= WAL_COMPACT_THRESHOLD_OPS
+            || (io.wal_ops > 0 && io.last_compact.elapsed() >= WAL_COMPACT_INTERVAL)
+    }
+
+    async fn append_wal_and_measure(&self, entries: &[WalEntry]) -> Result<bool, String> {
+        if entries.is_empty() {
+            return Ok(false);
+        }
+        let mut io = self.io_state.lock().await;
+        if io.wal_ops == 0 {
+            io.last_compact = Instant::now();
+        }
+        let count = self.store.append_raw(entries)?;
+        io.wal_ops = io.wal_ops.saturating_add(count);
+        Ok(Self::should_compact(&io))
+    }
+
+    async fn compact_snapshot_locked(&self, tasks: &[DownloadTask]) -> Result<(), String> {
+        let mut io = self.io_state.lock().await;
+        self.store.compact_snapshot(tasks)?;
+        io.wal_ops = 0;
+        io.last_compact = Instant::now();
+        Ok(())
+    }
+
+    /// Añade entradas al WAL append-only (una sola escritura) y compacta si
+    /// se alcanzó el umbral de entradas o el intervalo máximo.
+    #[allow(dead_code)]
+    pub async fn append_wal(&self, entries: &[WalEntry]) -> Result<(), String> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let should_compact = self.append_wal_and_measure(entries).await?;
+        if should_compact {
+            self.compact_snapshot().await?;
+        }
+        Ok(())
+    }
+
+    /// Variante interna usada con el lock de tareas ya tomado: el orden de
+    /// locks es siempre tasks -> io_state para evitar interbloqueos.
+    async fn append_wal_for_tasks(
+        &self,
+        entries: &[WalEntry],
+        tasks: &[DownloadTask],
+    ) -> Result<(), String> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let should_compact = self.append_wal_and_measure(entries).await?;
+        if should_compact {
+            if let Err(error) = self.compact_snapshot_locked(tasks).await {
+                // El WAL sigue siendo válido; se reintentará en la próxima operación.
+                eprintln!(
+                    "[MediaGlass] Advertencia: no se pudo compactar el WAL de la cola: {error}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn persist_wal_change(
+        &self,
+        entries: Vec<WalEntry>,
+        tasks: &mut Vec<DownloadTask>,
+        original: Vec<DownloadTask>,
+    ) -> Result<(), String> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        if let Err(error) = self.append_wal_for_tasks(&entries, tasks).await {
+            *tasks = original;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Compacta atómicamente el snapshot completo en queue.json y limpia el WAL.
+    pub async fn compact_snapshot(&self) -> Result<(), String> {
+        let tasks = self.tasks.lock().await;
+        self.compact_snapshot_locked(&tasks).await
+    }
+
+    /// Fuerza la compactación del WAL pendiente antes de cerrar la aplicación.
+    pub async fn flush(&self) -> Result<(), String> {
+        self.compact_snapshot().await
     }
 
     /// Devuelve los datos del lote si todas sus tareas están completadas.
@@ -388,6 +856,11 @@ impl QueueManager {
 
         let mut tasks = self.tasks.lock().await;
         let start = tasks.len();
+        let mut next_order = tasks
+            .iter()
+            .map(|existing| existing.queue_order)
+            .max()
+            .unwrap_or(0);
         for task in new_tasks.iter() {
             if !task.group_id.trim().is_empty() {
                 self.notified_groups
@@ -404,31 +877,58 @@ impl QueueManager {
                 task.id = Uuid::new_v4().to_string();
             }
             backfill_group_fields(&mut task);
+            if task.queue_order == 0 {
+                next_order = next_order.saturating_add(QUEUE_ORDER_STEP);
+                task.queue_order = next_order;
+            } else if task.queue_order > next_order {
+                next_order = task.queue_order;
+            }
             tasks.push(task);
         }
 
-        if let Err(error) = self.store.save(&tasks) {
+        let added = tasks[start..].to_vec();
+        let entries = vec![WalEntry::UpsertMany {
+            tasks: added.clone(),
+        }];
+        if let Err(error) = self.append_wal_for_tasks(&entries, &tasks).await {
             tasks.truncate(start);
             return Err(error);
         }
-
-        let added = tasks[start..].to_vec();
         drop(tasks);
         self.notify.notify_one();
         Ok(added)
     }
 
-    /// Toma la primera tarea en cola o pausada y la marca como Downloading.
+    /// Toma la siguiente tarea `Queued` ordenada por prioridad descendente y
+    /// `queue_order` ascendente, y la marca como Downloading.
     ///
-    /// No persiste el estado Downloading: si la app se cierra abruptamente,
-    /// queue.json conserva Queued/Paused y la tarea se recupera al reiniciar.
+    /// El claim se registra en el WAL para conservar el estado lógico; si la
+    /// app se cierra abruptamente, la carga normaliza Downloading a Queued.
     pub async fn claim_next(&self) -> Option<DownloadTask> {
         let mut tasks = self.tasks.lock().await;
-        let task = tasks.iter_mut().find(|task| task.status.is_pending())?;
+        let position = tasks
+            .iter()
+            .enumerate()
+            .filter(|(_, task)| matches!(task.status, TaskStatus::Queued))
+            .min_by_key(|(index, task)| (Reverse(task.priority), task.queue_order, *index))
+            .map(|(index, _)| index)?;
+        let task = &mut tasks[position];
         task.status = TaskStatus::Downloading;
         task.error = None;
         task.attempts = 0;
-        Some(task.clone())
+        let updated = task.clone();
+        if let Err(error) = self
+            .append_wal_for_tasks(
+                &[WalEntry::Upsert {
+                    task: updated.clone(),
+                }],
+                &tasks,
+            )
+            .await
+        {
+            eprintln!("[MediaGlass] Advertencia: no se pudo persistir el claim en el WAL: {error}");
+        }
+        Some(updated)
     }
 
     /// Actualiza el progreso en memoria (sin escribir en disco en cada chunk).
@@ -459,7 +959,14 @@ impl QueueManager {
         task.status = TaskStatus::Paused;
         task.error = None;
         let updated = task.clone();
-        persist_change(&self.store, &mut tasks, original)?;
+        self.persist_wal_change(
+            vec![WalEntry::Upsert {
+                task: updated.clone(),
+            }],
+            &mut tasks,
+            original,
+        )
+        .await?;
         Ok(Some(updated))
     }
 
@@ -480,7 +987,14 @@ impl QueueManager {
         task.attempts = attempts;
         task.error = Some(reason);
         let updated = task.clone();
-        persist_change(&self.store, &mut tasks, original)?;
+        self.persist_wal_change(
+            vec![WalEntry::Upsert {
+                task: updated.clone(),
+            }],
+            &mut tasks,
+            original,
+        )
+        .await?;
         Ok(Some(updated))
     }
 
@@ -502,7 +1016,14 @@ impl QueueManager {
         task.error = None;
         task.attempts = 0;
         let updated = task.clone();
-        persist_change(&self.store, &mut tasks, original)?;
+        self.persist_wal_change(
+            vec![WalEntry::Upsert {
+                task: updated.clone(),
+            }],
+            &mut tasks,
+            original,
+        )
+        .await?;
         Ok(Some(updated))
     }
 
@@ -522,7 +1043,14 @@ impl QueueManager {
         task.status = TaskStatus::Failed(reason.clone());
         task.error = Some(reason);
         let updated = task.clone();
-        persist_change(&self.store, &mut tasks, original)?;
+        self.persist_wal_change(
+            vec![WalEntry::Upsert {
+                task: updated.clone(),
+            }],
+            &mut tasks,
+            original,
+        )
+        .await?;
         Ok(Some(updated))
     }
 
@@ -539,7 +1067,10 @@ impl QueueManager {
             }
         }
         if !changed.is_empty() {
-            persist_change(&self.store, &mut tasks, original)?;
+            if let Some(entry) = upsert_entry(&changed) {
+                self.persist_wal_change(vec![entry], &mut tasks, original)
+                    .await?;
+            }
         }
         Ok(QueueMutation {
             tasks: tasks.clone(),
@@ -558,17 +1089,17 @@ impl QueueManager {
                 changed.push(task.clone());
             }
         }
-        let result = if !changed.is_empty() {
-            persist_change(&self.store, &mut tasks, original)
-        } else {
-            Ok(())
-        };
+        if !changed.is_empty() {
+            if let Some(entry) = upsert_entry(&changed) {
+                self.persist_wal_change(vec![entry], &mut tasks, original)
+                    .await?;
+            }
+        }
         let snapshot = tasks.clone();
         drop(tasks);
-        if !changed.is_empty() && result.is_ok() {
+        if !changed.is_empty() {
             self.notify.notify_one();
         }
-        result?;
         Ok(QueueMutation {
             tasks: snapshot,
             changed,
@@ -609,7 +1140,10 @@ impl QueueManager {
             }
         }
         if !changed.is_empty() {
-            persist_change(&self.store, &mut tasks, original)?;
+            if let Some(entry) = upsert_entry(&changed) {
+                self.persist_wal_change(vec![entry], &mut tasks, original)
+                    .await?;
+            }
         }
         let snapshot = tasks.clone();
         drop(tasks);
@@ -660,14 +1194,15 @@ impl QueueManager {
                 _ => {}
             }
         }
-        let result = if !changed.is_empty() {
-            persist_change(&self.store, &mut tasks, original)
-        } else {
-            Ok(())
-        };
+        if !changed.is_empty() {
+            if let Some(entry) = upsert_entry(&changed) {
+                self.persist_wal_change(vec![entry], &mut tasks, original)
+                    .await?;
+            }
+        }
         let snapshot = tasks.clone();
         drop(tasks);
-        if !changed.is_empty() && result.is_ok() {
+        if !changed.is_empty() {
             // Una tarea reanudada no debe heredar una cancelación pendiente.
             let mut pending = self.cancelled_pending.lock().await;
             for id in &resumed_ids {
@@ -676,7 +1211,6 @@ impl QueueManager {
             drop(pending);
             self.notify.notify_one();
         }
-        result?;
         Ok(QueueMutation {
             tasks: snapshot,
             changed,
@@ -720,7 +1254,10 @@ impl QueueManager {
             }
         }
         if !changed.is_empty() {
-            persist_change(&self.store, &mut tasks, original)?;
+            if let Some(entry) = upsert_entry(&changed) {
+                self.persist_wal_change(vec![entry], &mut tasks, original)
+                    .await?;
+            }
         }
         let snapshot = tasks.clone();
         drop(tasks);
@@ -750,7 +1287,10 @@ impl QueueManager {
             }
         }
         if !changed.is_empty() {
-            persist_change(&self.store, &mut tasks, original)?;
+            if let Some(entry) = upsert_entry(&changed) {
+                self.persist_wal_change(vec![entry], &mut tasks, original)
+                    .await?;
+            }
         }
         let snapshot = tasks.clone();
         drop(tasks);
@@ -776,21 +1316,544 @@ impl QueueManager {
                 changed.push(task.clone());
             }
         }
-        let result = if !changed.is_empty() {
-            persist_change(&self.store, &mut tasks, original)
-        } else {
-            Ok(())
-        };
+        if !changed.is_empty() {
+            if let Some(entry) = upsert_entry(&changed) {
+                self.persist_wal_change(vec![entry], &mut tasks, original)
+                    .await?;
+            }
+        }
         let snapshot = tasks.clone();
         drop(tasks);
-        if !changed.is_empty() && result.is_ok() {
+        if !changed.is_empty() {
             self.notify.notify_one();
         }
-        result?;
         Ok(QueueMutation {
             tasks: snapshot,
             changed,
         })
+    }
+    /// Pausa solo las tareas activas o en cola de un lote, sin tocar otros lotes.
+    pub async fn pause_batch(&self, group_id: &str) -> Result<QueueDeltaMutation, String> {
+        let gid = group_id.trim();
+        if gid.is_empty() {
+            return Err("El identificador del lote no es válido.".to_string());
+        }
+        let mut tasks = self.tasks.lock().await;
+        let mut active_ids = Vec::new();
+        let mut changed = Vec::new();
+        let mut rollback: Vec<(usize, TaskStatus, Option<String>)> = Vec::new();
+        for (index, task) in tasks.iter_mut().enumerate() {
+            if task.group_id.trim() != gid {
+                continue;
+            }
+            match &task.status {
+                TaskStatus::Queued | TaskStatus::Downloading => {
+                    if matches!(task.status, TaskStatus::Downloading) {
+                        active_ids.push(task.id.clone());
+                    }
+                    rollback.push((index, task.status.clone(), task.error.clone()));
+                    task.status = TaskStatus::Paused;
+                    task.error = None;
+                    changed.push(task.clone());
+                }
+                _ => {}
+            }
+        }
+        if !changed.is_empty() {
+            if let Some(entry) = upsert_entry(&changed) {
+                if let Err(error) = self.append_wal_for_tasks(&[entry], &tasks).await {
+                    for (index, status, error_message) in rollback.into_iter().rev() {
+                        if let Some(task) = tasks.get_mut(index) {
+                            task.status = status;
+                            task.error = error_message;
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        drop(tasks);
+        for id in active_ids {
+            self.signal_cancellation(&id).await;
+        }
+        Ok(QueueDeltaMutation { changed })
+    }
+
+    /// Reanuda las tareas pausadas o fallidas de un lote y despierta al motor.
+    pub async fn resume_batch(&self, group_id: &str) -> Result<QueueDeltaMutation, String> {
+        let gid = group_id.trim();
+        if gid.is_empty() {
+            return Err("El identificador del lote no es válido.".to_string());
+        }
+        let mut tasks = self.tasks.lock().await;
+        let mut changed = Vec::new();
+        let mut resumed_ids = Vec::new();
+        let mut rollback: Vec<(usize, TaskStatus, Option<String>, u32)> = Vec::new();
+        for (index, task) in tasks.iter_mut().enumerate() {
+            if task.group_id.trim() != gid {
+                continue;
+            }
+            match &task.status {
+                TaskStatus::Paused => {
+                    rollback.push((
+                        index,
+                        task.status.clone(),
+                        task.error.clone(),
+                        task.attempts,
+                    ));
+                    task.status = TaskStatus::Queued;
+                    task.error = None;
+                    resumed_ids.push(task.id.clone());
+                    changed.push(task.clone());
+                }
+                TaskStatus::Failed(_) => {
+                    rollback.push((
+                        index,
+                        task.status.clone(),
+                        task.error.clone(),
+                        task.attempts,
+                    ));
+                    task.status = TaskStatus::Queued;
+                    task.error = None;
+                    task.attempts = 0;
+                    resumed_ids.push(task.id.clone());
+                    changed.push(task.clone());
+                }
+                _ => {}
+            }
+        }
+        if !changed.is_empty() {
+            if let Some(entry) = upsert_entry(&changed) {
+                if let Err(error) = self.append_wal_for_tasks(&[entry], &tasks).await {
+                    for (index, status, error_message, attempts) in rollback.into_iter().rev() {
+                        if let Some(task) = tasks.get_mut(index) {
+                            task.status = status;
+                            task.error = error_message;
+                            task.attempts = attempts;
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        drop(tasks);
+        if !changed.is_empty() {
+            let mut pending = self.cancelled_pending.lock().await;
+            for id in &resumed_ids {
+                pending.remove(id);
+            }
+            drop(pending);
+            self.notify.notify_one();
+        }
+        Ok(QueueDeltaMutation { changed })
+    }
+
+    /// Cancela las tareas no completadas de un lote y señala cancelación
+    /// cooperativa solo a las que estén descargándose en ese lote.
+    pub async fn cancel_batch(&self, group_id: &str) -> Result<QueueDeltaMutation, String> {
+        let gid = group_id.trim();
+        if gid.is_empty() {
+            return Err("El identificador del lote no es válido.".to_string());
+        }
+        let mut tasks = self.tasks.lock().await;
+        let mut active_ids = Vec::new();
+        let mut changed = Vec::new();
+        let mut rollback: Vec<(usize, TaskStatus, Option<String>)> = Vec::new();
+        for (index, task) in tasks.iter_mut().enumerate() {
+            if task.group_id.trim() != gid {
+                continue;
+            }
+            match &task.status {
+                TaskStatus::Queued | TaskStatus::Downloading | TaskStatus::Paused => {
+                    if matches!(task.status, TaskStatus::Downloading) {
+                        active_ids.push(task.id.clone());
+                    }
+                    rollback.push((index, task.status.clone(), task.error.clone()));
+                    task.status = TaskStatus::Paused;
+                    task.error = None;
+                    changed.push(task.clone());
+                }
+                _ => {}
+            }
+        }
+        if !changed.is_empty() {
+            if let Some(entry) = upsert_entry(&changed) {
+                if let Err(error) = self.append_wal_for_tasks(&[entry], &tasks).await {
+                    for (index, status, error_message) in rollback.into_iter().rev() {
+                        if let Some(task) = tasks.get_mut(index) {
+                            task.status = status;
+                            task.error = error_message;
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        drop(tasks);
+        for id in active_ids {
+            self.signal_cancellation(&id).await;
+        }
+        Ok(QueueDeltaMutation { changed })
+    }
+
+    /// Cambia la prioridad de una tarea individual o de todo un lote.
+    pub async fn set_priority(
+        &self,
+        selection: QueueSelection,
+        priority: TaskPriority,
+    ) -> Result<QueueDeltaMutation, String> {
+        let mut tasks = self.tasks.lock().await;
+        let targets: HashSet<String> = match selection {
+            QueueSelection::Tasks(ids) => ids
+                .into_iter()
+                .map(|id| id.trim().to_string())
+                .filter(|id| !id.is_empty())
+                .collect(),
+            QueueSelection::Group(group_id) => {
+                let gid = group_id.trim();
+                if gid.is_empty() {
+                    return Err("El identificador del lote no es válido.".to_string());
+                }
+                tasks
+                    .iter()
+                    .filter(|task| task.group_id.trim() == gid)
+                    .map(|task| task.id.clone())
+                    .collect()
+            }
+        };
+        if targets.is_empty() {
+            return Ok(QueueDeltaMutation {
+                changed: Vec::new(),
+            });
+        }
+        let mut changed = Vec::new();
+        let mut rollback: Vec<(usize, TaskPriority)> = Vec::new();
+        for (index, task) in tasks.iter_mut().enumerate() {
+            if targets.contains(&task.id) && task.priority != priority {
+                rollback.push((index, task.priority));
+                task.priority = priority;
+                changed.push(task.clone());
+            }
+        }
+        if !changed.is_empty() {
+            if let Some(entry) = upsert_entry(&changed) {
+                if let Err(error) = self.append_wal_for_tasks(&[entry], &tasks).await {
+                    for (index, previous_priority) in rollback.into_iter().rev() {
+                        if let Some(task) = tasks.get_mut(index) {
+                            task.priority = previous_priority;
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        drop(tasks);
+        if !changed.is_empty() {
+            self.notify.notify_one();
+        }
+        Ok(QueueDeltaMutation { changed })
+    }
+
+    /// Mueve al inicio de la cola las tareas indicadas o todo un lote,
+    /// usando queue_order disperso cuando hay hueco antes del primero.
+    pub async fn move_to_top(
+        &self,
+        selection: QueueSelection,
+    ) -> Result<QueueDeltaMutation, String> {
+        let mut tasks = self.tasks.lock().await;
+        let target_ids = selection_task_ids(&tasks, selection)?;
+        if target_ids.is_empty() {
+            return Ok(QueueDeltaMutation {
+                changed: Vec::new(),
+            });
+        }
+        let target_set: HashSet<&str> = target_ids.iter().map(String::as_str).collect();
+        let mut remaining: Vec<(u64, usize, String)> = tasks
+            .iter()
+            .enumerate()
+            .filter(|(_, task)| !target_set.contains(task.id.as_str()))
+            .map(|(index, task)| (task.queue_order, index, task.id.clone()))
+            .collect();
+        remaining.sort();
+        let next_order = remaining.first().map(|(order, _, _)| *order);
+        let index_by_id: HashMap<String, usize> = tasks
+            .iter()
+            .enumerate()
+            .map(|(index, task)| (task.id.clone(), index))
+            .collect();
+        let mut changed = Vec::new();
+        let mut rollback: Vec<(usize, u64)> = Vec::new();
+        if let Some(orders) = assign_sparse_orders(None, next_order, target_ids.len()) {
+            for (id, desired) in target_ids.iter().zip(orders) {
+                let Some(&index) = index_by_id.get(id) else {
+                    continue;
+                };
+                if tasks[index].queue_order != desired {
+                    rollback.push((index, tasks[index].queue_order));
+                    tasks[index].queue_order = desired;
+                    changed.push(tasks[index].clone());
+                }
+            }
+        } else {
+            let mut ordered_ids = target_ids;
+            ordered_ids.extend(remaining.into_iter().map(|(_, _, id)| id));
+            for (position, id) in ordered_ids.iter().enumerate() {
+                let Some(&index) = index_by_id.get(id) else {
+                    continue;
+                };
+                let desired = (position as u64 + 1).saturating_mul(QUEUE_ORDER_STEP);
+                if tasks[index].queue_order != desired {
+                    rollback.push((index, tasks[index].queue_order));
+                    tasks[index].queue_order = desired;
+                    changed.push(tasks[index].clone());
+                }
+            }
+        }
+        if !changed.is_empty() {
+            if let Some(entry) = upsert_entry(&changed) {
+                if let Err(error) = self.append_wal_for_tasks(&[entry], &tasks).await {
+                    for (index, previous_order) in rollback.into_iter().rev() {
+                        if let Some(task) = tasks.get_mut(index) {
+                            task.queue_order = previous_order;
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        drop(tasks);
+        if !changed.is_empty() {
+            self.notify.notify_one();
+        }
+        Ok(QueueDeltaMutation { changed })
+    }
+
+    /// Mueve un lote o tarea justo antes/después de otro lote o tarea.
+    /// Con orden disperso solo cambia queue_order de las tareas movidas; si no
+    /// hay hueco suficiente reindexa la cola con paso QUEUE_ORDER_STEP.
+    pub async fn move_relative(
+        &self,
+        source: QueueSelection,
+        target: QueueSelection,
+        after: bool,
+    ) -> Result<QueueDeltaMutation, String> {
+        let mut tasks = self.tasks.lock().await;
+        let mut source_ids = selection_task_ids(&tasks, source)?;
+        let target_ids = selection_task_ids(&tasks, target)?;
+        if source_ids.is_empty() || target_ids.is_empty() {
+            return Ok(QueueDeltaMutation {
+                changed: Vec::new(),
+            });
+        }
+        let source_set: HashSet<String> = source_ids.iter().cloned().collect();
+        if target_ids.iter().any(|id| source_set.contains(id)) {
+            return Ok(QueueDeltaMutation {
+                changed: Vec::new(),
+            });
+        }
+        let order_by_id: HashMap<String, (u64, usize)> = tasks
+            .iter()
+            .enumerate()
+            .map(|(index, task)| (task.id.clone(), (task.queue_order, index)))
+            .collect();
+        source_ids.sort_by_key(|id| {
+            order_by_id
+                .get(id)
+                .copied()
+                .unwrap_or((u64::MAX, usize::MAX))
+        });
+        let target_set: HashSet<String> = target_ids.iter().cloned().collect();
+        let mut remaining: Vec<(u64, usize, String)> = tasks
+            .iter()
+            .enumerate()
+            .filter(|(_, task)| !source_set.contains(&task.id))
+            .map(|(index, task)| (task.queue_order, index, task.id.clone()))
+            .collect();
+        remaining.sort();
+        let insertion_index = if after {
+            remaining
+                .iter()
+                .rposition(|(_, _, id)| target_set.contains(id))
+                .map(|index| index + 1)
+        } else {
+            remaining
+                .iter()
+                .position(|(_, _, id)| target_set.contains(id))
+        };
+        let Some(insert_index) = insertion_index else {
+            return Ok(QueueDeltaMutation {
+                changed: Vec::new(),
+            });
+        };
+        let prev = if insert_index == 0 {
+            None
+        } else {
+            remaining.get(insert_index - 1).map(|(order, _, _)| *order)
+        };
+        let next = remaining.get(insert_index).map(|(order, _, _)| *order);
+        let index_by_id: HashMap<String, usize> = tasks
+            .iter()
+            .enumerate()
+            .map(|(index, task)| (task.id.clone(), index))
+            .collect();
+        let mut changed = Vec::new();
+        let mut rollback: Vec<(usize, u64)> = Vec::new();
+        if let Some(orders) = assign_sparse_orders(prev, next, source_ids.len()) {
+            for (id, desired) in source_ids.iter().zip(orders) {
+                let Some(&index) = index_by_id.get(id) else {
+                    continue;
+                };
+                if tasks[index].queue_order != desired {
+                    rollback.push((index, tasks[index].queue_order));
+                    tasks[index].queue_order = desired;
+                    changed.push(tasks[index].clone());
+                }
+            }
+        } else {
+            let mut desired_ids: Vec<String> = Vec::with_capacity(tasks.len());
+            for (position, (_, _, id)) in remaining.iter().enumerate() {
+                if position == insert_index {
+                    desired_ids.extend(source_ids.iter().cloned());
+                }
+                desired_ids.push(id.clone());
+            }
+            if insert_index >= remaining.len() {
+                desired_ids.extend(source_ids.iter().cloned());
+            }
+            for (position, id) in desired_ids.iter().enumerate() {
+                let Some(&index) = index_by_id.get(id) else {
+                    continue;
+                };
+                let desired = (position as u64 + 1).saturating_mul(QUEUE_ORDER_STEP);
+                if tasks[index].queue_order != desired {
+                    rollback.push((index, tasks[index].queue_order));
+                    tasks[index].queue_order = desired;
+                    changed.push(tasks[index].clone());
+                }
+            }
+        }
+        if !changed.is_empty() {
+            if let Some(entry) = upsert_entry(&changed) {
+                if let Err(error) = self.append_wal_for_tasks(&[entry], &tasks).await {
+                    for (index, previous_order) in rollback.into_iter().rev() {
+                        if let Some(task) = tasks.get_mut(index) {
+                            task.queue_order = previous_order;
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        drop(tasks);
+        if !changed.is_empty() {
+            self.notify.notify_one();
+        }
+        Ok(QueueDeltaMutation { changed })
+    }
+
+    /// Reordena tareas o lotes según claves ordenadas ("task:<id>",
+    /// "group:<group_id>" o identificadores directos). Solo persiste las
+    /// tareas cuyo queue_order cambió.
+    pub async fn reorder_queue(
+        &self,
+        ordered_keys: &[String],
+    ) -> Result<QueueDeltaMutation, String> {
+        if ordered_keys.is_empty() {
+            return Err("El nuevo orden de la cola está vacío.".to_string());
+        }
+        let mut tasks = self.tasks.lock().await;
+        let index_by_id: HashMap<String, usize> = tasks
+            .iter()
+            .enumerate()
+            .map(|(index, task)| (task.id.clone(), index))
+            .collect();
+        let mut groups: HashMap<String, Vec<(u64, usize, String)>> = HashMap::new();
+        for (index, task) in tasks.iter().enumerate() {
+            let gid = task.group_id.trim();
+            if !gid.is_empty() {
+                groups.entry(gid.to_string()).or_default().push((
+                    task.queue_order,
+                    index,
+                    task.id.clone(),
+                ));
+            }
+        }
+        for members in groups.values_mut() {
+            members.sort();
+        }
+        let mut planned: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for raw_key in ordered_keys {
+            let key = raw_key.trim();
+            if key.is_empty() {
+                continue;
+            }
+            if let Some(id) = key.strip_prefix("task:") {
+                let id = id.trim();
+                if index_by_id.contains_key(id) {
+                    push_unique_id(&mut planned, &mut seen, id);
+                }
+                continue;
+            }
+            if let Some(gid) = key.strip_prefix("group:") {
+                if let Some(members) = groups.get(gid.trim()) {
+                    for (_, _, id) in members {
+                        push_unique_id(&mut planned, &mut seen, id);
+                    }
+                }
+                continue;
+            }
+            if let Some(members) = groups.get(key) {
+                for (_, _, id) in members {
+                    push_unique_id(&mut planned, &mut seen, id);
+                }
+            } else if index_by_id.contains_key(key) {
+                push_unique_id(&mut planned, &mut seen, key);
+            }
+        }
+        if planned.is_empty() {
+            return Err("No hay tareas válidas en el nuevo orden.".to_string());
+        }
+        let mut remaining: Vec<(u64, usize, String)> = tasks
+            .iter()
+            .enumerate()
+            .filter(|(_, task)| !seen.contains(&task.id))
+            .map(|(index, task)| (task.queue_order, index, task.id.clone()))
+            .collect();
+        remaining.sort();
+        for (_, _, id) in remaining {
+            push_unique_id(&mut planned, &mut seen, &id);
+        }
+        let mut changed = Vec::new();
+        let mut rollback: Vec<(usize, u64)> = Vec::new();
+        for (position, id) in planned.iter().enumerate() {
+            let Some(index) = index_by_id.get(id).copied() else {
+                continue;
+            };
+            let desired = position as u64 + 1;
+            if tasks[index].queue_order != desired {
+                rollback.push((index, tasks[index].queue_order));
+                tasks[index].queue_order = desired;
+                changed.push(tasks[index].clone());
+            }
+        }
+        if !changed.is_empty() {
+            if let Some(entry) = upsert_entry(&changed) {
+                if let Err(error) = self.append_wal_for_tasks(&[entry], &tasks).await {
+                    for (index, previous_order) in rollback.into_iter().rev() {
+                        if let Some(task) = tasks.get_mut(index) {
+                            task.queue_order = previous_order;
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        drop(tasks);
+        if !changed.is_empty() {
+            self.notify.notify_one();
+        }
+        Ok(QueueDeltaMutation { changed })
     }
 
     /// Elimina de la cola las tareas completadas.
@@ -800,7 +1863,13 @@ impl QueueManager {
         let original = tasks.clone();
         tasks.retain(|task| !matches!(task.status, TaskStatus::Completed));
         if tasks.len() != before {
-            persist_change(&self.store, &mut tasks, original)?;
+            if let Err(error) = self
+                .append_wal_for_tasks(&[WalEntry::ClearCompleted], &tasks)
+                .await
+            {
+                *tasks = original;
+                return Err(error);
+            }
         }
         Ok(tasks.clone())
     }
@@ -829,9 +1898,11 @@ impl QueueManager {
         let before = tasks.len();
         let mut active_ids = Vec::new();
         let mut disk_tasks = Vec::new();
+        let mut removed_ids = Vec::new();
 
         tasks.retain(|task| {
             if targets.contains(task.id.as_str()) {
+                removed_ids.push(task.id.clone());
                 if matches!(task.status, TaskStatus::Downloading) {
                     active_ids.push(task.id.clone());
                 }
@@ -849,7 +1920,17 @@ impl QueueManager {
             return Ok(0);
         }
 
-        persist_change(&self.store, &mut tasks, original)?;
+        let entry = if removed_ids.len() == 1 {
+            WalEntry::Remove {
+                id: removed_ids[0].clone(),
+            }
+        } else {
+            WalEntry::RemoveMany { ids: removed_ids }
+        };
+        if let Err(error) = self.append_wal_for_tasks(&[entry], &tasks).await {
+            *tasks = original;
+            return Err(error);
+        }
         drop(tasks);
 
         for id in active_ids {
@@ -875,9 +1956,11 @@ impl QueueManager {
         let before = tasks.len();
         let mut active_ids = Vec::new();
         let mut disk_tasks = Vec::new();
+        let mut removed_ids = Vec::new();
 
         tasks.retain(|task| {
             if task.group_id == group_id {
+                removed_ids.push(task.id.clone());
                 if matches!(task.status, TaskStatus::Downloading) {
                     active_ids.push(task.id.clone());
                 }
@@ -895,7 +1978,17 @@ impl QueueManager {
             return Ok(0);
         }
 
-        persist_change(&self.store, &mut tasks, original)?;
+        let entry = if removed_ids.len() == 1 {
+            WalEntry::Remove {
+                id: removed_ids[0].clone(),
+            }
+        } else {
+            WalEntry::RemoveMany { ids: removed_ids }
+        };
+        if let Err(error) = self.append_wal_for_tasks(&[entry], &tasks).await {
+            *tasks = original;
+            return Err(error);
+        }
         drop(tasks);
 
         for id in active_ids {
@@ -952,6 +2045,11 @@ fn remove_downloaded_files(tasks: &[DownloadTask]) {
         if !dest_path.is_empty() {
             let dest = Path::new(dest_path);
             let _ = remove_regular_file_if_exists(&part_path_for(dest));
+            let meta_path = part_meta_path_for(dest);
+            let _ = remove_regular_file_if_exists(&meta_path);
+            let mut meta_tmp = meta_path.as_os_str().to_os_string();
+            meta_tmp.push(".tmp");
+            let _ = remove_regular_file_if_exists(Path::new(&meta_tmp));
             let _ = remove_regular_file_if_exists(dest);
         }
         if let Some(PostProcess::UgoiraToGif {
@@ -966,18 +2064,10 @@ fn remove_downloaded_files(tasks: &[DownloadTask]) {
     }
 }
 
-/// Guarda los cambios; si falla la escritura, restaura la memoria para que
-/// coincida con lo que sigue en disco.
-fn persist_change(
-    store: &QueueStore,
-    tasks: &mut Vec<DownloadTask>,
-    original: Vec<DownloadTask>,
-) -> Result<(), String> {
-    if let Err(error) = store.save(tasks) {
-        *tasks = original;
-        return Err(error);
+fn push_unique_id(list: &mut Vec<String>, seen: &mut HashSet<String>, id: &str) {
+    if !id.is_empty() && seen.insert(id.to_string()) {
+        list.push(id.to_string());
     }
-    Ok(())
 }
 
 /// Normaliza la cola cargada desde disco. Devuelve true si hubo cambios.
@@ -985,8 +2075,20 @@ fn normalize_loaded_tasks(tasks: &mut [DownloadTask]) -> bool {
     let mut changed = false;
 
     for task in tasks.iter_mut() {
+        let multipart_progress = if matches!(task.status, TaskStatus::Completed) {
+            None
+        } else {
+            let meta_path = part_meta_path_for(Path::new(&task.dest_path));
+            fs::read_to_string(&meta_path)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<MultipartMeta>(&raw).ok())
+                .filter(MultipartMeta::is_valid)
+                .map(|meta| meta.downloaded_bytes_sum())
+        };
         let part_len = if matches!(task.status, TaskStatus::Completed) {
             None
+        } else if let Some(progress) = multipart_progress {
+            Some(progress)
         } else {
             Some(
                 fs::metadata(part_path_for(Path::new(&task.dest_path)))
@@ -1012,6 +2114,20 @@ fn normalize_loaded_tasks(tasks: &mut [DownloadTask]) -> bool {
         }
 
         if backfill_group_fields(task) {
+            changed = true;
+        }
+    }
+
+    let mut next_order = tasks
+        .iter()
+        .filter(|task| task.queue_order > 0)
+        .map(|task| task.queue_order)
+        .max()
+        .unwrap_or(0);
+    for task in tasks.iter_mut() {
+        if task.queue_order == 0 {
+            next_order = next_order.saturating_add(QUEUE_ORDER_STEP);
+            task.queue_order = next_order;
             changed = true;
         }
     }
@@ -1150,6 +2266,8 @@ mod tests {
             youtube_quality: None,
 
             youtube_cookies_browser: None,
+            priority: crate::models::TaskPriority::Normal,
+            queue_order: 0,
         }
     }
 
@@ -1497,8 +2615,7 @@ mod tests {
             .unwrap();
         assert_eq!(added.len(), 2);
 
-        let raw: Vec<DownloadTask> =
-            serde_json::from_str(&fs::read_to_string(&queue_path).unwrap()).unwrap();
+        let raw = QueueStore::new(&queue_path).load().unwrap();
         assert_eq!(raw, manager.snapshot().await);
 
         let reloaded = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
@@ -1520,7 +2637,8 @@ mod tests {
         assert_eq!(snapshot[0].downloaded_bytes, 4);
         assert_eq!(snapshot[0].total_bytes, Some(10));
 
-        // Reanudar: claim_next también retoma Paused cuando el motor está Running.
+        // Reanudar: una tarea Paused no se reclama hasta devolverla a Queued.
+        reloaded.resume_paused().await.unwrap();
         let resumed = reloaded.claim_next().await.unwrap();
         assert_eq!(resumed.id, "t1");
         assert_eq!(resumed.status, TaskStatus::Downloading);
@@ -1529,8 +2647,7 @@ mod tests {
         assert_eq!(completed.status, TaskStatus::Completed);
         assert_eq!(completed.downloaded_bytes, 10);
 
-        let raw: Vec<DownloadTask> =
-            serde_json::from_str(&fs::read_to_string(&queue_path).unwrap()).unwrap();
+        let raw = QueueStore::new(&queue_path).load().unwrap();
         assert_eq!(raw[0].status, TaskStatus::Completed);
 
         // Fallo de t2 tras un corte, con .part parcial.
@@ -1582,8 +2699,7 @@ mod tests {
         assert_eq!(resumed_all.tasks[0].status, TaskStatus::Queued);
         assert_eq!(resumed_all.changed.len(), 1);
 
-        let raw: Vec<DownloadTask> =
-            serde_json::from_str(&fs::read_to_string(&queue_path).unwrap()).unwrap();
+        let raw = QueueStore::new(&queue_path).load().unwrap();
         assert_eq!(raw.len(), 1);
         assert_eq!(raw[0].id, "t2");
         assert_eq!(raw[0].status, TaskStatus::Queued);
@@ -2002,5 +3118,704 @@ mod tests {
             .all(|task| matches!(task.status, TaskStatus::Paused)));
         assert_eq!(stopped.changed.len(), 1);
         assert_eq!(stopped.changed[0].id, "c");
+    }
+
+    #[tokio::test]
+    async fn test_queue_wal_appends_without_rewriting_snapshot() {
+        let dir = TempDir::new();
+        let queue_path = dir.join("queue.json");
+        let wal_path = dir.join("queue.wal.jsonl");
+        let store = QueueStore::new(&queue_path);
+        let mut base = make_task("base", dir.join("base.jpg"));
+        base.queue_order = 1;
+        store.save(&[base]).unwrap();
+        let snapshot_before = fs::read(&queue_path).unwrap();
+
+        let manager = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+        let added = manager
+            .add_tasks(vec![make_task("t1", dir.join("t1.jpg"))])
+            .await
+            .unwrap();
+        assert_eq!(added.len(), 1);
+        assert_eq!(fs::read(&queue_path).unwrap(), snapshot_before);
+        assert!(wal_path.is_file());
+
+        let completed = manager.mark_completed("t1", 123).await.unwrap().unwrap();
+        assert_eq!(completed.status, TaskStatus::Completed);
+        assert_eq!(fs::read(&queue_path).unwrap(), snapshot_before);
+        let wal_raw = fs::read_to_string(&wal_path).unwrap();
+        let entries: Vec<WalEntry> = wal_raw
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert!(entries.len() >= 2);
+        assert!(entries.iter().any(|entry| matches!(
+            entry,
+            WalEntry::Upsert { task } if task.id == "t1" && task.status == TaskStatus::Completed
+        )));
+
+        manager.flush().await.unwrap();
+        assert!(!wal_path.exists());
+        let persisted = store.load().unwrap();
+        assert_eq!(persisted.len(), 2);
+        assert!(persisted
+            .iter()
+            .any(|task| task.id == "t1" && task.status == TaskStatus::Completed));
+        assert_eq!(manager.snapshot().await, persisted);
+        assert_ne!(fs::read(&queue_path).unwrap(), snapshot_before);
+    }
+
+    #[tokio::test]
+    async fn test_queue_wal_replays_after_restart_without_data_loss() {
+        let dir = TempDir::new();
+        let queue_path = dir.join("queue.json");
+        let wal_path = dir.join("queue.wal.jsonl");
+        let t2_path = dir.join("t2.jpg");
+        let manager = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+        manager
+            .add_tasks(vec![
+                make_task("t1", dir.join("t1.jpg")),
+                make_task("t2", t2_path.clone()),
+                make_task("t3", dir.join("t3.jpg")),
+            ])
+            .await
+            .unwrap();
+
+        let claimed = manager.claim_next().await.unwrap();
+        assert_eq!(claimed.id, "t1");
+        manager.update_progress("t1", 4, Some(10)).await;
+        let paused = manager.mark_paused("t1").await.unwrap().unwrap();
+        assert_eq!(paused.status, TaskStatus::Paused);
+        assert_eq!(paused.downloaded_bytes, 4);
+
+        manager.resume_paused().await.unwrap();
+        let resumed = manager.claim_next().await.unwrap();
+        assert_eq!(resumed.id, "t1");
+        manager.update_progress("t1", 10, Some(10)).await;
+        manager.mark_completed("t1", 10).await.unwrap().unwrap();
+
+        let second = manager.claim_next().await.unwrap();
+        assert_eq!(second.id, "t2");
+        manager.update_progress("t2", 3, Some(10)).await;
+        fs::write(part_path_for(&t2_path), b"xyz").unwrap();
+        let failed = manager
+            .mark_failed("t2", "corte de red")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            failed.status,
+            TaskStatus::Failed("corte de red".to_string())
+        );
+
+        assert_eq!(
+            manager
+                .remove_tasks(&["t3".to_string()], false)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(wal_path.exists());
+        assert!(!queue_path.exists());
+
+        let reloaded = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+        let snapshot = reloaded.snapshot().await;
+        assert_eq!(snapshot.len(), 2);
+        assert_eq!(snapshot[0].id, "t1");
+        assert_eq!(snapshot[0].status, TaskStatus::Completed);
+        assert_eq!(snapshot[0].downloaded_bytes, 10);
+        assert_eq!(snapshot[0].total_bytes, Some(10));
+        assert_eq!(snapshot[1].id, "t2");
+        assert_eq!(
+            snapshot[1].status,
+            TaskStatus::Failed("corte de red".to_string())
+        );
+        assert_eq!(snapshot[1].downloaded_bytes, 3);
+        assert!(!snapshot.iter().any(|task| task.id == "t3"));
+        assert!(!wal_path.exists());
+        assert_eq!(QueueStore::new(&queue_path).load().unwrap(), snapshot);
+    }
+
+    #[tokio::test]
+    async fn test_queue_wal_ignores_truncated_last_line_safely() {
+        let dir = TempDir::new();
+        let queue_path = dir.join("queue.json");
+        let wal_path = dir.join("queue.wal.jsonl");
+        let manager = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+        manager
+            .add_tasks(vec![
+                make_task("t1", dir.join("t1.jpg")),
+                make_task("t2", dir.join("t2.jpg")),
+            ])
+            .await
+            .unwrap();
+        let claimed = manager.claim_next().await.unwrap();
+        assert_eq!(claimed.id, "t1");
+        manager.mark_completed("t1", 10).await.unwrap().unwrap();
+
+        let mut raw = fs::read_to_string(&wal_path).unwrap();
+        raw.push_str("{\"op\":\"upsert\",\"task\":{\"id\":\"truncado\"");
+        fs::write(&wal_path, raw).unwrap();
+
+        let reloaded = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+        let snapshot = reloaded.snapshot().await;
+        assert_eq!(snapshot.len(), 2);
+        assert_eq!(snapshot[0].id, "t1");
+        assert_eq!(snapshot[0].status, TaskStatus::Completed);
+        assert_eq!(snapshot[1].id, "t2");
+        assert_eq!(snapshot[1].status, TaskStatus::Queued);
+        assert!(!snapshot.iter().any(|task| task.id == "truncado"));
+        assert!(!wal_path.exists());
+        assert_eq!(QueueStore::new(&queue_path).load().unwrap(), snapshot);
+    }
+
+    #[tokio::test]
+    async fn test_queue_flush_compacts_snapshot_and_clears_wal() {
+        let dir = TempDir::new();
+        let queue_path = dir.join("queue.json");
+        let wal_path = dir.join("queue.wal.jsonl");
+        let manager = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+        manager
+            .add_tasks(vec![
+                make_task("t1", dir.join("t1.jpg")),
+                make_task("t2", dir.join("t2.jpg")),
+            ])
+            .await
+            .unwrap();
+        let claimed = manager.claim_next().await.unwrap();
+        assert_eq!(claimed.id, "t1");
+        manager.mark_completed("t1", 50).await.unwrap().unwrap();
+        assert!(!queue_path.exists());
+        assert!(wal_path.exists());
+
+        manager.flush().await.unwrap();
+        assert!(queue_path.exists());
+        assert!(!wal_path.exists());
+        let compact_snapshot = fs::read(&queue_path).unwrap();
+        assert!(!compact_snapshot.contains(&b'\n'));
+        let persisted = QueueStore::new(&queue_path).load().unwrap();
+        assert_eq!(persisted, manager.snapshot().await);
+        assert_eq!(persisted.len(), 2);
+        assert_eq!(persisted[0].status, TaskStatus::Completed);
+        assert_eq!(persisted[0].downloaded_bytes, 50);
+    }
+
+    #[tokio::test]
+    async fn test_queue_migrates_legacy_queue_json_without_wal() {
+        let dir = TempDir::new();
+        let queue_path = dir.join("queue.json");
+        let wal_path = dir.join("queue.wal.jsonl");
+        let mut task = make_task("legacy-v120", dir.join("legacy.jpg"));
+        task.status = TaskStatus::Completed;
+        task.downloaded_bytes = 512;
+        task.total_bytes = Some(512);
+        let legacy = serde_json::to_vec_pretty(&vec![task.clone()]).unwrap();
+        fs::write(&queue_path, &legacy).unwrap();
+        assert!(!wal_path.exists());
+
+        let manager = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+        let snapshot = manager.snapshot().await;
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].id, task.id);
+        assert_eq!(snapshot[0].status, task.status);
+        assert_eq!(snapshot[0].priority, TaskPriority::Normal);
+        assert_eq!(snapshot[0].queue_order, QUEUE_ORDER_STEP);
+        assert!(!wal_path.exists());
+        let migrated = fs::read(&queue_path).unwrap();
+        assert_ne!(migrated, legacy);
+        assert_eq!(QueueStore::new(&queue_path).load().unwrap(), snapshot);
+    }
+
+    #[tokio::test]
+    async fn test_queue_wal_auto_compacts_at_threshold() {
+        let dir = TempDir::new();
+        let queue_path = dir.join("queue.json");
+        let wal_path = dir.join("queue.wal.jsonl");
+        let manager = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+        let task = make_task("t1", dir.join("t1.jpg"));
+        manager.add_tasks(vec![task.clone()]).await.unwrap();
+        for index in 0..(WAL_COMPACT_THRESHOLD_OPS - 1) {
+            manager
+                .mark_retrying("t1", index as u32 + 1, "reintento")
+                .await
+                .unwrap();
+        }
+        assert!(!wal_path.exists());
+        assert!(queue_path.exists());
+        let persisted = QueueStore::new(&queue_path).load().unwrap();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].id, "t1");
+        assert_eq!(
+            persisted[0].attempts,
+            (WAL_COMPACT_THRESHOLD_OPS - 1) as u32
+        );
+    }
+
+    fn status_of<'a>(tasks: &'a [DownloadTask], id: &str) -> &'a TaskStatus {
+        &tasks
+            .iter()
+            .find(|task| task.id == id)
+            .unwrap_or_else(|| panic!("no se encontró la tarea {id}"))
+            .status
+    }
+
+    fn order_of(tasks: &[DownloadTask], id: &str) -> u64 {
+        tasks.iter().find(|task| task.id == id).unwrap().queue_order
+    }
+
+    #[tokio::test]
+    async fn test_pause_resume_cancel_single_batch_preserves_others() {
+        let dir = TempDir::new();
+        let queue_path = dir.join("queue.json");
+        let wal_path = dir.join("queue.wal.jsonl");
+        let manager = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+
+        let mut a1 = make_task("a1", dir.join("a1.jpg"));
+        a1.group_id = "batch-a".to_string();
+        a1.group_title = "Lote A".to_string();
+        let mut a2 = make_task("a2", dir.join("a2.jpg"));
+        a2.group_id = "batch-a".to_string();
+        a2.group_title = "Lote A".to_string();
+        let mut a3 = make_task("a3", dir.join("a3.jpg"));
+        a3.group_id = "batch-a".to_string();
+        a3.group_title = "Lote A".to_string();
+        let mut b1 = make_task("b1", dir.join("b1.jpg"));
+        b1.group_id = "batch-b".to_string();
+        b1.group_title = "Lote B".to_string();
+        let mut b2 = make_task("b2", dir.join("b2.jpg"));
+        b2.group_id = "batch-b".to_string();
+        b2.group_title = "Lote B".to_string();
+        manager.add_tasks(vec![a1, a2, a3, b1, b2]).await.unwrap();
+
+        let claimed = manager.claim_next().await.unwrap();
+        assert_eq!(claimed.id, "a1");
+        assert_eq!(claimed.status, TaskStatus::Downloading);
+        let completed = manager.mark_completed("a3", 42).await.unwrap().unwrap();
+        assert_eq!(completed.status, TaskStatus::Completed);
+
+        let paused = manager.pause_batch("batch-a").await.unwrap();
+        assert_eq!(paused.changed.len(), 2);
+        let paused_state = manager.snapshot().await;
+        assert_eq!(*status_of(&paused_state, "a1"), TaskStatus::Paused);
+        assert_eq!(*status_of(&paused_state, "a2"), TaskStatus::Paused);
+        assert_eq!(*status_of(&paused_state, "a3"), TaskStatus::Completed);
+        assert_eq!(*status_of(&paused_state, "b1"), TaskStatus::Queued);
+        assert_eq!(*status_of(&paused_state, "b2"), TaskStatus::Queued);
+        assert!(*manager.cancellation_receiver("a1").await.borrow());
+        assert!(wal_path.is_file());
+
+        let reloaded = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+        let paused_snapshot = reloaded.snapshot().await;
+        assert_eq!(*status_of(&paused_snapshot, "a1"), TaskStatus::Paused);
+        assert_eq!(*status_of(&paused_snapshot, "a2"), TaskStatus::Paused);
+        assert_eq!(*status_of(&paused_snapshot, "b1"), TaskStatus::Queued);
+        assert_eq!(*status_of(&paused_snapshot, "b2"), TaskStatus::Queued);
+
+        let resumed = reloaded.resume_batch("batch-a").await.unwrap();
+        assert_eq!(resumed.changed.len(), 2);
+        let resumed_state = reloaded.snapshot().await;
+        assert_eq!(*status_of(&resumed_state, "a1"), TaskStatus::Queued);
+        assert_eq!(*status_of(&resumed_state, "a2"), TaskStatus::Queued);
+        assert_eq!(*status_of(&resumed_state, "a3"), TaskStatus::Completed);
+        assert_eq!(*status_of(&resumed_state, "b1"), TaskStatus::Queued);
+        assert_eq!(*status_of(&resumed_state, "b2"), TaskStatus::Queued);
+
+        let claimed_again = reloaded.claim_next().await.unwrap();
+        assert_eq!(claimed_again.id, "a1");
+        assert_eq!(claimed_again.status, TaskStatus::Downloading);
+        let cancelled = reloaded.cancel_batch("batch-a").await.unwrap();
+        assert_eq!(cancelled.changed.len(), 2);
+        let cancelled_state = reloaded.snapshot().await;
+        assert_eq!(*status_of(&cancelled_state, "a1"), TaskStatus::Paused);
+        assert_eq!(*status_of(&cancelled_state, "a2"), TaskStatus::Paused);
+        assert_eq!(*status_of(&cancelled_state, "a3"), TaskStatus::Completed);
+        assert_eq!(*status_of(&cancelled_state, "b1"), TaskStatus::Queued);
+        assert_eq!(*status_of(&cancelled_state, "b2"), TaskStatus::Queued);
+        assert!(*reloaded.cancellation_receiver("a1").await.borrow());
+
+        let final_reloaded = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+        let final_snapshot = final_reloaded.snapshot().await;
+        assert_eq!(*status_of(&final_snapshot, "a1"), TaskStatus::Paused);
+        assert_eq!(*status_of(&final_snapshot, "a2"), TaskStatus::Paused);
+        assert_eq!(*status_of(&final_snapshot, "a3"), TaskStatus::Completed);
+        assert_eq!(*status_of(&final_snapshot, "b1"), TaskStatus::Queued);
+        assert_eq!(*status_of(&final_snapshot, "b2"), TaskStatus::Queued);
+        let next = final_reloaded.claim_next().await.unwrap();
+        assert_eq!(next.id, "b1");
+        assert_eq!(next.status, TaskStatus::Downloading);
+    }
+
+    #[tokio::test]
+    async fn test_scheduler_respects_priority_then_queue_order() {
+        let dir = TempDir::new();
+        let queue_path = dir.join("queue.json");
+        let manager = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+
+        let mut n1 = make_task("n1", dir.join("n1.jpg"));
+        n1.priority = TaskPriority::Normal;
+        let mut h1 = make_task("h1", dir.join("h1.jpg"));
+        h1.priority = TaskPriority::High;
+        let mut h2 = make_task("h2", dir.join("h2.jpg"));
+        h2.priority = TaskPriority::High;
+        let mut n2 = make_task("n2", dir.join("n2.jpg"));
+        n2.priority = TaskPriority::Normal;
+        let mut l1 = make_task("l1", dir.join("l1.jpg"));
+        l1.priority = TaskPriority::Low;
+
+        manager.add_tasks(vec![n1, h1, h2, n2, l1]).await.unwrap();
+        let snapshot = manager.snapshot().await;
+        assert_eq!(order_of(&snapshot, "n1"), QUEUE_ORDER_STEP);
+        assert_eq!(order_of(&snapshot, "h1"), QUEUE_ORDER_STEP * 2);
+        assert_eq!(order_of(&snapshot, "h2"), QUEUE_ORDER_STEP * 3);
+        assert_eq!(order_of(&snapshot, "n2"), QUEUE_ORDER_STEP * 4);
+        assert_eq!(order_of(&snapshot, "l1"), QUEUE_ORDER_STEP * 5);
+
+        let first = manager.claim_next().await.unwrap();
+        assert_eq!(first.id, "h1");
+        let second = manager.claim_next().await.unwrap();
+        assert_eq!(second.id, "h2");
+        let third = manager.claim_next().await.unwrap();
+        assert_eq!(third.id, "n1");
+        let fourth = manager.claim_next().await.unwrap();
+        assert_eq!(fourth.id, "n2");
+        let fifth = manager.claim_next().await.unwrap();
+        assert_eq!(fifth.id, "l1");
+        assert!(manager.claim_next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn priority_mutation_returns_only_changed_tasks_and_persists_with_wal() {
+        let dir = TempDir::new();
+        let queue_path = dir.join("queue.json");
+        let wal_path = dir.join("queue.wal.jsonl");
+        let manager = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+
+        let mut a = make_task("a", dir.join("a.jpg"));
+        a.group_id = "batch-a".to_string();
+        let mut b = make_task("b", dir.join("b.jpg"));
+        b.group_id = "batch-a".to_string();
+        let mut c = make_task("c", dir.join("c.jpg"));
+        c.group_id = "batch-b".to_string();
+        manager.add_tasks(vec![a, b, c]).await.unwrap();
+
+        let mutation = manager
+            .set_priority(
+                QueueSelection::Group("batch-a".to_string()),
+                TaskPriority::High,
+            )
+            .await
+            .unwrap();
+        assert_eq!(mutation.changed.len(), 2);
+        assert!(mutation
+            .changed
+            .iter()
+            .all(|task| task.priority == TaskPriority::High));
+        let snapshot = manager.snapshot().await;
+        assert_eq!(
+            snapshot
+                .iter()
+                .find(|task| task.id == "a")
+                .unwrap()
+                .priority,
+            TaskPriority::High
+        );
+        assert_eq!(
+            snapshot
+                .iter()
+                .find(|task| task.id == "b")
+                .unwrap()
+                .priority,
+            TaskPriority::High
+        );
+        assert_eq!(
+            snapshot
+                .iter()
+                .find(|task| task.id == "c")
+                .unwrap()
+                .priority,
+            TaskPriority::Normal
+        );
+        assert!(!queue_path.exists());
+        assert!(wal_path.is_file());
+
+        let reloaded = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+        let persisted = reloaded.snapshot().await;
+        assert_eq!(
+            persisted
+                .iter()
+                .find(|task| task.id == "a")
+                .unwrap()
+                .priority,
+            TaskPriority::High
+        );
+        assert_eq!(
+            persisted
+                .iter()
+                .find(|task| task.id == "b")
+                .unwrap()
+                .priority,
+            TaskPriority::High
+        );
+        assert_eq!(
+            persisted
+                .iter()
+                .find(|task| task.id == "c")
+                .unwrap()
+                .priority,
+            TaskPriority::Normal
+        );
+    }
+
+    #[tokio::test]
+    async fn test_move_to_top_and_reorder_persists_with_wal() {
+        let dir = TempDir::new();
+        let queue_path = dir.join("queue.json");
+        let wal_path = dir.join("queue.wal.jsonl");
+        let manager = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+
+        let mut t1 = make_task("t1", dir.join("t1.jpg"));
+        t1.group_id = "g1".to_string();
+        let mut t2 = make_task("t2", dir.join("t2.jpg"));
+        t2.group_id = "g1".to_string();
+        let mut t3 = make_task("t3", dir.join("t3.jpg"));
+        t3.group_id = "g2".to_string();
+        let mut t4 = make_task("t4", dir.join("t4.jpg"));
+        t4.group_id = "g2".to_string();
+        manager.add_tasks(vec![t1, t2, t3, t4]).await.unwrap();
+        assert!(!queue_path.exists());
+        assert!(wal_path.is_file());
+
+        let moved = manager
+            .move_to_top(QueueSelection::Tasks(vec!["t4".to_string()]))
+            .await
+            .unwrap();
+        assert_eq!(moved.changed.len(), 1);
+        let moved_state = manager.snapshot().await;
+        assert_eq!(order_of(&moved_state, "t4"), 512);
+        assert_eq!(order_of(&moved_state, "t1"), QUEUE_ORDER_STEP);
+        assert_eq!(order_of(&moved_state, "t2"), QUEUE_ORDER_STEP * 2);
+        assert_eq!(order_of(&moved_state, "t3"), QUEUE_ORDER_STEP * 3);
+        assert!(!queue_path.exists());
+        assert!(wal_path.is_file());
+
+        let moved_group = manager
+            .move_to_top(QueueSelection::Group("g2".to_string()))
+            .await
+            .unwrap();
+        assert_eq!(moved_group.changed.len(), 2);
+        let moved_group_state = manager.snapshot().await;
+        assert_eq!(order_of(&moved_group_state, "t4"), 341);
+        assert_eq!(order_of(&moved_group_state, "t3"), 682);
+        assert_eq!(order_of(&moved_group_state, "t1"), QUEUE_ORDER_STEP);
+        assert_eq!(order_of(&moved_group_state, "t2"), QUEUE_ORDER_STEP * 2);
+
+        let reordered = manager
+            .reorder_queue(&["group:g1".to_string(), "group:g2".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(reordered.changed.len(), 4);
+        let reordered_state = manager.snapshot().await;
+        assert_eq!(order_of(&reordered_state, "t1"), 1);
+        assert_eq!(order_of(&reordered_state, "t2"), 2);
+        assert_eq!(order_of(&reordered_state, "t4"), 3);
+        assert_eq!(order_of(&reordered_state, "t3"), 4);
+        assert!(!queue_path.exists());
+
+        let wal_before_partial = fs::read_to_string(&wal_path).unwrap();
+        let partial = manager
+            .reorder_queue(&[
+                "task:t2".to_string(),
+                "task:t1".to_string(),
+                "group:g2".to_string(),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(partial.changed.len(), 2);
+        let partial_state = manager.snapshot().await;
+        assert_eq!(order_of(&partial_state, "t2"), 1);
+        assert_eq!(order_of(&partial_state, "t1"), 2);
+        assert_eq!(order_of(&partial_state, "t4"), 3);
+        assert_eq!(order_of(&partial_state, "t3"), 4);
+        let wal_after_partial = fs::read_to_string(&wal_path).unwrap();
+        let appended: Vec<&str> = wal_after_partial
+            .lines()
+            .skip(wal_before_partial.lines().count())
+            .collect();
+        assert_eq!(appended.len(), 1);
+        match serde_json::from_str::<WalEntry>(appended[0]).unwrap() {
+            WalEntry::UpsertMany { tasks } => {
+                assert_eq!(tasks.len(), 2);
+                assert!(tasks.iter().all(|task| task.id == "t1" || task.id == "t2"));
+            }
+            other => panic!("se esperaba UpsertMany en el WAL, llegó {other:?}"),
+        }
+
+        let logical = QueueStore::new(&queue_path).load().unwrap();
+        assert_eq!(logical, manager.snapshot().await);
+        let reloaded = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+        assert_eq!(reloaded.snapshot().await, manager.snapshot().await);
+        assert_eq!(order_of(&reloaded.snapshot().await, "t2"), 1);
+        assert!(!wal_path.exists());
+        assert!(queue_path.is_file());
+    }
+
+    #[tokio::test]
+    async fn test_legacy_queue_json_deserializes_with_default_priority() {
+        let dir = TempDir::new();
+        let queue_path = dir.join("queue.json");
+        let first = make_task("legacy-1", dir.join("legacy-1.jpg"));
+        let second = make_task("legacy-2", dir.join("legacy-2.jpg"));
+        let mut first_value = serde_json::to_value(&first).unwrap();
+        let mut second_value = serde_json::to_value(&second).unwrap();
+        for value in [&mut first_value, &mut second_value] {
+            let object = value.as_object_mut().unwrap();
+            object.remove("priority");
+            object.remove("queue_order");
+        }
+        let parsed: DownloadTask = serde_json::from_value(first_value.clone()).unwrap();
+        assert_eq!(parsed.priority, TaskPriority::Normal);
+        assert_eq!(parsed.queue_order, 0);
+
+        fs::write(
+            &queue_path,
+            serde_json::to_vec_pretty(&vec![first_value, second_value]).unwrap(),
+        )
+        .unwrap();
+        let manager = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+        let snapshot = manager.snapshot().await;
+        assert_eq!(snapshot.len(), 2);
+        assert_eq!(snapshot[0].id, "legacy-1");
+        assert_eq!(snapshot[0].priority, TaskPriority::Normal);
+        assert_eq!(snapshot[0].queue_order, QUEUE_ORDER_STEP);
+        assert_eq!(snapshot[1].id, "legacy-2");
+        assert_eq!(snapshot[1].priority, TaskPriority::Normal);
+        assert_eq!(snapshot[1].queue_order, QUEUE_ORDER_STEP * 2);
+        assert_eq!(QueueStore::new(&queue_path).load().unwrap(), snapshot);
+
+        let legacy_config: AppConfig =
+            serde_json::from_str("{\"download_dir\":\"C:/Descargas\"}").unwrap();
+        assert_eq!(legacy_config.max_connections_per_download, 4);
+    }
+
+    #[tokio::test]
+    async fn move_relative_sparse_only_changes_moved_batch_and_persists() {
+        let dir = TempDir::new();
+        let queue_path = dir.join("queue.json");
+        let wal_path = dir.join("queue.wal.jsonl");
+        let manager = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+
+        let mut tasks = Vec::new();
+        for index in 0..1000usize {
+            let id = format!("t{index}");
+            let file_name = format!("{id}.jpg");
+            let mut task = make_task(&id, dir.join(&file_name));
+            task.group_id = if index < 2 {
+                "batch-source".to_string()
+            } else if index == 500 {
+                "batch-target".to_string()
+            } else {
+                format!("batch-{}", index % 50)
+            };
+            task.group_title = task.group_id.clone();
+            tasks.push(task);
+        }
+        manager.add_tasks(tasks).await.unwrap();
+        let before = manager.snapshot().await;
+        assert_eq!(order_of(&before, "t0"), QUEUE_ORDER_STEP);
+        assert_eq!(order_of(&before, "t1"), QUEUE_ORDER_STEP * 2);
+        let target_order = order_of(&before, "t500");
+        let next_order = order_of(&before, "t501");
+
+        let moved = manager
+            .move_relative(
+                QueueSelection::Group("batch-source".to_string()),
+                QueueSelection::Tasks(vec!["t500".to_string()]),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(moved.changed.len(), 2);
+        assert!(moved
+            .changed
+            .iter()
+            .all(|task| task.id == "t0" || task.id == "t1"));
+        let after_move = manager.snapshot().await;
+        let t0_order = order_of(&after_move, "t0");
+        let t1_order = order_of(&after_move, "t1");
+        assert!(t0_order > target_order && t0_order < t1_order && t1_order < next_order);
+        assert_eq!(order_of(&after_move, "t2"), QUEUE_ORDER_STEP * 3);
+        assert_eq!(order_of(&after_move, "t500"), target_order);
+        assert!(!queue_path.exists());
+        assert!(wal_path.is_file());
+
+        let reloaded = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+        let persisted = reloaded.snapshot().await;
+        assert_eq!(order_of(&persisted, "t0"), t0_order);
+        assert_eq!(order_of(&persisted, "t1"), t1_order);
+        let persisted_orders: Vec<u64> = persisted.iter().map(|task| task.queue_order).collect();
+        assert!(persisted
+            .iter()
+            .all(|task| persisted_orders.contains(&task.queue_order)));
+        assert!(order_of(&persisted, "t500") < order_of(&persisted, "t0"));
+        assert!(order_of(&persisted, "t0") < order_of(&persisted, "t1"));
+        assert!(order_of(&persisted, "t1") < order_of(&persisted, "t501"));
+        assert_eq!(reloaded.claim_next().await.unwrap().id, "t2");
+    }
+
+    #[tokio::test]
+    async fn move_relative_reindexes_legacy_contiguous_queue_then_becomes_sparse() {
+        let dir = TempDir::new();
+        let queue_path = dir.join("queue.json");
+        let mut tasks = Vec::new();
+        for index in 1..=5usize {
+            let id = format!("legacy-{index}");
+            let file_name = format!("{id}.jpg");
+            let mut task = make_task(&id, dir.join(&file_name));
+            task.group_id = if index <= 2 {
+                "legacy-source".to_string()
+            } else {
+                format!("legacy-target-{index}")
+            };
+            task.queue_order = index as u64;
+            tasks.push(task);
+        }
+        fs::write(&queue_path, serde_json::to_vec_pretty(&tasks).unwrap()).unwrap();
+        let manager = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+
+        let fallback = manager
+            .move_relative(
+                QueueSelection::Group("legacy-source".to_string()),
+                QueueSelection::Tasks(vec!["legacy-5".to_string()]),
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(fallback.changed.len() > 2);
+        let after_fallback = manager.snapshot().await;
+        assert_eq!(order_of(&after_fallback, "legacy-3"), QUEUE_ORDER_STEP);
+        assert_eq!(order_of(&after_fallback, "legacy-4"), QUEUE_ORDER_STEP * 2);
+        assert_eq!(order_of(&after_fallback, "legacy-1"), QUEUE_ORDER_STEP * 3);
+        assert_eq!(order_of(&after_fallback, "legacy-2"), QUEUE_ORDER_STEP * 4);
+        assert_eq!(order_of(&after_fallback, "legacy-5"), QUEUE_ORDER_STEP * 5);
+
+        let sparse = manager
+            .move_relative(
+                QueueSelection::Tasks(vec!["legacy-1".to_string()]),
+                QueueSelection::Tasks(vec!["legacy-2".to_string()]),
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(sparse.changed.len(), 1);
+        let after_sparse = manager.snapshot().await;
+        assert!(order_of(&after_sparse, "legacy-2") < order_of(&after_sparse, "legacy-1"));
+        assert!(order_of(&after_sparse, "legacy-1") < order_of(&after_sparse, "legacy-5"));
+
+        let reloaded = QueueManager::load(QueueStore::new(&queue_path)).unwrap();
+        let persisted = reloaded.snapshot().await;
+        assert!(order_of(&persisted, "legacy-3") < order_of(&persisted, "legacy-4"));
+        assert!(order_of(&persisted, "legacy-4") < order_of(&persisted, "legacy-2"));
+        assert!(order_of(&persisted, "legacy-2") < order_of(&persisted, "legacy-1"));
+        assert!(order_of(&persisted, "legacy-1") < order_of(&persisted, "legacy-5"));
     }
 }
