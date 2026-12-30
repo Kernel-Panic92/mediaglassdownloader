@@ -71,11 +71,20 @@ pub const ERROR_CODE_DRM_UNSUPPORTED: &str = "ERR_DRM_UNSUPPORTED";
 /// Código de error cuando Modo Audio recibe una URL que no es HTTPS.
 pub const ERROR_CODE_AUDIO_HTTPS_REQUIRED: &str = "ERR_AUDIO_HTTPS_REQUIRED";
 pub(crate) const YT_DLP_PROGRESS_MARKER: &str = "MGPROG|";
+/// Tope seguro de elementos para YouTube Mix (listas dinámicas potencialmente infinitas).
+pub const YOUTUBE_MIX_MAX_ITEMS: usize = 50;
 const YT_DLP_PROGRESS_TEMPLATE: &str = "download:MGPROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s";
 
 /// Detecta si yt-dlp rechazó el enlace por no tener un extractor compatible.
 pub(crate) fn is_unsupported_url_error(stderr: &str) -> bool {
     stderr.to_ascii_lowercase().contains("unsupported url")
+}
+
+/// Detecta el rechazo de YouTube a expandir un Mix desde /playlist.
+pub(crate) fn is_unviewable_playlist_error(stderr: &str) -> bool {
+    stderr
+        .to_ascii_lowercase()
+        .contains("this playlist type is unviewable")
 }
 
 /// Traduce errores conocidos de yt-dlp a mensajes claros o códigos localizables.
@@ -87,6 +96,12 @@ pub(crate) fn friendly_ytdlp_error(
     let normalized = stderr.to_ascii_lowercase().replace('’', "'");
     if is_unsupported_url_error(stderr) {
         return Some(ERROR_CODE_UNSUPPORTED_URL.to_string());
+    }
+    if is_unviewable_playlist_error(stderr) {
+        return Some(
+            "Este tipo de playlist dinámica (YouTube Mix) no puede consultarse directamente desde /playlist. Abre un video del Mix y pega la URL completa (watch?v=...&list=RD...)."
+                .to_string(),
+        );
     }
     if normalized.contains("isn't available to everyone")
         || normalized.contains("login required")
@@ -200,8 +215,19 @@ impl YouTubeQuality {
 /// Recurso de YouTube identificado a partir de una URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum YouTubeTarget {
-    Video { video_id: String, url: String },
-    Playlist { list_id: String, url: String },
+    Video {
+        video_id: String,
+        url: String,
+    },
+    Playlist {
+        list_id: String,
+        url: String,
+    },
+    Mix {
+        list_id: String,
+        seed_video_id: String,
+        url: String,
+    },
 }
 
 fn is_valid_video_id(value: &str) -> bool {
@@ -224,6 +250,26 @@ fn canonical_watch_url(video_id: &str) -> String {
 
 fn canonical_playlist_url(list_id: &str) -> String {
     format!("https://www.youtube.com/playlist?list={list_id}")
+}
+
+fn is_youtube_mix_list_id(list_id: &str) -> bool {
+    list_id.starts_with("RD") && is_valid_playlist_id(list_id)
+}
+
+/// Extrae el video semilla de un list ID de Mix solo si es seguro y de longitud exacta.
+fn extract_mix_seed_video_id(list_id: &str) -> Option<&str> {
+    if !is_youtube_mix_list_id(list_id) {
+        return None;
+    }
+    let suffix = list_id
+        .strip_prefix("RDAMVM")
+        .or_else(|| list_id.strip_prefix("RD"))?;
+    (suffix.len() == 11 && is_valid_video_id(suffix)).then_some(suffix)
+}
+
+/// URL canónica de un Mix usando únicamente IDs previamente validados.
+fn canonical_mix_url(video_id: &str, list_id: &str) -> String {
+    format!("https://www.youtube.com/watch?v={video_id}&list={list_id}")
 }
 
 /// Detecta si una URL pertenece a un video, Short o playlist de YouTube.
@@ -270,6 +316,18 @@ pub fn parse_youtube_url(url: &str) -> Option<YouTubeTarget> {
             if !is_valid_video_id(&video_id) {
                 return None;
             }
+            let mix_list_id = parsed
+                .query_pairs()
+                .find(|(key, _)| key == "list")
+                .map(|(_, value)| value.trim().to_string())
+                .filter(|list_id| is_youtube_mix_list_id(list_id));
+            if let Some(list_id) = mix_list_id {
+                return Some(YouTubeTarget::Mix {
+                    url: canonical_mix_url(&video_id, &list_id),
+                    list_id,
+                    seed_video_id: video_id,
+                });
+            }
             Some(YouTubeTarget::Video {
                 video_id: video_id.clone(),
                 url: canonical_watch_url(&video_id),
@@ -293,6 +351,13 @@ pub fn parse_youtube_url(url: &str) -> Option<YouTubeTarget> {
             if !is_valid_playlist_id(&list_id) {
                 return None;
             }
+            if let Some(seed_video_id) = extract_mix_seed_video_id(&list_id).map(str::to_string) {
+                return Some(YouTubeTarget::Mix {
+                    url: canonical_mix_url(&seed_video_id, &list_id),
+                    list_id,
+                    seed_video_id,
+                });
+            }
             Some(YouTubeTarget::Playlist {
                 list_id: list_id.clone(),
                 url: canonical_playlist_url(&list_id),
@@ -309,6 +374,8 @@ pub struct YtDlpTarget {
     pub id: String,
     pub url: String,
     pub is_playlist: bool,
+    pub playlist_end: Option<usize>,
+    pub fallback_video_url: Option<String>,
 }
 
 fn host_matches(host: &str, domains: &[&str]) -> bool {
@@ -355,6 +422,8 @@ fn ytdlp_target(
         id: id.to_string(),
         url: url.to_string(),
         is_playlist,
+        playlist_end: None,
+        fallback_video_url: None,
     })
 }
 
@@ -421,7 +490,21 @@ pub fn parse_ytdlp_url(url: &str) -> Option<YtDlpTarget> {
                 ytdlp_target(platform, &video_id, &url, false)
             }
             YouTubeTarget::Playlist { list_id, url } => {
-                ytdlp_target(platform, &list_id, &url, true)
+                let mut target = ytdlp_target(platform, &list_id, &url, true)?;
+                if is_youtube_mix_list_id(&list_id) {
+                    target.playlist_end = Some(YOUTUBE_MIX_MAX_ITEMS);
+                }
+                Some(target)
+            }
+            YouTubeTarget::Mix {
+                list_id,
+                seed_video_id,
+                url,
+            } => {
+                let mut target = ytdlp_target(platform, &list_id, &url, true)?;
+                target.playlist_end = Some(YOUTUBE_MIX_MAX_ITEMS);
+                target.fallback_video_url = Some(canonical_watch_url(&seed_video_id));
+                Some(target)
             }
         };
     }
@@ -962,6 +1045,7 @@ fn value_to_trimmed_string(value: &Value) -> Option<String> {
 fn extract_video_id_from_url(value: &str) -> Option<String> {
     match parse_youtube_url(value)? {
         YouTubeTarget::Video { video_id, .. } => Some(video_id),
+        YouTubeTarget::Mix { seed_video_id, .. } => Some(seed_video_id),
         YouTubeTarget::Playlist { .. } => None,
     }
 }
@@ -1855,6 +1939,37 @@ async fn wait_for_resolve_cancel(context: Option<&ResolveContext>) {
     }
 }
 
+/// Construye los argumentos de extracción de metadatos de yt-dlp.
+fn build_metadata_args(target: &YtDlpTarget, cookies_browser: Option<&str>) -> Vec<String> {
+    let mut args = vec![
+        "--dump-single-json".to_string(),
+        "--flat-playlist".to_string(),
+        "--skip-download".to_string(),
+        "--no-warnings".to_string(),
+        "--windows-filenames".to_string(),
+        "--restrict-filenames".to_string(),
+        "--socket-timeout".to_string(),
+        "20".to_string(),
+    ];
+    let is_youtube_family = matches!(target.platform, "YouTube" | "YouTube Music");
+    if is_youtube_family {
+        if !target.is_playlist {
+            args.push("--no-playlist".to_string());
+        } else if let Some(limit) = target.playlist_end {
+            args.push("--yes-playlist".to_string());
+            args.push("--playlist-end".to_string());
+            args.push(limit.to_string());
+        }
+    }
+    if let Some(browser) = cookies_browser {
+        args.push("--cookies-from-browser".to_string());
+        args.push(browser.to_string());
+    }
+    args.push("--".to_string());
+    args.push(target.url.clone());
+    args
+}
+
 async fn run_yt_dlp_metadata_command(
     executable: &Path,
     target: &YtDlpTarget,
@@ -1865,23 +1980,7 @@ async fn run_yt_dlp_metadata_command(
         return Err(RESOLVE_CANCELLED_MESSAGE.to_string());
     }
     let mut command = yt_dlp_process(executable);
-    command
-        .arg("--dump-single-json")
-        .arg("--flat-playlist")
-        .arg("--skip-download")
-        .arg("--no-warnings")
-        .arg("--windows-filenames")
-        .arg("--restrict-filenames")
-        .arg("--socket-timeout")
-        .arg("20");
-    if target.platform == "YouTube" && !target.is_playlist {
-        command.arg("--no-playlist");
-    }
-    if let Some(browser) = cookies_browser {
-        command.arg("--cookies-from-browser").arg(browser);
-    }
-    command.arg("--");
-    command.arg(&target.url);
+    command.args(build_metadata_args(target, cookies_browser));
     command.kill_on_drop(true);
 
     tokio::select! {
@@ -1901,7 +2000,8 @@ async fn fetch_yt_dlp_metadata_json(
     target: &YtDlpTarget,
     cookies_browser: Option<&str>,
     context: Option<&ResolveContext>,
-) -> Result<String, String> {
+) -> Result<(String, YtDlpTarget), String> {
+    let mut effective_target = target.clone();
     let mut output =
         run_yt_dlp_metadata_command(executable, target, cookies_browser, context).await?;
     if !output.status.success() && cookies_browser.is_some() {
@@ -1909,6 +2009,51 @@ async fn fetch_yt_dlp_metadata_json(
         if is_browser_cookie_error(&stderr) {
             emit_log(app, "warn", COOKIE_FALLBACK_WARNING, None);
             output = run_yt_dlp_metadata_command(executable, target, None, context).await?;
+        }
+    }
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        if is_unviewable_playlist_error(&stderr) {
+            if let Some(fallback_url) = target.fallback_video_url.clone() {
+                emit_log(
+                    app,
+                    "warn",
+                    "⚠️ YouTube no permitió expandir este Mix; capturando el video principal...",
+                    None,
+                );
+                let mut fallback_target = target.clone();
+                fallback_target.is_playlist = false;
+                fallback_target.playlist_end = None;
+                fallback_target.url = fallback_url.clone();
+                fallback_target.fallback_video_url = None;
+                if let Some(YouTubeTarget::Video { video_id, .. }) =
+                    parse_youtube_url(&fallback_url)
+                {
+                    fallback_target.id = video_id;
+                }
+                output = run_yt_dlp_metadata_command(
+                    executable,
+                    &fallback_target,
+                    cookies_browser,
+                    context,
+                )
+                .await?;
+                if !output.status.success() && cookies_browser.is_some() {
+                    let fallback_stderr = String::from_utf8_lossy(&output.stderr);
+                    if is_browser_cookie_error(&fallback_stderr) {
+                        emit_log(app, "warn", COOKIE_FALLBACK_WARNING, None);
+                        output = run_yt_dlp_metadata_command(
+                            executable,
+                            &fallback_target,
+                            None,
+                            context,
+                        )
+                        .await?;
+                    }
+                }
+                effective_target = fallback_target;
+            }
         }
     }
 
@@ -1921,7 +2066,9 @@ async fn fetch_yt_dlp_metadata_json(
             .find(|line| !line.is_empty())
             .unwrap_or("error desconocido");
         let detail: String = detail.chars().take(180).collect();
-        if let Some(message) = friendly_ytdlp_error(&stderr, target.platform, &target.url) {
+        if let Some(message) =
+            friendly_ytdlp_error(&stderr, effective_target.platform, &effective_target.url)
+        {
             if message == ERROR_CODE_UNSUPPORTED_URL {
                 // El detalle técnico queda solo en el registro/diagnóstico.
                 emit_log(
@@ -1937,6 +2084,7 @@ async fn fetch_yt_dlp_metadata_json(
     }
 
     String::from_utf8(output.stdout)
+        .map(|json| (json, effective_target))
         .map_err(|_| "yt-dlp devolvió una salida que no es UTF-8 válida.".to_string())
 }
 
@@ -2014,7 +2162,7 @@ impl PlatformProvider for YtDlpProvider {
 
         let executable = ensure_yt_dlp(&context.app).await?;
         let cookies_browser = normalize_cookie_browser(context.youtube_cookies_browser.as_deref())?;
-        let json = fetch_yt_dlp_metadata_json(
+        let (json, effective_target) = fetch_yt_dlp_metadata_json(
             &context.app,
             &executable,
             &target,
@@ -2025,7 +2173,7 @@ impl PlatformProvider for YtDlpProvider {
         if context.is_cancelled() {
             return Err(RESOLVE_CANCELLED_MESSAGE.to_string());
         }
-        let parsed = parse_yt_dlp_json(&json, target.is_playlist)?;
+        let parsed = parse_yt_dlp_json(&json, effective_target.is_playlist)?;
         let audio_options = if quality == YouTubeQuality::Audio {
             let format = match context.audio_format.as_deref() {
                 Some(value) => validate_audio_format(value)?,
@@ -2046,7 +2194,7 @@ impl PlatformProvider for YtDlpProvider {
         };
         Ok(build_ytdlp_tasks_with_audio(
             &parsed,
-            &target,
+            &effective_target,
             quality,
             cookies_browser.as_deref(),
             Path::new(dest_dir),
@@ -2778,5 +2926,144 @@ linea-invalida
         assert_eq!(find_in_path_in(&joined, YT_DLP_FILENAME), Some(expected));
         assert!(find_in_path_in(std::ffi::OsStr::new(".;relative"), YT_DLP_FILENAME).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parses_youtube_mix_watch_and_playlist_urls() {
+        let watch =
+            parse_ytdlp_url("https://www.youtube.com/watch?v=FTQbiNvZqaY&list=RDFTQbiNvZqaY")
+                .unwrap();
+        assert_eq!(watch.platform, "YouTube");
+        assert!(watch.is_playlist);
+        assert_eq!(
+            watch.url,
+            "https://www.youtube.com/watch?v=FTQbiNvZqaY&list=RDFTQbiNvZqaY"
+        );
+        assert_eq!(watch.playlist_end, Some(YOUTUBE_MIX_MAX_ITEMS));
+        assert_eq!(
+            watch.fallback_video_url.as_deref(),
+            Some("https://www.youtube.com/watch?v=FTQbiNvZqaY")
+        );
+
+        let music =
+            parse_ytdlp_url("https://music.youtube.com/watch?v=FTQbiNvZqaY&list=RDAMVMFTQbiNvZqaY")
+                .unwrap();
+        assert_eq!(music.platform, "YouTube Music");
+        assert!(music.is_playlist);
+        assert_eq!(
+            music.url,
+            "https://www.youtube.com/watch?v=FTQbiNvZqaY&list=RDAMVMFTQbiNvZqaY"
+        );
+        assert_eq!(music.playlist_end, Some(YOUTUBE_MIX_MAX_ITEMS));
+        assert_eq!(
+            music.fallback_video_url.as_deref(),
+            Some("https://www.youtube.com/watch?v=FTQbiNvZqaY")
+        );
+
+        let playlist_seed =
+            parse_ytdlp_url("https://www.youtube.com/playlist?list=RDFTQbiNvZqaY").unwrap();
+        assert_eq!(playlist_seed.platform, "YouTube");
+        assert!(playlist_seed.is_playlist);
+        assert_eq!(
+            playlist_seed.url,
+            "https://www.youtube.com/watch?v=FTQbiNvZqaY&list=RDFTQbiNvZqaY"
+        );
+        assert_eq!(playlist_seed.playlist_end, Some(YOUTUBE_MIX_MAX_ITEMS));
+        assert_eq!(
+            playlist_seed.fallback_video_url.as_deref(),
+            Some("https://www.youtube.com/watch?v=FTQbiNvZqaY")
+        );
+
+        let generic = parse_ytdlp_url("https://www.youtube.com/playlist?list=RDMM").unwrap();
+        assert_eq!(generic.platform, "YouTube");
+        assert!(generic.is_playlist);
+        assert_eq!(generic.url, "https://www.youtube.com/playlist?list=RDMM");
+        assert_eq!(generic.playlist_end, Some(YOUTUBE_MIX_MAX_ITEMS));
+        assert_eq!(generic.fallback_video_url, None);
+    }
+
+    #[test]
+    fn test_preserves_single_video_for_non_mix_watch_url() {
+        let watch = parse_ytdlp_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL123abcXYZ")
+            .unwrap();
+        assert_eq!(watch.platform, "YouTube");
+        assert!(!watch.is_playlist);
+        assert_eq!(watch.url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+        assert_eq!(watch.playlist_end, None);
+        assert_eq!(watch.fallback_video_url, None);
+
+        let playlist =
+            parse_ytdlp_url("https://www.youtube.com/playlist?list=PL123abcXYZ").unwrap();
+        assert_eq!(playlist.platform, "YouTube");
+        assert!(playlist.is_playlist);
+        assert_eq!(
+            playlist.url,
+            "https://www.youtube.com/playlist?list=PL123abcXYZ"
+        );
+        assert_eq!(playlist.playlist_end, None);
+        assert_eq!(playlist.fallback_video_url, None);
+    }
+
+    #[test]
+    fn test_metadata_args_apply_yes_playlist_and_limit_for_mixes() {
+        let mix = parse_ytdlp_url("https://www.youtube.com/watch?v=FTQbiNvZqaY&list=RDFTQbiNvZqaY")
+            .unwrap();
+        let args = build_metadata_args(&mix, None);
+        let yes = args
+            .iter()
+            .position(|arg| arg == "--yes-playlist")
+            .expect("debe incluir --yes-playlist");
+        let end = args
+            .iter()
+            .position(|arg| arg == "--playlist-end")
+            .expect("debe incluir --playlist-end");
+        let limit = args
+            .iter()
+            .position(|arg| arg == "50")
+            .expect("debe incluir límite 50");
+        let separator = args
+            .iter()
+            .position(|arg| arg == "--")
+            .expect("debe incluir --");
+        assert!(yes < end && end < limit && limit < separator);
+        assert_eq!(args.last().map(String::as_str), Some(mix.url.as_str()));
+        assert_eq!(args[separator + 1], mix.url);
+
+        for url in [
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://music.youtube.com/watch?v=dQw4w9WgXcQ",
+        ] {
+            let individual = parse_ytdlp_url(url).unwrap();
+            let args = build_metadata_args(&individual, None);
+            assert!(
+                args.iter().any(|arg| arg == "--no-playlist"),
+                "debe aplicar --no-playlist a video individual: {url}"
+            );
+            assert!(!args.iter().any(|arg| arg == "--yes-playlist"));
+            assert!(!args.iter().any(|arg| arg == "--playlist-end"));
+        }
+    }
+
+    #[test]
+    fn test_maps_unviewable_playlist_error_to_friendly_message() {
+        let stderr =
+            "ERROR: [youtube:tab] RDFTQbiNvZqaY: YouTube said: This playlist type is unviewable.";
+        assert!(is_unviewable_playlist_error(stderr));
+        assert!(is_unviewable_playlist_error(
+            "THIS PLAYLIST TYPE IS UNVIEWABLE"
+        ));
+        assert!(!is_unviewable_playlist_error("ERROR: Unsupported URL"));
+
+        let message = friendly_ytdlp_error(
+            stderr,
+            "YouTube",
+            "https://www.youtube.com/playlist?list=RDMM",
+        )
+        .unwrap();
+        assert_eq!(
+            message,
+            "Este tipo de playlist dinámica (YouTube Mix) no puede consultarse directamente desde /playlist. Abre un video del Mix y pega la URL completa (watch?v=...&list=RD...)."
+        );
+        assert!(message.contains("watch?v=...&list=RD..."));
     }
 }
