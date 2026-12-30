@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 use futures_util::StreamExt;
 use gif::{Encoder as GifEncoder, Frame as GifFrame, Repeat as GifRepeat};
 use reqwest::header::{
-    HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, CONTENT_RANGE, ETAG, LAST_MODIFIED, RANGE,
+    HeaderMap, HeaderName, HeaderValue, ACCEPT_ENCODING, CONTENT_RANGE, CONTENT_TYPE, ETAG,
+    LAST_MODIFIED, RANGE,
 };
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,7 @@ use crate::models::{
     LogEvent, MetricsUpdatedEvent, PostProcess, QueueUpdatedEvent, TaskProgressEvent, UgoiraFrame,
     EVENT_LOG, EVENT_METRICS_UPDATED, EVENT_QUEUE_UPDATED, EVENT_TASK_PROGRESS,
 };
+use crate::providers::direct::{is_unexpected_html_response, UNEXPECTED_HTML_ERROR};
 use crate::providers::mega::{
     align_mega_resume_offset, MegaCrypto, MegaCtrStream, ERROR_CODE_MEGA_KEY_REQUIRED,
     ERROR_CODE_MEGA_QUOTA,
@@ -2468,7 +2470,20 @@ async fn download_direct_file(
     };
 
     let status = response.status();
+    let content_type = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
     let content_length = response.content_length();
+    if mega_crypto.is_none()
+        && matches!(status, StatusCode::OK | StatusCode::PARTIAL_CONTENT)
+        && is_unexpected_html_response(content_type.as_deref(), &final_path)
+    {
+        let _ = fs::remove_file(&part_path).await;
+        let _ = fs::remove_file(&meta_path).await;
+        return Err(DownloadError::fatal(UNEXPECTED_HTML_ERROR.to_string()));
+    }
     let (append, offset, total) = match status {
         StatusCode::PARTIAL_CONTENT => {
             let (start, range_total) = response
