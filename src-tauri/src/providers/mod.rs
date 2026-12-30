@@ -364,11 +364,17 @@ impl ProviderRegistry {
         }
 
         if let Some(target) = parse_direct_url(url) {
-            return build_direct_tasks(&target, dest_dir);
+            return match probe_direct_download(url).await {
+                Err(error) => Err(error),
+                Ok(Some(probed)) => build_direct_tasks(&probed, dest_dir),
+                Ok(None) => build_direct_tasks(&target, dest_dir),
+            };
         }
 
-        if let Some(target) = probe_direct_download(url).await {
-            return build_direct_tasks(&target, dest_dir);
+        match probe_direct_download(url).await {
+            Ok(Some(target)) => return build_direct_tasks(&target, dest_dir),
+            Err(error) => return Err(error),
+            Ok(None) => {}
         }
 
         if let Some(provider) = self.ytdlp_provider() {

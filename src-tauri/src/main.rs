@@ -1022,8 +1022,7 @@ fn classify_open_file_path(path: &Path) -> Result<OpenFileDecision, String> {
 #[cfg(target_os = "windows")]
 fn open_folder_selecting_file_with_system(file: &Path) -> std::io::Result<()> {
     std::process::Command::new("explorer.exe")
-        .arg("/select,")
-        .arg(file)
+        .arg(format!("/select,{}", file.display()))
         .spawn()
         .map(|_| ())
 }
@@ -3337,19 +3336,78 @@ async fn stop_queue(
     Ok(mutation.tasks)
 }
 
-/// Abre una carpeta existente en el Explorador de Windows.
+/// Destino válido para abrir en el Explorador de Windows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenTarget {
+    File(PathBuf),
+    Dir(PathBuf),
+}
+
+/// Resuelve un destino existente: archivo, carpeta, ancestro existente o fallback.
+fn resolve_existing_open_target(target: &Path, fallback_dir: Option<&Path>) -> Option<OpenTarget> {
+    if target.is_file() {
+        return Some(OpenTarget::File(target.to_path_buf()));
+    }
+    if target.is_dir() {
+        return Some(OpenTarget::Dir(target.to_path_buf()));
+    }
+    let mut ancestor = target.parent();
+    while let Some(candidate) = ancestor {
+        if candidate.as_os_str().is_empty() {
+            break;
+        }
+        if candidate.is_dir() {
+            return Some(OpenTarget::Dir(candidate.to_path_buf()));
+        }
+        ancestor = candidate.parent();
+    }
+    if let Some(fallback) = fallback_dir {
+        if fallback.is_dir() {
+            return Some(OpenTarget::Dir(fallback.to_path_buf()));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn open_open_target_with_system(target: &OpenTarget) -> std::io::Result<()> {
+    match target {
+        OpenTarget::File(path) => std::process::Command::new("explorer.exe")
+            .arg(format!("/select,{}", path.display()))
+            .spawn()
+            .map(|_| ()),
+        OpenTarget::Dir(path) => open_folder_with_system(path),
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn open_open_target_with_system(target: &OpenTarget) -> std::io::Result<()> {
+    match target {
+        OpenTarget::File(path) => open_folder_selecting_file_with_system(path),
+        OpenTarget::Dir(path) => open_folder_with_system(path),
+    }
+}
+
+/// Abre una carpeta o archivo existente en el Explorador de Windows, con
+/// fallback seguro a la carpeta de descargas configurada si la ruta ya no existe.
 #[tauri::command]
-fn open_folder(path: String) -> Result<(), String> {
+async fn open_folder(state: State<'_, AppState>, path: String) -> Result<(), String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return Err("La ruta de la carpeta está vacía.".to_string());
     }
-    let folder = Path::new(trimmed);
-    if !folder.is_dir() {
-        return Err("La carpeta del lote no existe o aún no se ha creado.".to_string());
-    }
-    let absolute = std::path::absolute(folder).unwrap_or_else(|_| folder.to_path_buf());
-    open_folder_with_system(&absolute)
+    let fallback = state.config.lock().await.download_dir.clone();
+    let fallback_path = (!fallback.trim().is_empty()).then(|| PathBuf::from(fallback));
+    let resolved = resolve_existing_open_target(Path::new(trimmed), fallback_path.as_deref())
+        .ok_or_else(|| {
+            "La carpeta ya no existe en el disco y no se encontró una carpeta disponible para abrir."
+                .to_string()
+        })?;
+    let absolute = match resolved {
+        OpenTarget::File(path) => OpenTarget::File(std::path::absolute(&path).unwrap_or(path)),
+        OpenTarget::Dir(path) => OpenTarget::Dir(std::path::absolute(&path).unwrap_or(path)),
+    };
+    open_open_target_with_system(&absolute)
         .map_err(|error| format!("No se pudo abrir la carpeta en el Explorador: {error}"))
 }
 
@@ -5123,7 +5181,13 @@ async fn open_library_item_folder(
     let parent = path
         .parent()
         .ok_or_else(|| "No se pudo localizar la carpeta del archivo.".to_string())?;
-    open_folder_with_system(parent).map_err(|error| format!("No se pudo abrir la carpeta: {error}"))
+    let resolved = resolve_existing_open_target(parent, Some(Path::new(&download_dir)))
+        .ok_or_else(|| {
+            "La carpeta del archivo ya no existe en el disco y no hay una carpeta disponible para abrir."
+                .to_string()
+        })?;
+    open_open_target_with_system(&resolved)
+        .map_err(|error| format!("No se pudo abrir la carpeta: {error}"))
 }
 
 #[tauri::command]
@@ -5759,6 +5823,49 @@ mod tests {
         assert!(classify_open_file_path(&dir.join("no-existe.png")).is_err());
         assert!(classify_open_file_path(Path::new("   ")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_resolve_existing_open_target_falls_back_without_missing_path() {
+        let root =
+            std::env::temp_dir().join(format!("mediaglass-open-target-{}", uuid::Uuid::new_v4()));
+        let parent = root.join("lote");
+        std::fs::create_dir_all(&parent).unwrap();
+        let existing_file = parent.join("archivo.png");
+        std::fs::write(&existing_file, b"png").unwrap();
+
+        let fallback =
+            std::env::temp_dir().join(format!("mediaglass-open-fallback-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&fallback).unwrap();
+
+        assert_eq!(
+            resolve_existing_open_target(&existing_file, Some(&fallback)),
+            Some(OpenTarget::File(existing_file.clone()))
+        );
+        assert_eq!(
+            resolve_existing_open_target(&parent, Some(&fallback)),
+            Some(OpenTarget::Dir(parent.clone()))
+        );
+        let missing_with_parent = parent.join("archivo-inexistente.png");
+        assert_eq!(
+            resolve_existing_open_target(&missing_with_parent, Some(&fallback)),
+            Some(OpenTarget::Dir(parent.clone()))
+        );
+        let totally_missing =
+            PathBuf::from(format!("archivo-inexistente-{}", uuid::Uuid::new_v4()));
+        assert_eq!(
+            resolve_existing_open_target(&totally_missing, Some(&fallback)),
+            Some(OpenTarget::Dir(fallback.clone()))
+        );
+        assert_eq!(resolve_existing_open_target(&totally_missing, None), None);
+        let missing_fallback = fallback.join("no-existe");
+        assert_eq!(
+            resolve_existing_open_target(&totally_missing, Some(&missing_fallback)),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&fallback);
     }
 
     #[test]

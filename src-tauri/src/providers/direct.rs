@@ -33,6 +33,9 @@ const DIRECT_EXTENSIONS: &[&str] = &[
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Número máximo de redirecciones seguidas por el sondeo HEAD.
 pub const PROBE_MAX_REDIRECTS: usize = 5;
+/// Error claro cuando un hoster devuelve HTML en lugar del binario esperado.
+pub(crate) const UNEXPECTED_HTML_ERROR: &str =
+    "El servidor devolvió una página web (text/html) en lugar del archivo; este hoster no está soportado como descarga directa.";
 const PROBE_USER_AGENT: &str = "MediaGlass/1.1 (Windows desktop downloader; HEAD probe)";
 
 /// Enlace directo validado.
@@ -235,6 +238,22 @@ fn normalized_content_type(value: &str) -> String {
         .unwrap_or(value)
         .trim()
         .to_ascii_lowercase()
+}
+
+/// Detecta respuestas HTML inesperadas para un destino que no es HTML/web.
+pub fn is_unexpected_html_response(content_type: Option<&str>, dest_path: &Path) -> bool {
+    let Some(content_type) = content_type else {
+        return false;
+    };
+    let mime = normalized_content_type(content_type);
+    if !matches!(mime.as_str(), "text/html" | "application/xhtml+xml") {
+        return false;
+    }
+    let extension = dest_path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(str::to_ascii_lowercase);
+    !matches!(extension.as_deref(), Some("html" | "htm" | "xhtml"))
 }
 
 fn is_downloadable_content_type(content_type: &str) -> bool {
@@ -482,41 +501,61 @@ fn is_direct_image_url(url: &str) -> bool {
     )
 }
 
-async fn probe_direct_download_inner(mut current: Url) -> Option<DirectTarget> {
-    let client = reqwest::Client::builder()
+async fn probe_direct_download_inner(mut current: Url) -> Result<Option<DirectTarget>, String> {
+    let Ok(client) = reqwest::Client::builder()
         .https_only(true)
         .redirect(Policy::none())
         .timeout(PROBE_TIMEOUT)
         .user_agent(PROBE_USER_AGENT)
         .build()
-        .ok()?;
+    else {
+        return Ok(None);
+    };
 
     for redirect_count in 0..=PROBE_MAX_REDIRECTS {
-        validate_probe_url(&current).await?;
-        if current.scheme() != "https" {
-            return None;
+        if validate_probe_url(&current).await.is_none() || current.scheme() != "https" {
+            return Ok(None);
         }
-        let response = client
+        let Ok(response) = client
             .head(current.clone())
             .header(ACCEPT, "*/*")
             .send()
             .await
-            .ok()?;
+        else {
+            return Ok(None);
+        };
         let status = response.status();
         if status.is_redirection() {
             if redirect_count >= PROBE_MAX_REDIRECTS {
-                return None;
+                return Ok(None);
             }
-            let location = header_str(response.headers(), LOCATION)?.trim();
-            current = current.join(location).ok()?;
+            let Some(location) = header_str(response.headers(), LOCATION).map(str::trim) else {
+                return Ok(None);
+            };
+            let Ok(next) = current.join(location) else {
+                return Ok(None);
+            };
+            current = next;
             continue;
         }
         if !status.is_success() {
-            return None;
+            return Ok(None);
         }
-        return build_probed_target(&current, response.headers());
+        let content_type = header_str(response.headers(), CONTENT_TYPE);
+        let disposition = header_str(response.headers(), CONTENT_DISPOSITION);
+        let candidate_name = disposition
+            .and_then(parse_content_disposition_file_name)
+            .and_then(|name| sanitize_direct_file_name(&name))
+            .or_else(|| {
+                file_name_from_url(&current).and_then(|name| sanitize_direct_file_name(&name))
+            })
+            .unwrap_or_else(|| "archivo".to_string());
+        if is_unexpected_html_response(content_type, Path::new(&candidate_name)) {
+            return Err(UNEXPECTED_HTML_ERROR.to_string());
+        }
+        return Ok(build_probed_target(&current, response.headers()));
     }
-    None
+    Ok(None)
 }
 
 /// Realiza un sondeo HTTP HEAD seguro y devuelve el destino directo cuando la
@@ -524,12 +563,14 @@ async fn probe_direct_download_inner(mut current: Url) -> Option<DirectTarget> {
 /// Content-Type que no sea HTML). Aplica timeout total <= 5 s, máximo 5
 /// redirecciones y bloqueo estricto de hosts locales, loopback, IPs privadas
 /// y link-local antes y después de cada redirección.
-pub async fn probe_direct_download(raw_url: &str) -> Option<DirectTarget> {
-    let url = Url::parse(raw_url.trim()).ok()?;
-    tokio::time::timeout(PROBE_TIMEOUT, probe_direct_download_inner(url))
-        .await
-        .ok()
-        .flatten()
+pub async fn probe_direct_download(raw_url: &str) -> Result<Option<DirectTarget>, String> {
+    let Ok(url) = Url::parse(raw_url.trim()) else {
+        return Ok(None);
+    };
+    match tokio::time::timeout(PROBE_TIMEOUT, probe_direct_download_inner(url)).await {
+        Ok(result) => result,
+        Err(_) => Ok(None),
+    }
 }
 
 /// Construye las tareas de cola para un destino directo validado.
@@ -624,7 +665,11 @@ impl PlatformProvider for DirectHttpProvider {
         let target = parse_direct_url(url).ok_or_else(|| {
             "La URL no apunta a un archivo descargable directo compatible.".to_string()
         })?;
-        build_direct_tasks(&target, dest_dir)
+        match probe_direct_download(url).await {
+            Err(error) => Err(error),
+            Ok(Some(probed)) => build_direct_tasks(&probed, dest_dir),
+            Ok(None) => build_direct_tasks(&target, dest_dir),
+        }
     }
 }
 
@@ -769,7 +814,7 @@ mod tests {
             "https://printer.local/file",
         ] {
             assert!(
-                probe_direct_download(url).await.is_none(),
+                probe_direct_download(url).await.unwrap().is_none(),
                 "el sondeo debe rechazar {url}"
             );
         }
@@ -777,7 +822,10 @@ mod tests {
         let non_https_url = format!("{}://example.com/file", "http");
         let parsed_non_https = Url::parse(&non_https_url).unwrap();
         assert!(validate_probe_url(&parsed_non_https).await.is_none());
-        assert!(probe_direct_download(&non_https_url).await.is_none());
+        assert!(probe_direct_download(&non_https_url)
+            .await
+            .unwrap()
+            .is_none());
 
         assert!(is_forbidden_host_name("localhost"));
         assert!(is_forbidden_host_name("foo.local"));
@@ -787,6 +835,44 @@ mod tests {
         assert!(is_forbidden_ip("192.168.0.1".parse().unwrap()));
         assert!(is_forbidden_ip("fe80::1".parse().unwrap()));
         assert!(!is_forbidden_ip("8.8.8.8".parse().unwrap()));
+    }
+
+    #[test]
+    fn test_rejects_unexpected_html_content_type_for_binary_files() {
+        for path in [
+            Path::new("C:/Descargas/archivo.rar"),
+            Path::new("C:/Descargas/archivo.zip"),
+            Path::new("C:/Descargas/video.mp4"),
+            Path::new("C:/Descargas/paquete.7z"),
+        ] {
+            assert!(
+                is_unexpected_html_response(Some("text/html; charset=utf-8"), path),
+                "debería rechazar HTML para {}",
+                path.display()
+            );
+            assert!(
+                is_unexpected_html_response(Some("application/xhtml+xml"), path),
+                "debería rechazar XHTML para {}",
+                path.display()
+            );
+            assert!(
+                !is_unexpected_html_response(Some("application/octet-stream"), path),
+                "debería permitir binario para {}",
+                path.display()
+            );
+            assert!(!is_unexpected_html_response(None, path));
+        }
+        for html_path in [
+            Path::new("C:/Descargas/pagina.html"),
+            Path::new("C:/Descargas/pagina.htm"),
+            Path::new("C:/Descargas/pagina.xhtml"),
+        ] {
+            assert!(
+                !is_unexpected_html_response(Some("text/html; charset=utf-8"), html_path),
+                "debería permitir HTML legítimo para {}",
+                html_path.display()
+            );
+        }
     }
 
     fn futures_lite_block_on<F: std::future::Future>(future: F) -> F::Output {
