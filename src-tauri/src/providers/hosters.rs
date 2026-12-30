@@ -42,7 +42,8 @@ const BUNKR_DOMAINS: &[&str] = &[
     "bunkr.red",
     "bunkr.site",
 ];
-const BUZZHEAVIER_DOMAINS: &[&str] = &["buzzheavier.com", "bzzhr.co", "fuckingfast.net"];
+const BUZZHEAVIER_DOMAINS: &[&str] = &["buzzheavier.com", "bzzhr.co"];
+const FUCKINGFAST_DOMAINS: &[&str] = &["fuckingfast.co", "fuckingfast.net"];
 const RESOLVE_CANCELLED_MESSAGE: &str = "Resolución cancelada.";
 
 fn hoster_client() -> Client {
@@ -2033,6 +2034,236 @@ impl PlatformProvider for BuzzheavierProvider {
     }
 }
 
+/* ------------------------------ FuckingFast ----------------------------- */
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FuckingFastTarget {
+    pub id: String,
+    pub page_url: String,
+    pub fragment_filename: Option<String>,
+    pub is_direct_dl: bool,
+}
+
+fn parse_fuckingfast_url(url: &str) -> Option<FuckingFastTarget> {
+    let parsed = Url::parse(url.trim()).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if !host_matches(&host, FUCKINGFAST_DOMAINS) {
+        return None;
+    }
+    let segments: Vec<&str> = parsed
+        .path_segments()?
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    let (id, is_direct_dl) = if segments.first().copied() == Some("dl") {
+        (segments.get(1).copied()?, true)
+    } else {
+        (segments.first().copied()?, false)
+    };
+    if !valid_id(id) {
+        return None;
+    }
+    let raw_fragment = parsed.fragment().unwrap_or("").trim();
+    let fragment_filename = if raw_fragment.is_empty() {
+        None
+    } else {
+        let decoded = percent_decode(raw_fragment);
+        let cleaned = sanitize_download_filename(&decoded, &format!("fuckingfast_{id}"));
+        (!cleaned.is_empty()).then_some(cleaned)
+    };
+    let mut page = parsed.clone();
+    page.set_fragment(None);
+    Some(FuckingFastTarget {
+        id: id.to_string(),
+        page_url: page.to_string(),
+        fragment_filename,
+        is_direct_dl,
+    })
+}
+
+fn extract_fuckingfast_window_open_url(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut cursor = 0usize;
+    while let Some(relative) = lower[cursor..].find("window.open") {
+        let call_start = cursor + relative + "window.open".len();
+        cursor = call_start;
+        let trimmed = html[call_start..].trim_start();
+        let Some(after_paren) = trimmed.strip_prefix('(') else {
+            continue;
+        };
+        let value_part = after_paren.trim_start();
+        let Some(first) = value_part.chars().next() else {
+            continue;
+        };
+        if first != '"' && first != '\'' {
+            continue;
+        }
+        let remainder = &value_part[1..];
+        let Some(end) = remainder.find(first) else {
+            continue;
+        };
+        let candidate = html_unescape(&remainder[..end]);
+        let candidate = candidate.trim();
+        if candidate.to_ascii_lowercase().contains("/dl/")
+            && validate_extracted_https_url(candidate)
+        {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+/// Extrae la URL directa de descarga desde window.open o enlaces /dl/ del HTML.
+pub fn parse_fuckingfast_download_url(html: &str) -> Option<String> {
+    if let Some(url) = extract_fuckingfast_window_open_url(html) {
+        return Some(url);
+    }
+    find_https_urls_in_text(html)
+        .into_iter()
+        .find(|url| url.to_ascii_lowercase().contains("/dl/") && validate_extracted_https_url(url))
+}
+
+fn extract_fuckingfast_meta_title(html: &str) -> Option<String> {
+    for tag in html_tags(html) {
+        let is_title_meta = extract_html_attr(tag, "name")
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("title"));
+        if is_title_meta {
+            if let Some(content) = extract_html_attr(tag, "content") {
+                let trimmed = content.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    html_title(html)
+}
+
+fn strip_fuckingfast_title_suffix(title: &str) -> String {
+    let trimmed = title.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let suffix = " - fuckingfast";
+    if lower.ends_with(suffix) {
+        trimmed[..trimmed.len() - suffix.len()].trim().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub struct FuckingFastProvider {
+    client: Client,
+}
+
+impl FuckingFastProvider {
+    pub fn new() -> Self {
+        Self {
+            client: hoster_client(),
+        }
+    }
+}
+
+impl Default for FuckingFastProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl PlatformProvider for FuckingFastProvider {
+    fn name(&self) -> &'static str {
+        "FuckingFast"
+    }
+
+    fn can_handle(&self, url: &str) -> bool {
+        parse_fuckingfast_url(url).is_some()
+    }
+
+    async fn resolve_tasks(
+        &self,
+        url: &str,
+        dest_dir: &str,
+        _auth_token: Option<&str>,
+    ) -> Result<Vec<DownloadTask>, String> {
+        let dest_dir = dest_dir.trim();
+        if dest_dir.is_empty() {
+            return Err(
+                "Selecciona una carpeta de destino antes de agregar descargas.".to_string(),
+            );
+        }
+        let target = parse_fuckingfast_url(url)
+            .ok_or_else(|| "La URL no corresponde a un archivo de FuckingFast.".to_string())?;
+        let html = if target.is_direct_dl {
+            None
+        } else {
+            let response = self
+                .client
+                .get(&target.page_url)
+                .header(USER_AGENT, HOSTER_USER_AGENT)
+                .send()
+                .await
+                .map_err(|error| {
+                    format!(
+                        "No se pudo conectar con FuckingFast: {}",
+                        error.without_url()
+                    )
+                })?;
+            let status = response.status();
+            if !status.is_success() {
+                return Err(format!("FuckingFast respondió HTTP {}.", status.as_u16()));
+            }
+            Some(response.text().await.map_err(|error| {
+                format!(
+                    "No se pudo leer la página de FuckingFast: {}",
+                    error.without_url()
+                )
+            })?)
+        };
+        let direct_url = if target.is_direct_dl {
+            target.page_url.clone()
+        } else {
+            html.as_deref()
+                .and_then(parse_fuckingfast_download_url)
+                .ok_or_else(|| "No se encontró el enlace de descarga de FuckingFast.".to_string())?
+        };
+        if !validate_extracted_https_url(&direct_url) {
+            return Err("FuckingFast devolvió un enlace de descarga no HTTPS.".to_string());
+        }
+        let fallback = format!("fuckingfast_{}", target.id);
+        let fragment_name = target
+            .fragment_filename
+            .as_deref()
+            .map(|name| sanitize_download_filename(name, &fallback))
+            .filter(|name| name.contains('.') && !name.trim().is_empty());
+        let file_name = if let Some(name) = fragment_name {
+            name
+        } else {
+            let title_name = html
+                .as_deref()
+                .and_then(extract_fuckingfast_meta_title)
+                .map(|raw| strip_fuckingfast_title_suffix(&raw))
+                .filter(|stripped| !stripped.is_empty())
+                .map(|stripped| sanitize_download_filename(&stripped, &fallback));
+            title_name.unwrap_or_else(|| filename_from_url(&direct_url, &fallback))
+        };
+        let title = stem_of(&file_name);
+        Ok(vec![build_host_task(
+            "FuckingFast",
+            direct_url,
+            title.clone(),
+            file_name,
+            Path::new(dest_dir),
+            with_user_agent(&[("Referer", target.page_url.as_str())]),
+            format!("fuckingfast-{}", target.id),
+            title,
+            1,
+            1,
+            now_unix_secs(),
+        )])
+    }
+}
+
 /* --------------------------------- Bunkr -------------------------------- */
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3024,7 +3255,6 @@ mod tests {
         let buzzheavier = BuzzheavierProvider::new();
         assert!(buzzheavier.can_handle("https://buzzheavier.com/abc123"));
         assert!(buzzheavier.can_handle("https://bzzhr.co/def456"));
-        assert!(buzzheavier.can_handle("https://fuckingfast.net/dl/ghi789"));
         assert!(!buzzheavier.can_handle("http://buzzheavier.com/abc123"));
         assert!(!buzzheavier.can_handle("https://buzzheavier.com/"));
 
@@ -3253,5 +3483,91 @@ mod tests {
             "https://qiwi.gg/file/xyz789"
         )
         .is_none());
+    }
+
+    #[test]
+    fn test_parses_fuckingfast_urls_and_fragment_filenames() {
+        let target =
+            parse_fuckingfast_url("https://fuckingfast.co/abc12345#MiJuego.part01.rar").unwrap();
+        assert_eq!(target.id, "abc12345");
+        assert_eq!(target.page_url, "https://fuckingfast.co/abc12345");
+        assert_eq!(
+            target.fragment_filename.as_deref(),
+            Some("MiJuego.part01.rar")
+        );
+        assert!(!target.is_direct_dl);
+
+        let direct = parse_fuckingfast_url("https://fuckingfast.net/dl/xyz123").unwrap();
+        assert_eq!(direct.id, "xyz123");
+        assert_eq!(direct.page_url, "https://fuckingfast.net/dl/xyz123");
+        assert_eq!(direct.fragment_filename, None);
+        assert!(direct.is_direct_dl);
+
+        let unsafe_fragment =
+            parse_fuckingfast_url("https://fuckingfast.co/abc12345#..%2F..%2Fevil.rar").unwrap();
+        let fragment_name = unsafe_fragment.fragment_filename.unwrap();
+        assert!(!fragment_name.contains(".."));
+        assert!(!fragment_name.contains('/'));
+        assert!(!fragment_name.contains('\\'));
+        assert!(fragment_name.ends_with(".rar"));
+
+        for url in [
+            "http://fuckingfast.co/abc12345",
+            "https://fuckingfast.co.evil.example/abc12345",
+            "https://evilfuckingfast.co/abc12345",
+            "https://fuckingfast.co/",
+            "https://fuckingfast.co/dl/",
+        ] {
+            assert!(
+                parse_fuckingfast_url(url).is_none(),
+                "debería rechazar: {url}"
+            );
+        }
+
+        let provider = FuckingFastProvider::new();
+        assert!(provider.can_handle("https://fuckingfast.co/abc12345#MiJuego.part01.rar"));
+        assert!(provider.can_handle("https://fuckingfast.net/dl/xyz123"));
+        assert!(!provider.can_handle("https://fuckingfast.co.evil.example/abc12345"));
+        assert!(!provider.can_handle("http://fuckingfast.co/abc12345"));
+    }
+
+    #[test]
+    fn test_extracts_fuckingfast_window_open_download_url() {
+        let html_double = r#"<script>window.open("https://fuckingfast.co/dl/xyz123")</script>"#;
+        assert_eq!(
+            parse_fuckingfast_download_url(html_double).as_deref(),
+            Some("https://fuckingfast.co/dl/xyz123")
+        );
+        let html_single = r#"<script>window.open('https://fuckingfast.net/dl/abc456')</script>"#;
+        assert_eq!(
+            parse_fuckingfast_download_url(html_single).as_deref(),
+            Some("https://fuckingfast.net/dl/abc456")
+        );
+        let html_fallback = r#"<a href="https://fuckingfast.co/dl/fallback789">Descargar</a>"#;
+        assert_eq!(
+            parse_fuckingfast_download_url(html_fallback).as_deref(),
+            Some("https://fuckingfast.co/dl/fallback789")
+        );
+        let html_window_priority = r#"
+            <a href="https://fuckingfast.co/dl/fallback111">Descargar</a>
+            <script>window.open("https://fuckingfast.co/dl/window222")</script>
+        "#;
+        assert_eq!(
+            parse_fuckingfast_download_url(html_window_priority).as_deref(),
+            Some("https://fuckingfast.co/dl/window222")
+        );
+
+        for blocked in [
+            r#"<script>window.open("http://fuckingfast.co/dl/xyz123")</script>"#,
+            r#"<script>window.open("https://127.0.0.1/dl/xyz123")</script>"#,
+            r#"<script>window.open("https://localhost/dl/xyz123")</script>"#,
+            r#"<a href="http://fuckingfast.co/dl/xyz123">Descargar</a>"#,
+            r#"<a href="https://169.254.169.254/dl/xyz123">Descargar</a>"#,
+        ] {
+            assert!(
+                parse_fuckingfast_download_url(blocked).is_none(),
+                "debería rechazar: {blocked}"
+            );
+        }
     }
 }

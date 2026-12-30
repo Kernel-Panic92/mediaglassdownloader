@@ -17,8 +17,8 @@ use crate::providers::direct::{
     build_direct_tasks, parse_direct_url, probe_direct_download, DirectHttpProvider,
 };
 use crate::providers::hosters::{
-    BunkrProvider, BuzzheavierProvider, DropboxProvider, GDriveProvider, GofileProvider,
-    KrakenfilesProvider, MediaFireProvider, PixeldrainProvider, QiwiProvider,
+    BunkrProvider, BuzzheavierProvider, DropboxProvider, FuckingFastProvider, GDriveProvider,
+    GofileProvider, KrakenfilesProvider, MediaFireProvider, PixeldrainProvider, QiwiProvider,
 };
 use crate::providers::mega::MegaProvider;
 use crate::providers::pixiv::PixivProvider;
@@ -43,6 +43,7 @@ pub fn platform_folder_name(provider: &str) -> Option<&'static str> {
         "google drive" | "googledrive" | "gdrive" => Some("Google Drive"),
         "dropbox" => Some("Dropbox"),
         "buzzheavier" => Some("Buzzheavier"),
+        "fuckingfast" => Some("FuckingFast"),
         "bunkr" => Some("Bunkr"),
         "krakenfiles" => Some("Krakenfiles"),
         "qiwi" => Some("Qiwi"),
@@ -256,6 +257,7 @@ impl ProviderRegistry {
         registry.register(Box::new(GDriveProvider::new()));
         registry.register(Box::new(DropboxProvider::new()));
         registry.register(Box::new(BuzzheavierProvider::new()));
+        registry.register(Box::new(FuckingFastProvider::new()));
         registry.register(Box::new(BunkrProvider::new()));
         registry.register(Box::new(KrakenfilesProvider::new()));
         registry.register(Box::new(QiwiProvider::new()));
