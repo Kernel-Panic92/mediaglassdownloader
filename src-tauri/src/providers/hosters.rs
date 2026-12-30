@@ -8,7 +8,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_DISPOSITION, COOKIE, RANGE, USER_AGENT};
+use reqwest::header::{
+    ACCEPT, AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_TYPE, COOKIE, RANGE, USER_AGENT,
+};
 use reqwest::Client;
 use serde_json::Value;
 use url::Url;
@@ -16,7 +18,7 @@ use uuid::Uuid;
 
 use crate::models::{now_unix_secs, DownloadTask, TaskStatus};
 use crate::providers::pixiv::sanitize_component;
-use crate::providers::PlatformProvider;
+use crate::providers::{PlatformProvider, ResolveContext};
 
 const HOSTER_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 MediaGlass/0.6";
@@ -25,12 +27,30 @@ const HOSTER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const PIXELDRAIN_API: &str = "https://pixeldrain.com/api";
 const GOFILE_API: &str = "https://api.gofile.io";
 const GDRIVE_DOWNLOAD_BASE: &str = "https://drive.usercontent.google.com/download";
+const MEDIAFIRE_FOLDER_API: &str = "https://www.mediafire.com/api/1.5/folder/get_content.php";
+const MEDIAFIRE_MAX_CHUNKS: u32 = 100;
+const MEDIAFIRE_MAX_FOLDERS: usize = 100;
+const MEDIAFIRE_MAX_ITEMS: usize = 500;
+const BUNKR_MAX_ITEMS: usize = 200;
+const BUNKR_DOMAINS: &[&str] = &[
+    "bunkr.cr",
+    "bunkr.si",
+    "bunkr.sk",
+    "bunkr.ph",
+    "bunkr.black",
+    "bunkr.ac",
+    "bunkr.red",
+    "bunkr.site",
+];
+const BUZZHEAVIER_DOMAINS: &[&str] = &["buzzheavier.com", "bzzhr.co", "fuckingfast.net"];
+const RESOLVE_CANCELLED_MESSAGE: &str = "Resolución cancelada.";
 
 fn hoster_client() -> Client {
     Client::builder()
         .connect_timeout(HOSTER_CONNECT_TIMEOUT)
         .timeout(HOSTER_TIMEOUT)
         .redirect(reqwest::redirect::Policy::limited(10))
+        .https_only(true)
         .build()
         .unwrap_or_else(|_| Client::new())
 }
@@ -82,6 +102,233 @@ fn html_unescape(text: &str) -> String {
         .replace("&gt;", ">")
         .trim()
         .to_string()
+}
+
+fn is_blocked_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || octets[0] == 0
+        || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+}
+
+fn is_blocked_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    if ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_unique_local()
+        || ip.is_unicast_link_local()
+        || ip.is_multicast()
+    {
+        return true;
+    }
+    ip.to_ipv4_mapped().is_some_and(is_blocked_ipv4)
+}
+
+/// Valida URLs extraídas de HTML/JSON: solo HTTPS y sin destinos SSRF locales.
+pub fn validate_extracted_https_url(raw: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+    {
+        return false;
+    }
+    match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => !is_blocked_ipv4(ip),
+        Some(url::Host::Ipv6(ip)) => !is_blocked_ipv6(ip),
+        Some(url::Host::Domain(domain)) => {
+            let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+            !domain.is_empty()
+                && domain != "localhost"
+                && !domain.ends_with(".localhost")
+                && !domain.ends_with(".local")
+        }
+        None => false,
+    }
+}
+
+fn html_tags(html: &str) -> Vec<&str> {
+    let mut tags = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(relative) = html[cursor..].find('<') {
+        let start = cursor + relative;
+        let Some(end_relative) = html[start..].find('>') else {
+            break;
+        };
+        let end = start + end_relative + 1;
+        tags.push(&html[start..end]);
+        cursor = end;
+    }
+    tags
+}
+
+fn extract_attribute_values(html: &str, attributes: &[&str]) -> Vec<String> {
+    let mut values = Vec::new();
+    for tag in html_tags(html) {
+        for attribute in attributes {
+            if let Some(value) = extract_html_attr(tag, attribute) {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    values.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+    values
+}
+
+fn find_https_urls_in_text(text: &str) -> Vec<String> {
+    let normalized = text.replace("\\/", "/").replace("\\u0026", "&");
+    let lower = normalized.to_ascii_lowercase();
+    let bytes = normalized.as_bytes();
+    let mut urls = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(relative) = lower[cursor..].find("https://") {
+        let start = cursor + relative;
+        let mut end = start + "https://".len();
+        while end < bytes.len() {
+            let byte = bytes[end];
+            if byte.is_ascii_whitespace()
+                || matches!(
+                    byte,
+                    b'"' | b'\'' | b'<' | b'>' | b')' | b']' | b'}' | b'\\' | b';' | b','
+                )
+            {
+                break;
+            }
+            end += 1;
+        }
+        let candidate = html_unescape(&normalized[start..end])
+            .trim_end_matches(['.', ',', ';'])
+            .to_string();
+        if !candidate.is_empty() && !urls.contains(&candidate) {
+            urls.push(candidate);
+        }
+        cursor = end.max(start + 1);
+    }
+    urls
+}
+
+fn html_title(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let start = lower.find("<title")?;
+    let content_start = lower[start..].find('>').map(|offset| start + offset + 1)?;
+    let content_end = lower[content_start..]
+        .find("</title>")
+        .map(|offset| content_start + offset)?;
+    let title = html_unescape(&html[content_start..content_end]);
+    if title.is_empty() {
+        None
+    } else {
+        Some(title)
+    }
+}
+
+fn extract_download_filename_from_html(html: &str) -> Option<String> {
+    for tag in html_tags(html) {
+        if let Some(value) = extract_html_attr(tag, "download") {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some(html_unescape(trimmed));
+            }
+        }
+    }
+    None
+}
+
+fn sanitize_download_filename(raw: &str, fallback: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+    let decoded = percent_decode(base);
+    let cleaned = sanitize_component(&decoded, fallback);
+    if cleaned.is_empty() || cleaned == "sin_titulo" {
+        sanitize_component(fallback, "archivo")
+    } else {
+        cleaned
+    }
+}
+
+fn filename_from_url(url: &str, fallback: &str) -> String {
+    let Ok(parsed) = Url::parse(url) else {
+        return sanitize_component(fallback, "archivo");
+    };
+    let last = parsed
+        .path()
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("");
+    let decoded = percent_decode(last);
+    if decoded.contains('.') && !decoded.trim_start_matches('.').is_empty() {
+        let cleaned = sanitize_download_filename(&decoded, fallback);
+        if !cleaned.is_empty() && cleaned != "sin_titulo" {
+            return cleaned;
+        }
+    }
+    sanitize_component(fallback, "archivo")
+}
+
+fn is_probable_media_url(url: &str) -> bool {
+    let Ok(parsed) = Url::parse(url) else {
+        return false;
+    };
+    let lower = parsed.path().to_ascii_lowercase();
+    let last = lower.rsplit('/').next().unwrap_or("");
+    if last.is_empty() || !last.contains('.') {
+        return false;
+    }
+    !matches!(
+        last.rsplit_once('.').map(|(_, ext)| ext).unwrap_or(""),
+        "html" | "htm" | "css" | "js" | "mjs" | "svg" | "ico" | "woff" | "woff2" | "ttf"
+    )
+}
+
+fn resolve_url_against(base_url: &str, raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.starts_with('#') || raw.to_ascii_lowercase().starts_with("javascript:")
+    {
+        return None;
+    }
+    if raw.to_ascii_lowercase().starts_with("https://") {
+        return Some(raw.to_string());
+    }
+    if raw.to_ascii_lowercase().starts_with("http://") {
+        return None;
+    }
+    let base = Url::parse(base_url).ok()?;
+    let joined = base.join(raw).ok()?;
+    (joined.scheme() == "https").then(|| joined.to_string())
+}
+
+fn pick_media_url(candidates: &[String], page_url: &str) -> Option<String> {
+    let page_without_query = page_url.split(['?', '#']).next().unwrap_or(page_url);
+    let valid: Vec<&String> = candidates
+        .iter()
+        .filter(|candidate| validate_extracted_https_url(candidate))
+        .filter(|candidate| {
+            candidate.split(['?', '#']).next().unwrap_or(candidate) != page_without_query
+        })
+        .collect();
+    valid
+        .iter()
+        .copied()
+        .find(|candidate| is_probable_media_url(candidate))
+        .or_else(|| valid.first().copied())
+        .cloned()
 }
 
 fn stem_of(file_name: &str) -> String {
@@ -185,6 +432,7 @@ fn with_user_agent(extra: &[(&str, &str)]) -> HashMap<String, String> {
 pub struct MediaFireTarget {
     pub key: String,
     pub page_url: String,
+    pub is_folder: bool,
 }
 
 fn parse_mediafire_url(url: &str) -> Option<MediaFireTarget> {
@@ -200,8 +448,9 @@ fn parse_mediafire_url(url: &str) -> Option<MediaFireTarget> {
         .path_segments()?
         .filter(|segment| !segment.is_empty())
         .collect();
-    let key = match segments.first().copied() {
-        Some("file") | Some("file_premium") => segments.get(1).copied()?,
+    let (key, is_folder) = match segments.first().copied() {
+        Some("file") | Some("file_premium") => (segments.get(1).copied()?, false),
+        Some("folder") => (segments.get(1).copied()?, true),
         _ => return None,
     };
     if !valid_id(key) {
@@ -210,6 +459,7 @@ fn parse_mediafire_url(url: &str) -> Option<MediaFireTarget> {
     Some(MediaFireTarget {
         key: key.to_string(),
         page_url: parsed.to_string(),
+        is_folder,
     })
 }
 
@@ -330,6 +580,156 @@ pub fn parse_mediafire_file_name(html: &str, download_url: &str, key: &str) -> S
     format!("mediafire_{}", sanitize_component(key, "archivo"))
 }
 
+/// URL de la API pública de contenido de carpetas de MediaFire.
+pub fn mediafire_folder_api_url(folder_key: &str, chunk: u32) -> String {
+    format!(
+        "{MEDIAFIRE_FOLDER_API}?content_type=files&folder_key={folder_key}&response_format=json&chunk={chunk}"
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaFireFolderFile {
+    pub key: String,
+    pub name: String,
+    pub page_url: String,
+    pub size: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaFireFolderRef {
+    pub key: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MediaFireFolderPage {
+    pub files: Vec<MediaFireFolderFile>,
+    pub folders: Vec<MediaFireFolderRef>,
+    pub more_chunks: bool,
+}
+
+fn json_optional_size(value: Option<&Value>) -> Option<u64> {
+    match value? {
+        Value::String(text) => text.trim().parse::<u64>().ok(),
+        Value::Number(number) => number.as_u64(),
+        _ => None,
+    }
+}
+
+/// Parsea una página JSON de folder/get_content de MediaFire.
+pub fn parse_mediafire_folder_page(json: &str) -> Result<MediaFireFolderPage, String> {
+    let value: Value = serde_json::from_str(json)
+        .map_err(|error| format!("MediaFire devolvió un JSON inválido: {error}"))?;
+    let response = value
+        .get("response")
+        .ok_or_else(|| "La respuesta de MediaFire no contiene 'response'.".to_string())?;
+    if let Some(result) = response.get("result").and_then(Value::as_str) {
+        if !result.eq_ignore_ascii_case("success") {
+            let message = response
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("error desconocido");
+            return Err(format!("MediaFire devolvió un error: {message}"));
+        }
+    }
+    let content = response
+        .get("folder_content")
+        .ok_or_else(|| "La respuesta de MediaFire no contiene la carpeta.".to_string())?;
+
+    let mut files = Vec::new();
+    if let Some(items) = content.get("files").and_then(Value::as_array) {
+        for file in items {
+            let Some(key) = file
+                .get("quickkey")
+                .and_then(value_as_string)
+                .filter(|key| valid_id(key))
+            else {
+                continue;
+            };
+            let name = file
+                .get("filename")
+                .and_then(value_as_string)
+                .or_else(|| file.get("name").and_then(value_as_string))
+                .unwrap_or_else(|| format!("mediafire_{key}"));
+            let Some(page_url) = file
+                .pointer("/links/normal_download")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|url| validate_extracted_https_url(url))
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            let Some(host) = Url::parse(&page_url)
+                .ok()
+                .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+            else {
+                continue;
+            };
+            if !host_matches(&host, &["mediafire.com"]) {
+                continue;
+            }
+            files.push(MediaFireFolderFile {
+                key,
+                name,
+                page_url,
+                size: json_optional_size(file.get("size")),
+            });
+        }
+    }
+
+    let mut folders = Vec::new();
+    if let Some(items) = content.get("folders").and_then(Value::as_array) {
+        for folder in items {
+            let Some(key) = folder
+                .get("folderkey")
+                .and_then(value_as_string)
+                .filter(|key| valid_id(key))
+            else {
+                continue;
+            };
+            let name = folder
+                .get("name")
+                .and_then(value_as_string)
+                .unwrap_or_else(|| key.clone());
+            folders.push(MediaFireFolderRef { key, name });
+        }
+    }
+
+    let more_chunks = match content.get("more_chunks") {
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::String(text)) => text.trim().eq_ignore_ascii_case("yes"),
+        Some(Value::Number(number)) => number.as_u64().is_some_and(|value| value > 0),
+        _ => false,
+    };
+
+    Ok(MediaFireFolderPage {
+        files,
+        folders,
+        more_chunks,
+    })
+}
+
+struct ResolvedMediaFireFile {
+    key: String,
+    name: String,
+    direct_url: String,
+    referer: String,
+    size: Option<u64>,
+}
+
+fn is_mediafire_direct_download_url(url: &str) -> bool {
+    let Ok(parsed) = Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    host_matches(&host, &["mediafire.com"])
+        && (host != "mediafire.com" && host != "www.mediafire.com"
+            || parsed.path().to_ascii_lowercase().starts_with("/download/"))
+}
+
 pub struct MediaFireProvider {
     client: Client,
 }
@@ -339,6 +739,279 @@ impl MediaFireProvider {
         Self {
             client: hoster_client(),
         }
+    }
+
+    async fn fetch_mediafire_page(&self, page_url: &str) -> Result<String, String> {
+        let response = self
+            .client
+            .get(page_url)
+            .header(USER_AGENT, HOSTER_USER_AGENT)
+            .send()
+            .await
+            .map_err(|error| {
+                format!("No se pudo conectar con MediaFire: {}", error.without_url())
+            })?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(format!("MediaFire respondió HTTP {}.", status.as_u16()));
+        }
+        response.text().await.map_err(|error| {
+            format!(
+                "No se pudo leer la página de MediaFire: {}",
+                error.without_url()
+            )
+        })
+    }
+
+    async fn resolve_folder_file(
+        &self,
+        file: &MediaFireFolderFile,
+    ) -> Result<ResolvedMediaFireFile, String> {
+        if !validate_extracted_https_url(&file.page_url) {
+            return Err("MediaFire devolvió un enlace de archivo no HTTPS.".to_string());
+        }
+        if is_mediafire_direct_download_url(&file.page_url) {
+            return Ok(ResolvedMediaFireFile {
+                key: file.key.clone(),
+                name: file.name.clone(),
+                direct_url: file.page_url.clone(),
+                referer: "https://www.mediafire.com/".to_string(),
+                size: file.size,
+            });
+        }
+        let html = self.fetch_mediafire_page(&file.page_url).await?;
+        let direct_url = parse_mediafire_download_url(&html).ok_or_else(|| {
+            "No se encontró el enlace de descarga de MediaFire en la página.".to_string()
+        })?;
+        if !validate_extracted_https_url(&direct_url) {
+            return Err("MediaFire devolvió un enlace de descarga no HTTPS.".to_string());
+        }
+        let name = if file.name.trim().is_empty() {
+            parse_mediafire_file_name(&html, &direct_url, &file.key)
+        } else {
+            file.name.clone()
+        };
+        Ok(ResolvedMediaFireFile {
+            key: file.key.clone(),
+            name,
+            direct_url,
+            referer: file.page_url.clone(),
+            size: file.size,
+        })
+    }
+
+    async fn resolve_folder(
+        &self,
+        target: &MediaFireTarget,
+        dest_dir: &str,
+        context: Option<&ResolveContext>,
+    ) -> Result<Vec<DownloadTask>, String> {
+        let root_title = Url::parse(&target.page_url)
+            .ok()
+            .and_then(|url| {
+                let segments: Vec<&str> = url
+                    .path_segments()?
+                    .filter(|segment| !segment.is_empty())
+                    .collect();
+                segments
+                    .get(2)
+                    .map(|name| percent_decode(name))
+                    .filter(|name| !name.trim().is_empty())
+            })
+            .unwrap_or_else(|| format!("MediaFire {}", target.key));
+
+        let mut pending_folders = vec![(target.key.clone(), 0usize)];
+        let mut visited_folders = HashSet::new();
+        let mut pages_fetched = 0usize;
+        let mut resolved = Vec::new();
+        let mut last_error: Option<String> = None;
+
+        while let Some((folder_key, depth)) = pending_folders.pop() {
+            if resolved.len() >= MEDIAFIRE_MAX_ITEMS {
+                break;
+            }
+            if !visited_folders.insert(folder_key.clone()) {
+                continue;
+            }
+            if visited_folders.len() > MEDIAFIRE_MAX_FOLDERS {
+                break;
+            }
+            let mut chunk = 1u32;
+            loop {
+                if pages_fetched >= MEDIAFIRE_MAX_CHUNKS as usize {
+                    break;
+                }
+                if let Some(ctx) = context {
+                    if ctx.is_cancelled() {
+                        return Err(RESOLVE_CANCELLED_MESSAGE.to_string());
+                    }
+                    ctx.report_progress(
+                        Some(&format!(
+                            "MediaFire: leyendo carpeta {folder_key} (página {chunk})..."
+                        )),
+                        Some(resolved.len()),
+                    );
+                }
+                pages_fetched += 1;
+                let api_url = mediafire_folder_api_url(&folder_key, chunk);
+                let response = self
+                    .client
+                    .get(&api_url)
+                    .header(USER_AGENT, HOSTER_USER_AGENT)
+                    .header(ACCEPT, "application/json")
+                    .send()
+                    .await
+                    .map_err(|error| {
+                        format!("No se pudo conectar con MediaFire: {}", error.without_url())
+                    })?;
+                let status = response.status();
+                if !status.is_success() {
+                    return Err(format!(
+                        "MediaFire respondió HTTP {} al consultar la carpeta.",
+                        status.as_u16()
+                    ));
+                }
+                let text = response.text().await.map_err(|error| {
+                    format!(
+                        "No se pudo leer la respuesta de MediaFire: {}",
+                        error.without_url()
+                    )
+                })?;
+                let page = parse_mediafire_folder_page(&text)?;
+
+                for file in page.files {
+                    if resolved.len() >= MEDIAFIRE_MAX_ITEMS {
+                        break;
+                    }
+                    if let Some(ctx) = context {
+                        if ctx.is_cancelled() {
+                            return Err(RESOLVE_CANCELLED_MESSAGE.to_string());
+                        }
+                    }
+                    match self.resolve_folder_file(&file).await {
+                        Ok(item) => {
+                            resolved.push(item);
+                            if let Some(ctx) = context {
+                                ctx.report_progress(
+                                    Some(&format!(
+                                        "MediaFire: {} archivos encontrados...",
+                                        resolved.len()
+                                    )),
+                                    Some(resolved.len()),
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            last_error = Some(error);
+                        }
+                    }
+                }
+
+                if depth == 0 {
+                    for subfolder in page.folders {
+                        if visited_folders.len() + pending_folders.len() >= MEDIAFIRE_MAX_FOLDERS {
+                            break;
+                        }
+                        pending_folders.push((subfolder.key, 1));
+                    }
+                }
+
+                if page.more_chunks && chunk < MEDIAFIRE_MAX_CHUNKS {
+                    chunk += 1;
+                } else {
+                    break;
+                }
+                if let Some(ctx) = context {
+                    if ctx.is_cancelled() {
+                        return Err(RESOLVE_CANCELLED_MESSAGE.to_string());
+                    }
+                }
+            }
+        }
+
+        if resolved.is_empty() {
+            return Err(last_error.unwrap_or_else(|| {
+                "No se encontraron archivos descargables en la carpeta de MediaFire.".to_string()
+            }));
+        }
+
+        let total = resolved.len();
+        let created_at = now_unix_secs();
+        let mut used_names = HashSet::new();
+        let mut tasks = Vec::with_capacity(total);
+        for (index, item) in resolved.into_iter().enumerate() {
+            let file_name = unique_file_name(
+                &item.name,
+                &mut used_names,
+                &format!("mediafire_{}", item.key),
+            );
+            let mut task = build_host_task(
+                "MediaFire",
+                item.direct_url,
+                stem_of(&file_name),
+                file_name,
+                Path::new(dest_dir),
+                with_user_agent(&[("Referer", item.referer.as_str())]),
+                format!("mediafire-folder-{}", target.key),
+                root_title.clone(),
+                (index + 1) as u32,
+                total as u32,
+                created_at,
+            );
+            task.total_bytes = item.size;
+            tasks.push(task);
+        }
+        Ok(tasks)
+    }
+
+    async fn resolve_url(
+        &self,
+        url: &str,
+        dest_dir: &str,
+        context: Option<&ResolveContext>,
+    ) -> Result<Vec<DownloadTask>, String> {
+        let dest_dir = dest_dir.trim();
+        if dest_dir.is_empty() {
+            return Err(
+                "Selecciona una carpeta de destino antes de agregar descargas.".to_string(),
+            );
+        }
+        if context.is_some_and(ResolveContext::is_cancelled) {
+            return Err(RESOLVE_CANCELLED_MESSAGE.to_string());
+        }
+        let target = parse_mediafire_url(url).ok_or_else(|| {
+            "La URL no corresponde a un archivo o carpeta de MediaFire.".to_string()
+        })?;
+        if target.is_folder {
+            return self.resolve_folder(&target, dest_dir, context).await;
+        }
+        let html = self.fetch_mediafire_page(&target.page_url).await?;
+        if context.is_some_and(ResolveContext::is_cancelled) {
+            return Err(RESOLVE_CANCELLED_MESSAGE.to_string());
+        }
+        let download_url = parse_mediafire_download_url(&html).ok_or_else(|| {
+            "No se encontró el enlace de descarga de MediaFire en la página.".to_string()
+        })?;
+        if !validate_extracted_https_url(&download_url) {
+            return Err("MediaFire devolvió un enlace de descarga no HTTPS.".to_string());
+        }
+        let file_name = parse_mediafire_file_name(&html, &download_url, &target.key);
+        let title = stem_of(&file_name);
+        let created_at = now_unix_secs();
+        let headers = with_user_agent(&[("Referer", target.page_url.as_str())]);
+        Ok(vec![build_host_task(
+            "MediaFire",
+            download_url,
+            title.clone(),
+            file_name,
+            Path::new(dest_dir),
+            headers,
+            format!("mediafire-{}", target.key),
+            title,
+            1,
+            1,
+            created_at,
+        )])
     }
 }
 
@@ -364,53 +1037,18 @@ impl PlatformProvider for MediaFireProvider {
         dest_dir: &str,
         _auth_token: Option<&str>,
     ) -> Result<Vec<DownloadTask>, String> {
-        let dest_dir = dest_dir.trim();
-        if dest_dir.is_empty() {
-            return Err(
-                "Selecciona una carpeta de destino antes de agregar descargas.".to_string(),
-            );
-        }
-        let target = parse_mediafire_url(url)
-            .ok_or_else(|| "La URL no corresponde a un archivo de MediaFire.".to_string())?;
-        let response = self
-            .client
-            .get(&target.page_url)
-            .header(USER_AGENT, HOSTER_USER_AGENT)
-            .send()
-            .await
-            .map_err(|error| {
-                format!("No se pudo conectar con MediaFire: {}", error.without_url())
-            })?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(format!("MediaFire respondió HTTP {}.", status.as_u16()));
-        }
-        let html = response.text().await.map_err(|error| {
-            format!(
-                "No se pudo leer la página de MediaFire: {}",
-                error.without_url()
-            )
-        })?;
-        let download_url = parse_mediafire_download_url(&html).ok_or_else(|| {
-            "No se encontró el enlace de descarga de MediaFire en la página.".to_string()
-        })?;
-        let file_name = parse_mediafire_file_name(&html, &download_url, &target.key);
-        let title = stem_of(&file_name);
-        let created_at = now_unix_secs();
-        let headers = with_user_agent(&[("Referer", target.page_url.as_str())]);
-        Ok(vec![build_host_task(
-            "MediaFire",
-            download_url,
-            title.clone(),
-            file_name.clone(),
-            Path::new(dest_dir),
-            headers,
-            format!("mediafire-{}", target.key),
-            title,
-            1,
-            1,
-            created_at,
-        )])
+        self.resolve_url(url, dest_dir, None).await
+    }
+
+    async fn resolve_tasks_with_context(
+        &self,
+        url: &str,
+        dest_dir: &str,
+        _auth_token: Option<&str>,
+        _x_session: Option<&crate::models::XSession>,
+        context: &ResolveContext,
+    ) -> Result<Vec<DownloadTask>, String> {
+        self.resolve_url(url, dest_dir, Some(context)).await
     }
 }
 
@@ -1226,6 +1864,866 @@ impl PlatformProvider for DropboxProvider {
     }
 }
 
+/* ------------------------------ Buzzheavier ----------------------------- */
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuzzheavierTarget {
+    pub id: String,
+    pub page_url: String,
+    pub download_url: String,
+}
+
+fn parse_buzzheavier_url(url: &str) -> Option<BuzzheavierTarget> {
+    let parsed = Url::parse(url.trim()).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if !host_matches(&host, BUZZHEAVIER_DOMAINS) {
+        return None;
+    }
+    let segments: Vec<&str> = parsed
+        .path_segments()?
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    let id = if segments.first().copied() == Some("dl") {
+        segments.get(1).copied()?
+    } else {
+        segments.first().copied()?
+    };
+    if !valid_id(id) {
+        return None;
+    }
+    let page_url = parsed.to_string();
+    let download_url = format!("{}/download", page_url.trim_end_matches('/'));
+    Some(BuzzheavierTarget {
+        id: id.to_string(),
+        page_url,
+        download_url,
+    })
+}
+
+/// Extrae la URL final desde el header HX-Redirect o el HTML de Buzzheavier.
+pub fn parse_buzzheavier_download_url(hx_redirect: Option<&str>, html: &str) -> Option<String> {
+    if let Some(value) = hx_redirect
+        .map(str::trim)
+        .filter(|value| validate_extracted_https_url(value))
+    {
+        return Some(value.to_string());
+    }
+    let mut candidates = extract_attribute_values(html, &["href", "src", "data-url"]);
+    candidates.extend(find_https_urls_in_text(html));
+    pick_media_url(&candidates, "")
+}
+
+pub struct BuzzheavierProvider {
+    client: Client,
+}
+
+impl BuzzheavierProvider {
+    pub fn new() -> Self {
+        Self {
+            client: hoster_client(),
+        }
+    }
+}
+
+impl Default for BuzzheavierProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl PlatformProvider for BuzzheavierProvider {
+    fn name(&self) -> &'static str {
+        "Buzzheavier"
+    }
+
+    fn can_handle(&self, url: &str) -> bool {
+        parse_buzzheavier_url(url).is_some()
+    }
+
+    async fn resolve_tasks(
+        &self,
+        url: &str,
+        dest_dir: &str,
+        _auth_token: Option<&str>,
+    ) -> Result<Vec<DownloadTask>, String> {
+        let dest_dir = dest_dir.trim();
+        if dest_dir.is_empty() {
+            return Err(
+                "Selecciona una carpeta de destino antes de agregar descargas.".to_string(),
+            );
+        }
+        let target = parse_buzzheavier_url(url)
+            .ok_or_else(|| "La URL no corresponde a un archivo de Buzzheavier.".to_string())?;
+        let response = self
+            .client
+            .get(&target.download_url)
+            .header(USER_AGENT, HOSTER_USER_AGENT)
+            .header("HX-Request", "true")
+            .header("Referer", target.page_url.as_str())
+            .header(ACCEPT, "*/*")
+            .send()
+            .await
+            .map_err(|error| {
+                format!(
+                    "No se pudo conectar con Buzzheavier: {}",
+                    error.without_url()
+                )
+            })?;
+        let status = response.status();
+        let hx_redirect = response
+            .headers()
+            .get("hx-redirect")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let location = response
+            .headers()
+            .get("location")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let content_disposition = response
+            .headers()
+            .get(CONTENT_DISPOSITION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let content_length = response
+            .headers()
+            .get("content-length")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok());
+        let html = response.text().await.unwrap_or_default();
+        if !status.is_success() && hx_redirect.is_none() && location.is_none() {
+            return Err(format!("Buzzheavier respondió HTTP {}.", status.as_u16()));
+        }
+        let direct =
+            parse_buzzheavier_download_url(hx_redirect.as_deref().or(location.as_deref()), &html)
+                .ok_or_else(|| "No se encontró el enlace de descarga de Buzzheavier.".to_string())?;
+        let fallback = format!("buzzheavier_{}", target.id);
+        let raw_name = content_disposition
+            .as_deref()
+            .and_then(content_disposition_filename)
+            .or_else(|| extract_download_filename_from_html(&html))
+            .unwrap_or_default();
+        let file_name = if raw_name.trim().is_empty() {
+            filename_from_url(&direct, &fallback)
+        } else {
+            sanitize_download_filename(&raw_name, &fallback)
+        };
+        let title = stem_of(&file_name);
+        let mut task = build_host_task(
+            "Buzzheavier",
+            direct,
+            title.clone(),
+            file_name,
+            Path::new(dest_dir),
+            with_user_agent(&[("Referer", target.page_url.as_str())]),
+            format!("buzzheavier-{}", target.id),
+            title,
+            1,
+            1,
+            now_unix_secs(),
+        );
+        task.total_bytes = content_length.filter(|value| *value > 0);
+        Ok(vec![task])
+    }
+}
+
+/* --------------------------------- Bunkr -------------------------------- */
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BunkrTarget {
+    Album { slug: String, page_url: String },
+    File { slug: String, page_url: String },
+}
+
+fn parse_bunkr_url(url: &str) -> Option<BunkrTarget> {
+    let parsed = Url::parse(url.trim()).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if !host_matches(&host, BUNKR_DOMAINS) {
+        return None;
+    }
+    let segments: Vec<&str> = parsed
+        .path_segments()?
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    let slug = segments.get(1)?;
+    if !valid_id(slug) {
+        return None;
+    }
+    let page_url = parsed.to_string();
+    match segments.first().copied()? {
+        "a" => Some(BunkrTarget::Album {
+            slug: (*slug).to_string(),
+            page_url,
+        }),
+        "f" | "v" | "i" | "d" => Some(BunkrTarget::File {
+            slug: (*slug).to_string(),
+            page_url,
+        }),
+        _ => None,
+    }
+}
+
+/// Extrae las URLs de elementos individuales de un álbum de Bunkr.
+pub fn parse_bunkr_album_html(html: &str, base_url: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in extract_attribute_values(html, &["href"]) {
+        let Some(resolved) = resolve_url_against(base_url, &raw) else {
+            continue;
+        };
+        if !validate_extracted_https_url(&resolved) {
+            continue;
+        }
+        let Ok(mut parsed) = Url::parse(&resolved) else {
+            continue;
+        };
+        let Some(host) = parsed.host_str().map(str::to_ascii_lowercase) else {
+            continue;
+        };
+        if !host_matches(&host, BUNKR_DOMAINS) {
+            continue;
+        }
+        let segments: Vec<String> = parsed
+            .path_segments()
+            .map(|segments| {
+                segments
+                    .filter(|segment| !segment.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let Some(kind) = segments.first().map(String::as_str) else {
+            continue;
+        };
+        let Some(slug) = segments.get(1) else {
+            continue;
+        };
+        if !matches!(kind, "f" | "v" | "i" | "d") || !valid_id(slug) {
+            continue;
+        }
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        let url = parsed.to_string();
+        if seen.insert(url.clone()) {
+            items.push(url);
+        }
+    }
+    items
+}
+
+/// Extrae la URL CDN final desde el HTML de un archivo individual de Bunkr.
+pub fn parse_bunkr_file_html(html: &str, page_url: &str) -> Option<String> {
+    let mut candidates = Vec::new();
+    for raw in extract_attribute_values(html, &["src", "href", "data-src", "data-url"]) {
+        if let Some(resolved) = resolve_url_against(page_url, &raw) {
+            candidates.push(resolved);
+        }
+    }
+    candidates.extend(find_https_urls_in_text(html));
+    pick_media_url(&candidates, page_url)
+}
+
+pub struct BunkrProvider {
+    client: Client,
+}
+
+impl BunkrProvider {
+    pub fn new() -> Self {
+        Self {
+            client: hoster_client(),
+        }
+    }
+
+    async fn fetch_page(&self, page_url: &str) -> Result<String, String> {
+        let response = self
+            .client
+            .get(page_url)
+            .header(USER_AGENT, HOSTER_USER_AGENT)
+            .send()
+            .await
+            .map_err(|error| format!("No se pudo conectar con Bunkr: {}", error.without_url()))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(format!("Bunkr respondió HTTP {}.", status.as_u16()));
+        }
+        response.text().await.map_err(|error| {
+            format!(
+                "No se pudo leer la página de Bunkr: {}",
+                error.without_url()
+            )
+        })
+    }
+
+    async fn resolve_item(&self, page_url: &str) -> Result<(String, String), String> {
+        let html = self.fetch_page(page_url).await?;
+        let direct = parse_bunkr_file_html(&html, page_url)
+            .ok_or_else(|| "No se encontró el enlace de descarga de Bunkr.".to_string())?;
+        if !validate_extracted_https_url(&direct) {
+            return Err("Bunkr devolvió un enlace de descarga no HTTPS.".to_string());
+        }
+        let slug = Url::parse(page_url)
+            .ok()
+            .and_then(|parsed| {
+                let segments: Vec<String> = parsed
+                    .path_segments()?
+                    .filter(|segment| !segment.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                segments.get(1).cloned()
+            })
+            .unwrap_or_else(|| "archivo".to_string());
+        let fallback = format!("bunkr_{}", sanitize_component(&slug, "archivo"));
+        let raw_name = extract_download_filename_from_html(&html);
+        let file_name = match raw_name {
+            Some(raw) if !raw.trim().is_empty() => sanitize_download_filename(&raw, &fallback),
+            _ => filename_from_url(&direct, &fallback),
+        };
+        Ok((direct, file_name))
+    }
+}
+
+impl Default for BunkrProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl PlatformProvider for BunkrProvider {
+    fn name(&self) -> &'static str {
+        "Bunkr"
+    }
+
+    fn can_handle(&self, url: &str) -> bool {
+        parse_bunkr_url(url).is_some()
+    }
+
+    async fn resolve_tasks(
+        &self,
+        url: &str,
+        dest_dir: &str,
+        _auth_token: Option<&str>,
+    ) -> Result<Vec<DownloadTask>, String> {
+        let dest_dir = dest_dir.trim();
+        if dest_dir.is_empty() {
+            return Err(
+                "Selecciona una carpeta de destino antes de agregar descargas.".to_string(),
+            );
+        }
+        let target = parse_bunkr_url(url)
+            .ok_or_else(|| "La URL no corresponde a un álbum o archivo de Bunkr.".to_string())?;
+        match target {
+            BunkrTarget::File { slug, page_url } => {
+                let (direct, file_name) = self.resolve_item(&page_url).await?;
+                let title = stem_of(&file_name);
+                Ok(vec![build_host_task(
+                    "Bunkr",
+                    direct,
+                    title.clone(),
+                    file_name,
+                    Path::new(dest_dir),
+                    with_user_agent(&[("Referer", page_url.as_str())]),
+                    format!("bunkr-{slug}"),
+                    title,
+                    1,
+                    1,
+                    now_unix_secs(),
+                )])
+            }
+            BunkrTarget::Album { slug, page_url } => {
+                let html = self.fetch_page(&page_url).await?;
+                let item_urls = parse_bunkr_album_html(&html, &page_url);
+                if item_urls.is_empty() {
+                    return Err("No se encontraron archivos en el álbum de Bunkr.".to_string());
+                }
+                let album_title = html_title(&html).unwrap_or_else(|| format!("Bunkr {slug}"));
+                let mut resolved = Vec::new();
+                let mut last_error = None;
+                for item_url in item_urls.into_iter().take(BUNKR_MAX_ITEMS) {
+                    match self.resolve_item(&item_url).await {
+                        Ok((direct, file_name)) => {
+                            resolved.push((item_url, direct, file_name));
+                        }
+                        Err(error) => last_error = Some(error),
+                    }
+                }
+                if resolved.is_empty() {
+                    return Err(last_error.unwrap_or_else(|| {
+                        "No se pudieron resolver los archivos del álbum de Bunkr.".to_string()
+                    }));
+                }
+                let total = resolved.len();
+                let created_at = now_unix_secs();
+                let mut used_names = HashSet::new();
+                let mut tasks = Vec::with_capacity(total);
+                for (index, (item_page, direct, raw_name)) in resolved.into_iter().enumerate() {
+                    let file_name = unique_file_name(
+                        &raw_name,
+                        &mut used_names,
+                        &format!("bunkr_{}", index + 1),
+                    );
+                    tasks.push(build_host_task(
+                        "Bunkr",
+                        direct,
+                        stem_of(&file_name),
+                        file_name,
+                        Path::new(dest_dir),
+                        with_user_agent(&[("Referer", item_page.as_str())]),
+                        format!("bunkr-album-{slug}"),
+                        album_title.clone(),
+                        (index + 1) as u32,
+                        total as u32,
+                        created_at,
+                    ));
+                }
+                Ok(tasks)
+            }
+        }
+    }
+}
+
+/* ------------------------------ Krakenfiles ----------------------------- */
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KrakenfilesTarget {
+    pub id: String,
+    pub page_url: String,
+}
+
+fn parse_krakenfiles_url(url: &str) -> Option<KrakenfilesTarget> {
+    let parsed = Url::parse(url.trim()).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if !host_matches(&host, &["krakenfiles.com"]) {
+        return None;
+    }
+    let segments: Vec<&str> = parsed
+        .path_segments()?
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    if segments.first().copied() != Some("view") || segments.get(2).copied() != Some("file.html") {
+        return None;
+    }
+    let id = segments.get(1).copied()?;
+    if !valid_id(id) {
+        return None;
+    }
+    Some(KrakenfilesTarget {
+        id: id.to_string(),
+        page_url: format!("https://krakenfiles.com/view/{id}/file.html"),
+    })
+}
+
+fn extract_named_scalar(html: &str, key: &str) -> Option<String> {
+    let key_lower = key.to_ascii_lowercase();
+    for tag in html_tags(html) {
+        let name = extract_html_attr(tag, "name")
+            .or_else(|| extract_html_attr(tag, "id"))
+            .map(|value| value.to_ascii_lowercase());
+        if name.as_deref() == Some(key_lower.as_str()) {
+            if let Some(value) = extract_html_attr(tag, "value") {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    let lower = html.to_ascii_lowercase();
+    let mut cursor = 0usize;
+    while let Some(relative) = lower[cursor..].find(&key_lower) {
+        let index = cursor + relative;
+        let before_ok = index == 0
+            || (!lower.as_bytes()[index - 1].is_ascii_alphanumeric()
+                && lower.as_bytes()[index - 1] != b'_');
+        let after_index = index + key_lower.len();
+        let after_ok = after_index >= lower.len()
+            || (!lower.as_bytes()[after_index].is_ascii_alphanumeric()
+                && lower.as_bytes()[after_index] != b'_');
+        if before_ok && after_ok {
+            let rest = &html[after_index..];
+            let trimmed = rest.trim_start();
+            if let Some(after_sep) = trimmed
+                .strip_prefix('=')
+                .or_else(|| trimmed.strip_prefix(':'))
+            {
+                let value_part = after_sep.trim_start();
+                if let Some(first) = value_part.chars().next() {
+                    if first == '"' || first == '\'' {
+                        let remainder = &value_part[1..];
+                        if let Some(end) = remainder.find(first) {
+                            let value = html_unescape(&remainder[..end]);
+                            if !value.trim().is_empty() {
+                                return Some(value.trim().to_string());
+                            }
+                        }
+                    } else {
+                        let end = value_part
+                            .find(|ch: char| {
+                                ch.is_whitespace() || matches!(ch, ';' | ',' | '}' | ')')
+                            })
+                            .unwrap_or(value_part.len());
+                        let value = html_unescape(&value_part[..end]);
+                        if !value.trim().is_empty() {
+                            return Some(value.trim().to_string());
+                        }
+                    }
+                }
+            }
+        }
+        cursor = index + key_lower.len();
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KrakenfilesPage {
+    pub token: String,
+    pub hash: Option<String>,
+    pub file_name: Option<String>,
+}
+
+/// Extrae token, hash y nombre de archivo del HTML de Krakenfiles.
+pub fn parse_krakenfiles_page(html: &str) -> Option<KrakenfilesPage> {
+    let token = extract_named_scalar(html, "token")?;
+    let hash = extract_named_scalar(html, "hash");
+    let file_name = extract_download_filename_from_html(html).or_else(|| {
+        html_title(html).and_then(|raw| {
+            let candidate = raw.split(" - ").next().unwrap_or(&raw).trim().to_string();
+            if candidate.contains('.') && !candidate.starts_with('.') {
+                Some(candidate)
+            } else {
+                None
+            }
+        })
+    });
+    Some(KrakenfilesPage {
+        token,
+        hash,
+        file_name,
+    })
+}
+
+/// Extrae la URL directa del JSON de descarga de Krakenfiles.
+pub fn parse_krakenfiles_download_json(json: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(json).ok()?;
+    let status = value.get("status").and_then(Value::as_str)?.trim();
+    if !status.eq_ignore_ascii_case("ok") {
+        return None;
+    }
+    let url = value.get("url").and_then(Value::as_str)?.trim();
+    validate_extracted_https_url(url).then(|| url.to_string())
+}
+
+fn append_multipart_field(body: &mut String, boundary: &str, name: &str, value: &str) {
+    body.push_str(&format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+    ));
+}
+
+pub struct KrakenfilesProvider {
+    client: Client,
+}
+
+impl KrakenfilesProvider {
+    pub fn new() -> Self {
+        Self {
+            client: hoster_client(),
+        }
+    }
+}
+
+impl Default for KrakenfilesProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl PlatformProvider for KrakenfilesProvider {
+    fn name(&self) -> &'static str {
+        "Krakenfiles"
+    }
+
+    fn can_handle(&self, url: &str) -> bool {
+        parse_krakenfiles_url(url).is_some()
+    }
+
+    async fn resolve_tasks(
+        &self,
+        url: &str,
+        dest_dir: &str,
+        _auth_token: Option<&str>,
+    ) -> Result<Vec<DownloadTask>, String> {
+        let dest_dir = dest_dir.trim();
+        if dest_dir.is_empty() {
+            return Err(
+                "Selecciona una carpeta de destino antes de agregar descargas.".to_string(),
+            );
+        }
+        let target = parse_krakenfiles_url(url)
+            .ok_or_else(|| "La URL no corresponde a un archivo de Krakenfiles.".to_string())?;
+        let response = self
+            .client
+            .get(&target.page_url)
+            .header(USER_AGENT, HOSTER_USER_AGENT)
+            .send()
+            .await
+            .map_err(|error| {
+                format!(
+                    "No se pudo conectar con Krakenfiles: {}",
+                    error.without_url()
+                )
+            })?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(format!("Krakenfiles respondió HTTP {}.", status.as_u16()));
+        }
+        let html = response.text().await.map_err(|error| {
+            format!(
+                "No se pudo leer la página de Krakenfiles: {}",
+                error.without_url()
+            )
+        })?;
+        let page = parse_krakenfiles_page(&html).ok_or_else(|| {
+            "No se encontraron los tokens de descarga de Krakenfiles.".to_string()
+        })?;
+        let boundary = format!("----MediaGlass{}", Uuid::new_v4().simple());
+        let mut body = String::new();
+        append_multipart_field(&mut body, &boundary, "token", &page.token);
+        if let Some(hash) = page
+            .hash
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            append_multipart_field(&mut body, &boundary, "hash", hash);
+        }
+        body.push_str(&format!("--{boundary}--\r\n"));
+        let download_response = self
+            .client
+            .post(format!("https://krakenfiles.com/download/{}", target.id))
+            .header(USER_AGENT, HOSTER_USER_AGENT)
+            .header("Referer", target.page_url.as_str())
+            .header(
+                CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(body)
+            .send()
+            .await
+            .map_err(|error| {
+                format!(
+                    "No se pudo conectar con Krakenfiles: {}",
+                    error.without_url()
+                )
+            })?;
+        let status = download_response.status();
+        if !status.is_success() {
+            return Err(format!("Krakenfiles respondió HTTP {}.", status.as_u16()));
+        }
+        let json = download_response.text().await.map_err(|error| {
+            format!(
+                "No se pudo leer la respuesta de Krakenfiles: {}",
+                error.without_url()
+            )
+        })?;
+        let direct = parse_krakenfiles_download_json(&json)
+            .ok_or_else(|| "Krakenfiles no devolvió un enlace de descarga válido.".to_string())?;
+        let fallback = format!("krakenfiles_{}", target.id);
+        let raw_name = page.file_name.unwrap_or_default();
+        let file_name = if raw_name.trim().is_empty() {
+            filename_from_url(&direct, &fallback)
+        } else {
+            sanitize_download_filename(&raw_name, &fallback)
+        };
+        let title = stem_of(&file_name);
+        Ok(vec![build_host_task(
+            "Krakenfiles",
+            direct,
+            title.clone(),
+            file_name,
+            Path::new(dest_dir),
+            with_user_agent(&[("Referer", target.page_url.as_str())]),
+            format!("krakenfiles-{}", target.id),
+            title,
+            1,
+            1,
+            now_unix_secs(),
+        )])
+    }
+}
+
+/* ---------------------------------- Qiwi --------------------------------- */
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QiwiTarget {
+    pub id: String,
+    pub page_url: String,
+}
+
+fn parse_qiwi_url(url: &str) -> Option<QiwiTarget> {
+    let parsed = Url::parse(url.trim()).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if !host_matches(&host, &["qiwi.gg"]) {
+        return None;
+    }
+    let segments: Vec<&str> = parsed
+        .path_segments()?
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    if segments.first().copied() != Some("file") {
+        return None;
+    }
+    let id = segments.get(1).copied()?;
+    if !valid_id(id) {
+        return None;
+    }
+    Some(QiwiTarget {
+        id: id.to_string(),
+        page_url: format!("https://qiwi.gg/file/{id}"),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QiwiPage {
+    pub direct_url: String,
+    pub file_name: Option<String>,
+}
+
+/// Extrae el enlace CDN y el nombre desde el HTML/API pública de Qiwi.
+pub fn parse_qiwi_page(html: &str, page_url: &str) -> Option<QiwiPage> {
+    let page_without_query = page_url.split(['?', '#']).next().unwrap_or(page_url);
+    let mut candidates =
+        extract_attribute_values(html, &["href", "src", "data-src", "data-url", "data-href"]);
+    candidates.extend(find_https_urls_in_text(html));
+    let mut valid: Vec<String> = candidates
+        .into_iter()
+        .filter(|candidate| validate_extracted_https_url(candidate))
+        .filter(|candidate| {
+            candidate.split(['?', '#']).next().unwrap_or(candidate) != page_without_query
+        })
+        .filter(|candidate| {
+            Url::parse(candidate)
+                .ok()
+                .and_then(|parsed| parsed.host_str().map(str::to_ascii_lowercase))
+                .is_some_and(|host| host_matches(&host, &["spyderrock.com", "qiwi.gg"]))
+        })
+        .collect();
+    valid.sort_by_key(|candidate| {
+        let host_is_qiwi = Url::parse(candidate)
+            .ok()
+            .and_then(|parsed| parsed.host_str().map(str::to_ascii_lowercase))
+            .is_some_and(|host| host_matches(&host, &["qiwi.gg"]));
+        let media_rank = if is_probable_media_url(candidate) {
+            0
+        } else {
+            1
+        };
+        let host_rank = if host_is_qiwi { 1 } else { 0 };
+        (media_rank, host_rank)
+    });
+    let direct_url = valid.into_iter().next()?;
+    Some(QiwiPage {
+        direct_url,
+        file_name: extract_download_filename_from_html(html),
+    })
+}
+
+pub struct QiwiProvider {
+    client: Client,
+}
+
+impl QiwiProvider {
+    pub fn new() -> Self {
+        Self {
+            client: hoster_client(),
+        }
+    }
+}
+
+impl Default for QiwiProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl PlatformProvider for QiwiProvider {
+    fn name(&self) -> &'static str {
+        "Qiwi"
+    }
+
+    fn can_handle(&self, url: &str) -> bool {
+        parse_qiwi_url(url).is_some()
+    }
+
+    async fn resolve_tasks(
+        &self,
+        url: &str,
+        dest_dir: &str,
+        _auth_token: Option<&str>,
+    ) -> Result<Vec<DownloadTask>, String> {
+        let dest_dir = dest_dir.trim();
+        if dest_dir.is_empty() {
+            return Err(
+                "Selecciona una carpeta de destino antes de agregar descargas.".to_string(),
+            );
+        }
+        let target = parse_qiwi_url(url)
+            .ok_or_else(|| "La URL no corresponde a un archivo de Qiwi.".to_string())?;
+        let response = self
+            .client
+            .get(&target.page_url)
+            .header(USER_AGENT, HOSTER_USER_AGENT)
+            .send()
+            .await
+            .map_err(|error| format!("No se pudo conectar con Qiwi: {}", error.without_url()))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(format!("Qiwi respondió HTTP {}.", status.as_u16()));
+        }
+        let html = response.text().await.map_err(|error| {
+            format!("No se pudo leer la página de Qiwi: {}", error.without_url())
+        })?;
+        let page = parse_qiwi_page(&html, &target.page_url)
+            .ok_or_else(|| "No se encontró el enlace de descarga de Qiwi.".to_string())?;
+        let fallback = format!("qiwi_{}", target.id);
+        let raw_name = page.file_name.unwrap_or_default();
+        let file_name = if raw_name.trim().is_empty() {
+            filename_from_url(&page.direct_url, &fallback)
+        } else {
+            sanitize_download_filename(&raw_name, &fallback)
+        };
+        let title = stem_of(&file_name);
+        Ok(vec![build_host_task(
+            "Qiwi",
+            page.direct_url,
+            title.clone(),
+            file_name,
+            Path::new(dest_dir),
+            with_user_agent(&[("Referer", target.page_url.as_str())]),
+            format!("qiwi-{}", target.id),
+            title,
+            1,
+            1,
+            now_unix_secs(),
+        )])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1506,5 +3004,252 @@ mod tests {
         let folder = parse_gofile_contents(&json).unwrap();
         assert_eq!(folder.files.len(), 1);
         assert_eq!(folder.files[0].name, "ok.txt");
+    }
+
+    #[test]
+    fn test_parses_mediafire_folder_and_new_hoster_urls() {
+        let folder =
+            parse_mediafire_url("https://www.mediafire.com/folder/abcFolder123/Mi_Carpeta")
+                .expect("carpeta MediaFire");
+        assert_eq!(folder.key, "abcFolder123");
+        assert!(folder.is_folder);
+        let file = parse_mediafire_url("https://www.mediafire.com/file/abc123/archivo.zip/file")
+            .expect("archivo MediaFire");
+        assert!(!file.is_folder);
+        assert!(MediaFireProvider::new()
+            .can_handle("https://www.mediafire.com/folder/abcFolder123/Mi_Carpeta"));
+
+        let buzzheavier = BuzzheavierProvider::new();
+        assert!(buzzheavier.can_handle("https://buzzheavier.com/abc123"));
+        assert!(buzzheavier.can_handle("https://bzzhr.co/def456"));
+        assert!(buzzheavier.can_handle("https://fuckingfast.net/dl/ghi789"));
+        assert!(!buzzheavier.can_handle("http://buzzheavier.com/abc123"));
+        assert!(!buzzheavier.can_handle("https://buzzheavier.com/"));
+
+        let bunkr = BunkrProvider::new();
+        for url in [
+            "https://bunkr.cr/a/albumSlug",
+            "https://bunkr.si/a/albumSlug",
+            "https://bunkr.sk/f/fileSlug",
+            "https://bunkr.ph/v/fileSlug",
+            "https://bunkr.black/i/fileSlug",
+            "https://bunkr.ac/d/fileSlug",
+            "https://bunkr.red/f/fileSlug",
+            "https://bunkr.site/f/fileSlug",
+        ] {
+            assert!(bunkr.can_handle(url), "debería aceptar Bunkr: {url}");
+        }
+        assert!(matches!(
+            parse_bunkr_url("https://bunkr.cr/a/albumSlug"),
+            Some(BunkrTarget::Album { .. })
+        ));
+        assert!(matches!(
+            parse_bunkr_url("https://bunkr.cr/v/fileSlug"),
+            Some(BunkrTarget::File { .. })
+        ));
+        assert!(!bunkr.can_handle("https://bunkr.cr.evil.example/a/albumSlug"));
+        assert!(!bunkr.can_handle("http://bunkr.cr/a/albumSlug"));
+
+        let kraken = KrakenfilesProvider::new();
+        assert!(kraken.can_handle("https://krakenfiles.com/view/abc123/file.html"));
+        assert!(!kraken.can_handle("https://krakenfiles.com/view/abc123"));
+
+        let qiwi = QiwiProvider::new();
+        assert!(qiwi.can_handle("https://qiwi.gg/file/xyz789"));
+        assert!(!qiwi.can_handle("https://qiwi.gg/"));
+        assert!(!qiwi.can_handle("https://qiwi.gg.evil.example/file/xyz789"));
+    }
+
+    #[test]
+    fn test_rejects_non_https_and_ssrf_extracted_urls() {
+        for valid in [
+            "https://cdn.example.com/file.zip",
+            "https://download123.mediafire.com/abc/file.zip?token=1",
+            "https://spyderrock.com/abc/video.mp4",
+        ] {
+            assert!(
+                validate_extracted_https_url(valid),
+                "debería aceptar: {valid}"
+            );
+        }
+        for blocked in [
+            "http://cdn.example.com/file.zip",
+            "file:///C:/Windows/win.ini",
+            "javascript:alert(1)",
+            "https://127.0.0.1/file.zip",
+            "https://10.0.0.5/file.zip",
+            "https://172.16.0.5/file.zip",
+            "https://192.168.1.5/file.zip",
+            "https://169.254.169.254/latest/meta-data",
+            "https://localhost/file.zip",
+            "https://sub.localhost/file.zip",
+            "https://[::1]/file.zip",
+            "https://0.0.0.0/file.zip",
+            "ftp://cdn.example.com/file.zip",
+        ] {
+            assert!(
+                !validate_extracted_https_url(blocked),
+                "debería rechazar: {blocked}"
+            );
+        }
+        assert!(!validate_extracted_https_url(
+            "https://[::ffff:127.0.0.1]/file.zip"
+        ));
+    }
+
+    #[test]
+    fn test_extracts_download_urls_from_mock_html_and_json_fixtures() {
+        // MediaFire folder JSON + HTML de un archivo de la carpeta.
+        let folder_json = r#"{
+            "response": {
+                "result": "Success",
+                "folder_content": {
+                    "more_chunks": "yes",
+                    "files": [
+                        {
+                            "quickkey": "abc123",
+                            "filename": "archivo.zip",
+                            "size": "4096",
+                            "links": {
+                                "normal_download": "https://www.mediafire.com/file/abc123/archivo.zip/file"
+                            }
+                        },
+                        {
+                            "quickkey": "badhttp",
+                            "filename": "inseguro.zip",
+                            "links": { "normal_download": "http://www.mediafire.com/file/badhttp/inseguro.zip/file" }
+                        }
+                    ],
+                    "folders": [
+                        { "folderkey": "subFolder1", "name": "Subcarpeta" }
+                    ]
+                }
+            }
+        }"#;
+        let folder_page = parse_mediafire_folder_page(folder_json).unwrap();
+        assert_eq!(folder_page.files.len(), 1);
+        assert_eq!(folder_page.files[0].key, "abc123");
+        assert_eq!(folder_page.files[0].name, "archivo.zip");
+        assert_eq!(folder_page.files[0].size, Some(4096));
+        assert_eq!(
+            folder_page.files[0].page_url,
+            "https://www.mediafire.com/file/abc123/archivo.zip/file"
+        );
+        assert_eq!(folder_page.folders.len(), 1);
+        assert_eq!(folder_page.folders[0].key, "subFolder1");
+        assert!(folder_page.more_chunks);
+        assert_eq!(
+            mediafire_folder_api_url("abc123", 2),
+            "https://www.mediafire.com/api/1.5/folder/get_content.php?content_type=files&folder_key=abc123&response_format=json&chunk=2"
+        );
+        let mediafire_html = r#"<div class="filename">archivo.zip</div><a id="downloadButton" href="https://download123.mediafire.com/abc/archivo.zip">Descargar</a>"#;
+        assert_eq!(
+            parse_mediafire_download_url(mediafire_html).as_deref(),
+            Some("https://download123.mediafire.com/abc/archivo.zip")
+        );
+        assert_eq!(
+            parse_mediafire_file_name(
+                mediafire_html,
+                "https://download123.mediafire.com/abc/archivo.zip",
+                "abc123"
+            ),
+            "archivo.zip"
+        );
+
+        // Buzzheavier: header HX-Redirect y fallback HTML.
+        assert_eq!(
+            parse_buzzheavier_download_url(Some("https://buzzheavier.com/dl/archivo.zip"), "")
+                .as_deref(),
+            Some("https://buzzheavier.com/dl/archivo.zip")
+        );
+        assert_eq!(
+            parse_buzzheavier_download_url(
+                None,
+                r#"<a href="https://cdn.buzzheavier.com/id/archivo.zip">Download</a>"#
+            )
+            .as_deref(),
+            Some("https://cdn.buzzheavier.com/id/archivo.zip")
+        );
+        assert!(
+            parse_buzzheavier_download_url(Some("http://buzzheavier.com/dl/archivo.zip"), "")
+                .is_none()
+        );
+
+        // Bunkr: álbum y archivo individual.
+        let album_html = r#"
+            <a href="/f/itemOne">Uno</a>
+            <a href="https://bunkr.si/f/itemTwo">Dos</a>
+            <a href="/f/itemOne">Duplicado</a>
+            <a href="/f/..">Travieso</a>
+        "#;
+        let album_items = parse_bunkr_album_html(album_html, "https://bunkr.cr/a/albumSlug");
+        assert_eq!(
+            album_items,
+            vec![
+                "https://bunkr.cr/f/itemOne".to_string(),
+                "https://bunkr.si/f/itemTwo".to_string()
+            ]
+        );
+        let bunkr_file_html = r#"
+            <html><head><title>video.mp4 - Bunkr</title></head>
+            <body><video><source src="https://cdn.bunkr.cr/itemOne/video.mp4"></video></body></html>
+        "#;
+        assert_eq!(
+            parse_bunkr_file_html(bunkr_file_html, "https://bunkr.cr/f/itemOne").as_deref(),
+            Some("https://cdn.bunkr.cr/itemOne/video.mp4")
+        );
+
+        // Krakenfiles: HTML con token/hash y JSON de descarga.
+        let kraken_html = r##"
+            <html><head><title>archivo.zip - KrakenFiles</title></head>
+            <body>
+              <input type="hidden" name="token" value="tok123">
+              <input type="hidden" name="hash" value="hash456">
+              <a download="archivo.zip" href="#">Descargar</a>
+            </body></html>
+        "##;
+        let kraken_page = parse_krakenfiles_page(kraken_html).unwrap();
+        assert_eq!(kraken_page.token, "tok123");
+        assert_eq!(kraken_page.hash.as_deref(), Some("hash456"));
+        assert_eq!(kraken_page.file_name.as_deref(), Some("archivo.zip"));
+        assert_eq!(
+            parse_krakenfiles_download_json(
+                r#"{"status":"ok","url":"https://cdn.krakenfiles.com/abc/archivo.zip"}"#
+            )
+            .as_deref(),
+            Some("https://cdn.krakenfiles.com/abc/archivo.zip")
+        );
+        assert!(parse_krakenfiles_download_json(
+            r#"{"status":"error","url":"https://cdn.krakenfiles.com/abc/archivo.zip"}"#
+        )
+        .is_none());
+        assert!(parse_krakenfiles_download_json(
+            r#"{"status":"ok","url":"http://cdn.krakenfiles.com/abc/archivo.zip"}"#
+        )
+        .is_none());
+
+        // Qiwi: HTML con enlace CDN en spyderrock.
+        let qiwi_html = r#"
+            <html><body>
+              <a download="video.mp4" href="https://spyderrock.com/abcd/video.mp4?token=1">Descargar</a>
+              <a href="https://qiwi.gg/file/xyz789">Volver</a>
+            </body></html>
+        "#;
+        let qiwi_page = parse_qiwi_page(qiwi_html, "https://qiwi.gg/file/xyz789").unwrap();
+        assert_eq!(
+            qiwi_page.direct_url,
+            "https://spyderrock.com/abcd/video.mp4?token=1"
+        );
+        assert_eq!(qiwi_page.file_name.as_deref(), Some("video.mp4"));
+        assert!(parse_qiwi_page(
+            r#"<a href="http://spyderrock.com/abcd/video.mp4">Descargar</a>"#,
+            "https://qiwi.gg/file/xyz789"
+        )
+        .is_none());
+        assert!(parse_qiwi_page(
+            r#"<a href="https://127.0.0.1/abcd/video.mp4">Descargar</a>"#,
+            "https://qiwi.gg/file/xyz789"
+        )
+        .is_none());
     }
 }
