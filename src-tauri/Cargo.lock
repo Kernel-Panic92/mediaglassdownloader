@@ -2361,7 +2361,7 @@ dependencies = [
 
 [[package]]
 name = "media-glass"
-version = "1.3.1-beta.6"
+version = "1.3.1-beta.7"
 dependencies = [
  "aes",
  "arboard",

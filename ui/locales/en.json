@@ -603,7 +603,7 @@
     "kofiTitleAttr": "Open the voluntary support page on Ko-fi",
     "kofiAria": "Support the project on Ko-fi (voluntary)",
     "diagnosticsToast": "Diagnostic information copied to clipboard.",
-    "versionBadge": "v1.3.1-beta.6 · Beta",
+    "versionBadge": "v1.3.1-beta.7 · Beta",
     "channelEyebrow": "Updates",
     "channelTitle": "Update channel",
     "channelSelectorAria": "Select update channel",
@@ -616,7 +616,7 @@
   "updater": {
     "pillInstall": "⬆ Install v{version}",
     "pillAria": "Install update v{version}",
-    "modalTitle": "MediaGlass {version} is ready",
+    "modalTitle": "MediaGlass 1.3.1-beta.7 is ready",
     "modalSubtitle": "{channel} · Released {date}",
     "modalSubtitleNoDate": "{channel}",
     "modalCloseAria": "Close update prompt",
@@ -863,3 +863,5 @@
     "scanningText": "Your media files will appear here shortly."
   }
 }
+
+
