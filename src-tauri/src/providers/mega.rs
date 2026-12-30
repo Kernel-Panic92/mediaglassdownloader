@@ -334,26 +334,69 @@ pub fn decrypt_mega_attributes(at_base64: &str, key: &[u8; 16]) -> Option<MegaAt
     }
 }
 
+/// Extrae candidatos de clave desde entradas "handle:base64key" separadas por '/'.
+fn node_key_candidates(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    let mut candidates = Vec::new();
+    if !trimmed.is_empty() {
+        candidates.push(trimmed.to_string());
+    }
+    for entry in trimmed.split('/') {
+        let candidate = entry
+            .split_once(':')
+            .map(|(_, key)| key)
+            .unwrap_or(entry)
+            .trim();
+        if !candidate.is_empty() && !candidates.iter().any(|existing| existing == candidate) {
+            candidates.push(candidate.to_string());
+        }
+    }
+    candidates
+}
+
 /// Descifra la clave de un nodo con AES-128-ECB usando la clave de carpeta.
+///
+/// Acepta el formato real de la API ("handle:base64key" y múltiples entradas
+/// separadas por '/'), así como base64 plano por compatibilidad. Si el
+/// descifrado produce 32 bytes (nodo archivo), aplica el XOR de mitades de
+/// MEGA; si produce 16 bytes (nodo carpeta), usa la clave directa con nonce 0.
 pub fn decrypt_mega_node_key(encrypted_key: &str, folder_key: &[u8; 16]) -> Option<MegaCrypto> {
-    let bytes = decode_mega_base64(encrypted_key)?;
-    if bytes.is_empty() || bytes.len() % 16 != 0 || bytes.len() < 16 {
-        return None;
-    }
     let cipher = aes::Aes128::new_from_slice(folder_key).ok()?;
-    let mut decrypted = Vec::with_capacity(bytes.len());
-    for chunk in bytes.chunks_exact(16) {
-        let mut block = aes::cipher::Block::<aes::Aes128>::clone_from_slice(chunk);
-        cipher.decrypt_block(&mut block);
-        decrypted.extend_from_slice(&block);
+    for candidate in node_key_candidates(encrypted_key) {
+        let Some(bytes) = decode_mega_base64(&candidate) else {
+            continue;
+        };
+        if bytes.len() != 16 && bytes.len() != 32 {
+            continue;
+        }
+        let mut decrypted = Vec::with_capacity(bytes.len());
+        for chunk in bytes.chunks_exact(16) {
+            let mut block = aes::cipher::Block::<aes::Aes128>::clone_from_slice(chunk);
+            cipher.decrypt_block(&mut block);
+            decrypted.extend_from_slice(&block);
+        }
+        match decrypted.len() {
+            16 => {
+                let mut key = [0u8; 16];
+                key.copy_from_slice(&decrypted);
+                return Some(MegaCrypto {
+                    key,
+                    nonce: [0u8; 8],
+                });
+            }
+            32 => {
+                let mut key = [0u8; 16];
+                for (index, byte) in key.iter_mut().enumerate() {
+                    *byte = decrypted[index] ^ decrypted[index + 16];
+                }
+                let mut nonce = [0u8; 8];
+                nonce.copy_from_slice(&decrypted[16..24]);
+                return Some(MegaCrypto { key, nonce });
+            }
+            _ => continue,
+        }
     }
-    let mut key = [0u8; 16];
-    key.copy_from_slice(&decrypted[..16]);
-    let mut nonce = [0u8; 8];
-    if decrypted.len() >= 24 {
-        nonce.copy_from_slice(&decrypted[16..24]);
-    }
-    Some(MegaCrypto { key, nonce })
+    None
 }
 
 /// Flujo AES-128-CTR reanudable por offset de byte alineado a bloques de 16 bytes.
@@ -468,6 +511,37 @@ fn parse_mega_folder_value(
         .ok_or_else(|| ERROR_CODE_MEGA_API.to_string())?;
 
     let mut node_values: HashMap<String, Value> = HashMap::new();
+    for node in raw_nodes {
+        let Some(handle) = node
+            .get("h")
+            .and_then(Value::as_str)
+            .filter(|handle| valid_mega_id(handle))
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        node_values.insert(handle, node.clone());
+    }
+    let effective_root_id = if node_values
+        .get(root_id)
+        .is_some_and(|node| node.get("t").and_then(Value::as_u64) == Some(1))
+    {
+        root_id.to_string()
+    } else {
+        node_values
+            .iter()
+            .find(|(_, node)| {
+                node.get("t").and_then(Value::as_u64) == Some(1)
+                    && node
+                        .get("p")
+                        .and_then(Value::as_str)
+                        .map(|parent| parent.trim().is_empty() || !node_values.contains_key(parent))
+                        .unwrap_or(true)
+            })
+            .map(|(handle, _)| handle.clone())
+            .unwrap_or_else(|| root_id.to_string())
+    };
+
     let mut names: HashMap<String, String> = HashMap::new();
     let mut node_cryptos: HashMap<String, MegaCrypto> = HashMap::new();
     let mut title: Option<String> = None;
@@ -481,14 +555,13 @@ fn parse_mega_folder_value(
         else {
             continue;
         };
-        node_values.insert(handle.clone(), node.clone());
         let crypto = node
             .get("k")
             .and_then(Value::as_str)
             .filter(|raw| !raw.trim().is_empty())
             .and_then(|raw| decrypt_mega_node_key(raw, &folder_key))
             .or_else(|| {
-                (handle == root_id).then_some(MegaCrypto {
+                (handle == effective_root_id).then_some(MegaCrypto {
                     key: folder_key,
                     nonce: [0u8; 8],
                 })
@@ -502,7 +575,7 @@ fn parse_mega_folder_value(
             .and_then(|at| decrypt_mega_attributes(at, &crypto.key))
             .map(|attributes| attributes.name)
             .unwrap_or_else(|| handle.clone());
-        if handle == root_id {
+        if handle == effective_root_id {
             title = Some(name.clone());
         }
         names.insert(handle.clone(), name);
@@ -510,10 +583,15 @@ fn parse_mega_folder_value(
     }
 
     let selected_path = selected_node.and_then(|(node_id, is_folder)| {
-        if !is_folder || node_id == root_id {
+        if !is_folder || node_id == effective_root_id {
             return None;
         }
-        Some(folder_relative_path(node_id, root_id, &node_values, &names))
+        Some(folder_relative_path(
+            node_id,
+            &effective_root_id,
+            &node_values,
+            &names,
+        ))
     });
 
     let mut files = Vec::new();
@@ -531,7 +609,7 @@ fn parse_mega_folder_value(
         };
         let node_type = node.get("t").and_then(Value::as_u64).unwrap_or(0);
         let is_folder = matches!(node_type, 1 | 2);
-        if is_folder || handle == root_id {
+        if is_folder || handle == effective_root_id {
             continue;
         }
         if let Some((selected_id, selected_is_folder)) = selected_node {
@@ -540,7 +618,8 @@ fn parse_mega_folder_value(
                     continue;
                 };
                 let parent = node.get("p").and_then(Value::as_str).unwrap_or("");
-                let parent_path = folder_relative_path(parent, root_id, &node_values, &names);
+                let parent_path =
+                    folder_relative_path(parent, &effective_root_id, &node_values, &names);
                 if !parent_path.starts_with(selected_prefix) {
                     continue;
                 }
@@ -554,7 +633,8 @@ fn parse_mega_folder_value(
             .unwrap_or_else(|| format!("mega_{handle}"));
         let safe_name = sanitize_component(&name, &format!("mega_{handle}"));
         let parent = node.get("p").and_then(Value::as_str).unwrap_or("");
-        let mut parent_path = folder_relative_path(parent, root_id, &node_values, &names);
+        let mut parent_path =
+            folder_relative_path(parent, &effective_root_id, &node_values, &names);
         if let Some(selected_prefix) = selected_path.as_deref() {
             if let Some(stripped) = parent_path.strip_prefix(selected_prefix) {
                 parent_path = stripped.trim_start_matches('/').to_string();
@@ -928,18 +1008,30 @@ mod tests {
         STANDARD.encode(encrypted)
     }
 
-    fn encrypt_node_key(crypto: &MegaCrypto, folder_key: &[u8; 16]) -> String {
-        let mut raw = [0u8; 32];
-        raw[..16].copy_from_slice(&crypto.key);
-        raw[16..24].copy_from_slice(&crypto.nonce);
+    fn encrypt_ecb(raw: &[u8], folder_key: &[u8; 16]) -> String {
         let cipher = aes::Aes128::new_from_slice(folder_key).unwrap();
-        let mut encrypted = Vec::with_capacity(32);
+        let mut encrypted = Vec::with_capacity(raw.len());
         for chunk in raw.chunks_exact(16) {
             let mut block = aes::cipher::Block::<aes::Aes128>::clone_from_slice(chunk);
             cipher.encrypt_block(&mut block);
             encrypted.extend_from_slice(&block);
         }
-        STANDARD.encode(encrypted)
+        URL_SAFE_NO_PAD.encode(encrypted)
+    }
+
+    fn encrypt_file_node_key(crypto: &MegaCrypto, folder_key: &[u8; 16]) -> String {
+        let mut raw = [0u8; 32];
+        let mut second_half = [0u8; 16];
+        second_half[..8].copy_from_slice(&crypto.nonce);
+        for index in 0..16 {
+            raw[index] = crypto.key[index] ^ second_half[index];
+        }
+        raw[16..32].copy_from_slice(&second_half);
+        encrypt_ecb(&raw, folder_key)
+    }
+
+    fn encrypt_folder_node_key(key: &[u8; 16], folder_key: &[u8; 16]) -> String {
+        encrypt_ecb(key, folder_key)
     }
 
     #[test]
@@ -1065,9 +1157,19 @@ mod tests {
         for (index, byte) in folder_key.iter_mut().enumerate() {
             *byte = (index as u8).wrapping_add(9);
         }
-        let encrypted_node_key = encrypt_node_key(&crypto, &folder_key);
-        let decrypted_node = decrypt_mega_node_key(&encrypted_node_key, &folder_key).unwrap();
+        let encrypted_node_key = encrypt_file_node_key(&crypto, &folder_key);
+        let prefixed = format!("other:AAAA/handle:{encrypted_node_key}");
+        let decrypted_node = decrypt_mega_node_key(&prefixed, &folder_key).unwrap();
         assert_eq!(decrypted_node, crypto);
+        let decrypted_plain = decrypt_mega_node_key(&encrypted_node_key, &folder_key).unwrap();
+        assert_eq!(decrypted_plain, crypto);
+        let folder_node_key = [0x42u8; 16];
+        let encrypted_folder_key = encrypt_folder_node_key(&folder_node_key, &folder_key);
+        let decrypted_folder =
+            decrypt_mega_node_key(&format!("folderHandle:{encrypted_folder_key}"), &folder_key)
+                .unwrap();
+        assert_eq!(decrypted_folder.key, folder_node_key);
+        assert_eq!(decrypted_folder.nonce, [0u8; 8]);
 
         let plaintext: Vec<u8> = (0..4096u32)
             .map(|value| ((value * 37 + 11) % 251) as u8)
@@ -1130,14 +1232,20 @@ mod tests {
                     "p": "",
                     "t": 1,
                     "a": root_attr,
-                    "k": encrypt_node_key(&root_crypto, &folder_key_bytes)
+                    "k": format!(
+                        "fold1234:{}",
+                        encrypt_file_node_key(&root_crypto, &folder_key_bytes)
+                    )
                 },
                 {
                     "h": "sub12345",
                     "p": "fold1234",
                     "t": 1,
                     "a": child_attr,
-                    "k": encrypt_node_key(&child_crypto, &folder_key_bytes)
+                    "k": format!(
+                        "sub12345:{}",
+                        encrypt_folder_node_key(&child_crypto.key, &folder_key_bytes)
+                    )
                 },
                 {
                     "h": "file1234",
@@ -1145,7 +1253,10 @@ mod tests {
                     "t": 0,
                     "s": 1234,
                     "a": file_attr,
-                    "k": encrypt_node_key(&file_crypto, &folder_key_bytes)
+                    "k": format!(
+                        "file1234:{}",
+                        encrypt_file_node_key(&file_crypto, &folder_key_bytes)
+                    )
                 },
                 {
                     "h": "evil1234",
@@ -1153,7 +1264,10 @@ mod tests {
                     "t": 0,
                     "s": 10,
                     "a": escape_attr,
-                    "k": encrypt_node_key(&escape_crypto, &folder_key_bytes)
+                    "k": format!(
+                        "evil1234:{}",
+                        encrypt_file_node_key(&escape_crypto, &folder_key_bytes)
+                    )
                 }
             ]
         }]);
@@ -1170,6 +1284,15 @@ mod tests {
         assert!(!nested.relative_path.contains(".."));
         assert!(!nested.relative_path.contains('\\'));
         assert!(!nested.relative_path.starts_with('/'));
+        assert_eq!(nested.key, file_crypto);
+        let mut plaintext = b"Contenido secreto de MEGA".to_vec();
+        let mut encrypt_stream = MegaCtrStream::new(&file_crypto.key, &file_crypto.nonce).unwrap();
+        encrypt_stream.apply_keystream(&mut plaintext);
+        let ciphertext = plaintext.clone();
+        let mut decrypt_stream = MegaCtrStream::new(&nested.key.key, &nested.key.nonce).unwrap();
+        let mut decrypted = ciphertext;
+        decrypt_stream.apply_keystream(&mut decrypted);
+        assert_eq!(decrypted, b"Contenido secreto de MEGA");
         let escaped = content
             .files
             .iter()
@@ -1191,5 +1314,47 @@ mod tests {
             .replace('\\', "/")
             .starts_with("C:/Descargas/MEGA/"));
         assert!(escaped_dest.to_string_lossy().ends_with("malo.exe"));
+    }
+
+    #[test]
+    fn test_detects_root_node_when_handle_differs_from_public_folder_id() {
+        let folder_key_bytes = [13u8; 16];
+        let folder_key = encode_url(&folder_key_bytes);
+        let (_, root_crypto) = make_file_key(10);
+        let (_, file_crypto) = make_file_key(11);
+        let root_attr = encrypt_attributes_cbc("Carpeta pública", &root_crypto.key);
+        let file_attr = encrypt_attributes_cbc("documento.txt", &file_crypto.key);
+        let response = json!([{
+            "f": [
+                {
+                    "h": "root9999",
+                    "p": "missingParent",
+                    "t": 1,
+                    "a": root_attr,
+                    "k": format!(
+                        "root9999:{}",
+                        encrypt_file_node_key(&root_crypto, &folder_key_bytes)
+                    )
+                },
+                {
+                    "h": "file77777",
+                    "p": "root9999",
+                    "t": 0,
+                    "s": 321,
+                    "a": file_attr,
+                    "k": format!(
+                        "file77777:{}",
+                        encrypt_file_node_key(&file_crypto, &folder_key_bytes)
+                    )
+                }
+            ]
+        }]);
+        let content =
+            parse_mega_folder_response(&response.to_string(), &folder_key, "public99").unwrap();
+        assert_eq!(content.title.as_deref(), Some("Carpeta pública"));
+        assert_eq!(content.files.len(), 1);
+        assert_eq!(content.files[0].relative_path, "documento.txt");
+        assert_eq!(content.files[0].size, Some(321));
+        assert_eq!(content.files[0].key, file_crypto);
     }
 }
