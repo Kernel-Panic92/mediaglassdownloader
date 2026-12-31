@@ -53,7 +53,7 @@
 ### Plataformas compatibles
 
 - **Pixiv** — obras individuales, álbumes multipágina (`/artworks/ID`), perfiles completos (`/users/ID`) y animaciones **Ugoira** convertidas nativamente a GIF. Inicia sesión con OAuth 2.0 + PKCE en tu navegador, en la ventana integrada o con un `refresh_token` manual.
-- **X / Twitter** — publicaciones individuales (`/status/ID`) y perfiles completos con sesión iniciada (cookies `auth_token` / `ct0` manuales o importación de `cookies.txt` formato Netscape). La paginación segura se detiene con cursores repetidos o páginas sin medios nuevos.
+- **X / Twitter** — publicaciones individuales (`/status/ID`), perfiles completos y búsquedas (`/search?q=...`, incluidas las pestañas Latest/Media) con sesión iniciada (cookies `auth_token` / `ct0` manuales o importación de `cookies.txt` formato Netscape). La paginación segura se detiene con cursores repetidos o páginas sin medios nuevos.
 - **yt-dlp multisitio** — YouTube (videos, Shorts y listas), TikTok, Instagram, Reddit, Twitch, Facebook, Vimeo, SoundCloud, Bandcamp, Bilibili, Kick, Pinterest y respaldo genérico para cualquier otro sitio compatible. Elige cookies del navegador, calidad (mejor MP4, 1080p, 720p, solo audio) y recibe mensajes de error claros.
 - **File hosters** — MediaFire, Pixeldrain (archivos y álbumes), Gofile (carpetas con token de invitado), Google Drive y Dropbox, además de archivos **directos HTTP/HTTPS**.
 

@@ -53,7 +53,7 @@
 ### Supported platforms
 
 - **Pixiv** — single artworks, multi-page albums (`/artworks/ID`), complete profiles (`/users/ID`) and **Ugoira** animations converted natively to GIF. Sign in with OAuth 2.0 + PKCE in your browser, the integrated window or a manual `refresh_token`.
-- **X / Twitter** — individual posts (`/status/ID`) and full profiles with a signed-in session (manual `auth_token` / `ct0` cookies or Netscape-format `cookies.txt` import). Safe pagination stops on repeated cursors or pages with no new media.
+- **X / Twitter** — individual posts (`/status/ID`), full profiles and searches (`/search?q=...`, including Latest/Media tabs) with a signed-in session (manual `auth_token` / `ct0` cookies or Netscape-format `cookies.txt` import). Safe pagination stops on repeated cursors or pages with no new media.
 - **yt-dlp multi-site** — YouTube (videos, Shorts and playlists), TikTok, Instagram, Reddit, Twitch, Facebook, Vimeo, SoundCloud, Bandcamp, Bilibili, Kick, Pinterest and generic fallback for any other supported site. Choose browser cookies, quality (best MP4, 1080p, 720p, audio only) and get friendly error messages.
 - **File hosters** — MediaFire, Pixeldrain (files and albums), Gofile (folders with guest token), Google Drive and Dropbox, plus **direct HTTP/HTTPS** files.
 
