@@ -1242,7 +1242,7 @@ impl XProvider {
                     "X tardó demasiado en responder (tiempo de espera de 20 s agotado).".to_string()
                 } else {
                     format!(
-                        "No se pudo conectar con X para consultar el perfil: {}",
+                        "No se pudo conectar con X al consultar los datos: {}",
                         error.without_url()
                     )
                 }
@@ -1295,10 +1295,10 @@ impl XProvider {
 
             let value: Value = response.json().await.map_err(|error| {
                 if error.is_timeout() {
-                    "X tardó demasiado en responder al enviar los datos del perfil.".to_string()
+                    "X tardó demasiado en responder al enviar los datos de X.".to_string()
                 } else {
                     format!(
-                        "X devolvió una respuesta inválida al consultar el perfil: {}",
+                        "X devolvió una respuesta inválida al consultar X: {}",
                         error.without_url()
                     )
                 }
@@ -1312,9 +1312,7 @@ impl XProvider {
                         .find(|message| !message.trim().is_empty())
                         .map(|message| truncate_chars(message.trim(), 160))
                         .unwrap_or_else(|| "error desconocido".to_string());
-                    return Err(format!(
-                        "X devolvió un error al consultar el perfil: {message}"
-                    ));
+                    return Err(format!("X devolvió un error al consultar X: {message}"));
                 }
             }
             return Ok(value);
@@ -1459,7 +1457,7 @@ impl XProvider {
                 );
             }
             let added = ingest_profile_tweets(
-                &canonical_handle,
+                Some(&canonical_handle),
                 tweets,
                 dest_dir,
                 &mut seen_tweets,
@@ -1552,7 +1550,7 @@ impl XProvider {
                         );
                     }
                     let added = ingest_profile_tweets(
-                        &canonical_handle,
+                        Some(&canonical_handle),
                         tweets,
                         dest_dir,
                         &mut seen_tweets,
@@ -1643,6 +1641,12 @@ impl XProvider {
         session: &XSession,
         context: Option<&ResolveContext>,
     ) -> Result<Vec<DownloadTask>, String> {
+        if matches!(product, "People" | "Lists") {
+            return Err(
+                "Las pestañas de usuarios o listas en búsquedas de X no contienen publicaciones con medios. Usa Destacados, Más recientes o Fotos y videos."
+                    .to_string(),
+            );
+        }
         let app = context.map(|context| &context.app);
         let query_label = truncate_chars(query.trim(), 80);
         let mut tasks = Vec::new();
@@ -1685,7 +1689,7 @@ impl XProvider {
             total_pages += 1;
             let (tweets, next_cursor) = parse_search_timeline_page(&response);
             let added = ingest_profile_tweets(
-                "",
+                None,
                 tweets,
                 dest_dir,
                 &mut seen_tweets,
@@ -1769,7 +1773,7 @@ fn x_http_error_message(status: StatusCode) -> String {
                 .to_string()
         }
         StatusCode::FORBIDDEN => {
-            "X denegó el acceso al perfil (HTTP 403). La cuenta puede ser privada o la sesión no tiene permisos suficientes."
+            "X denegó el acceso (HTTP 403). La cuenta puede ser privada o la sesión no tiene permisos suficientes."
                 .to_string()
         }
         StatusCode::NOT_FOUND => {
@@ -1780,7 +1784,7 @@ fn x_http_error_message(status: StatusCode) -> String {
                 .to_string()
         }
         other => format!(
-            "X respondió con un error al consultar el perfil (HTTP {}).",
+            "X respondió con un error al consultar X (HTTP {}).",
             other.as_u16()
         ),
     }
@@ -2461,7 +2465,7 @@ fn parse_search_timeline_page(response: &Value) -> (Vec<ParsedMediaTweet>, Optio
 
 /// Agrega tareas de tweets ya parseados deduplicando tweets y URLs de medios.
 fn ingest_profile_tweets(
-    canonical_handle: &str,
+    forced_handle: Option<&str>,
     tweets: Vec<ParsedMediaTweet>,
     dest_dir: &Path,
     seen_tweets: &mut HashSet<u64>,
@@ -2473,13 +2477,20 @@ fn ingest_profile_tweets(
         if !seen_tweets.insert(tweet.tweet_id) {
             continue;
         }
-        let author_handle = tweet
-            .author_handle
-            .as_deref()
+        let author_handle = forced_handle
             .map(str::trim)
             .filter(|handle| !handle.is_empty())
-            .unwrap_or(canonical_handle)
-            .to_string();
+            .map(str::to_string)
+            .or_else(|| {
+                tweet
+                    .author_handle
+                    .as_deref()
+                    .map(str::trim)
+                    .map(|handle| handle.trim_start_matches('@'))
+                    .filter(|handle| !handle.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
         let media: Vec<XMediaItem> = tweet
             .media
             .into_iter()
@@ -3625,7 +3636,7 @@ mod tests {
         seen_tweets.insert(111);
         seen_media.insert("https://pbs.twimg.com/media/AAA?format=jpg&name=orig".to_string());
         let added = ingest_profile_tweets(
-            "monhannoero",
+            Some("monhannoero"),
             tweets,
             Path::new("C:/Descargas"),
             &mut seen_tweets,
@@ -3856,7 +3867,7 @@ mod tests {
         let mut seen_media = HashSet::new();
         let mut tasks = Vec::new();
         let added = ingest_profile_tweets(
-            "",
+            None,
             tweets,
             Path::new("C:/Descargas"),
             &mut seen_tweets,
@@ -3868,5 +3879,51 @@ mod tests {
         assert_eq!(tasks[0].group_title, "@Otro_Autor");
         assert!(tasks[0].dest_path.contains("otro_autor"));
         assert!(tasks[0].url.contains("CCC"));
+    }
+
+    #[test]
+    fn test_ingest_profile_tweets_preserves_forced_handle_for_profiles() {
+        let tweets = vec![ParsedMediaTweet {
+            tweet_id: 501,
+            author_handle: Some("Otro_Autor".to_string()),
+            text: "foto de perfil".to_string(),
+            media: vec![XMediaItem::Photo {
+                url: "https://pbs.twimg.com/media/DDD?format=jpg&name=orig".to_string(),
+                format_hint: None,
+            }],
+        }];
+        let mut seen_tweets = HashSet::new();
+        let mut seen_media = HashSet::new();
+        let mut tasks = Vec::new();
+        let added = ingest_profile_tweets(
+            Some("perfil_destino"),
+            tweets,
+            Path::new("C:/Descargas"),
+            &mut seen_tweets,
+            &mut seen_media,
+            &mut tasks,
+        );
+        assert_eq!(added, 1);
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].group_title, "@perfil_destino");
+        assert!(tasks[0].dest_path.contains("perfil_destino"));
+        assert!(!tasks[0].dest_path.contains("otro_autor"));
+    }
+
+    #[tokio::test]
+    async fn test_search_rejects_people_and_lists_tabs_without_http() {
+        let provider = XProvider::new();
+        let session = XSession {
+            auth_token: "dummy-auth".to_string(),
+            ct0: "dummy-ct0".to_string(),
+        };
+        for product in ["People", "Lists"] {
+            let error = provider
+                .resolve_search("arte", product, Path::new("C:/Descargas"), &session, None)
+                .await
+                .expect_err("las pestañas sin medios deben rechazarse antes de consultar X");
+            assert!(error.contains("no contienen publicaciones con medios"));
+            assert!(error.contains("Destacados"));
+        }
     }
 }
