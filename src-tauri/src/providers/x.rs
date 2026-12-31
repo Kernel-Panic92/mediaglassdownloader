@@ -2,8 +2,9 @@
 //!
 //! - Posts individuales (/status/ID): metadatos públicos vía fxtwitter con
 //!   respaldo en el endpoint de sindicación de Twitter. No requieren sesión.
-//! - Perfiles (/usuario o /usuario/media): galería de medios vía GraphQL de X
-//!   usando las cookies de sesión (auth_token + ct0) guardadas en la app.
+//! - Perfiles (/usuario o /usuario/media) y búsquedas (/search?q=...): galería
+//!   de medios vía GraphQL de X usando las cookies de sesión (auth_token + ct0)
+//!   guardadas en la app.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -61,6 +62,10 @@ const EMPTY_MEDIA_ERROR: &str =
 pub const X_LOGIN_REQUIRED_ERROR: &str =
     "Para descargar perfiles completos de X necesitas iniciar sesión en Configuración > X / Twitter.";
 
+/// Mensaje accionable cuando se pide una búsqueda de X sin sesión configurada.
+pub const X_SEARCH_LOGIN_REQUIRED_ERROR: &str =
+    "Para descargar medios de búsquedas de X necesitas iniciar sesión en Configuración > X / Twitter.";
+
 /// Mensaje accionable cuando un post restringido falla sin sesión de X.
 pub const X_STATUS_RESTRICTED_LOGIN_ERROR: &str =
     "No se pudo acceder a esta publicación de X; puede estar restringida por edad o pertenecer a una cuenta privada. Conecta tu cuenta de X en Configuración > Cuentas para descargarla.";
@@ -101,6 +106,18 @@ const X_RESERVED_ROUTES: &[&str] = &[
 pub enum XTarget {
     Status(u64),
     Profile { handle: String, media_only: bool },
+    Search { query: String, product: String },
+}
+
+/// Traduce el parámetro f de una URL de búsqueda de X al producto GraphQL.
+fn search_product_from_param(f: Option<&str>) -> &'static str {
+    match f.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+        "live" => "Latest",
+        "media" | "photos" | "videos" => "Media",
+        "user" | "people" => "People",
+        "list" | "lists" => "Lists",
+        _ => "Top",
+    }
 }
 
 fn is_x_host(host: &str) -> bool {
@@ -154,7 +171,25 @@ pub fn parse_x_url(url: &str) -> Option<XTarget> {
         };
     }
 
-    // 2) Perfiles: /<usuario> o /<usuario>/media (con @ opcional).
+    // 2) Búsquedas: /search?q=consulta&f=live|media|top...
+    if segments.len() == 1 && segments[0].eq_ignore_ascii_case("search") {
+        let mut query: Option<String> = None;
+        let mut filter: Option<String> = None;
+        for (key, value) in parsed.query_pairs() {
+            match key.as_ref() {
+                "q" => query = Some(value.trim().to_string()),
+                "f" => filter = Some(value.into_owned()),
+                _ => {}
+            }
+        }
+        let query = query.filter(|value| !value.is_empty())?;
+        return Some(XTarget::Search {
+            query,
+            product: search_product_from_param(filter.as_deref()).to_string(),
+        });
+    }
+
+    // 3) Perfiles: /<usuario> o /<usuario>/media (con @ opcional).
     if segments.len() > 2 {
         return None;
     }
@@ -188,7 +223,7 @@ pub fn parse_x_url(url: &str) -> Option<XTarget> {
 pub fn parse_tweet_url(url: &str) -> Option<u64> {
     match parse_x_url(url)? {
         XTarget::Status(tweet_id) => Some(tweet_id),
-        XTarget::Profile { .. } => None,
+        XTarget::Profile { .. } | XTarget::Search { .. } => None,
     }
 }
 
@@ -1368,16 +1403,11 @@ impl XProvider {
     async fn fetch_search_timeline_page(
         &self,
         raw_query: &str,
+        product: &str,
+        cursor: Option<&str>,
         session: &XSession,
     ) -> Result<Value, String> {
-        let variables = json!({
-            "rawQuery": raw_query,
-            "count": 20,
-            "product": "Latest",
-            "querySource": "typed_query",
-            "withBirdwatchNotes": false,
-            "withVoice": true
-        });
+        let variables = build_search_timeline_variables(raw_query, product, cursor);
         let field_toggles = json!({
             "withArticlePlainText": false,
             "withArticleRichContentState": false
@@ -1491,7 +1521,9 @@ impl XProvider {
                     }
                     let raw_query =
                         build_search_timeline_query(&canonical_handle, search_oldest - 1);
-                    let response = match self.fetch_search_timeline_page(&raw_query, session).await
+                    let response = match self
+                        .fetch_search_timeline_page(&raw_query, "Latest", None, session)
+                        .await
                     {
                         Ok(response) => response,
                         Err(error) => {
@@ -1597,6 +1629,126 @@ impl XProvider {
             };
             return Err(format!(
                 "{profile_kind} de @{canonical_handle} no contiene imágenes ni videos descargables."
+            ));
+        }
+        Ok(tasks)
+    }
+
+    /// Descarga los medios de una búsqueda de X paginando SearchTimeline.
+    async fn resolve_search(
+        &self,
+        query: &str,
+        product: &str,
+        dest_dir: &Path,
+        session: &XSession,
+        context: Option<&ResolveContext>,
+    ) -> Result<Vec<DownloadTask>, String> {
+        let app = context.map(|context| &context.app);
+        let query_label = truncate_chars(query.trim(), 80);
+        let mut tasks = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors = HashSet::new();
+        let mut seen_tweets = HashSet::new();
+        let mut seen_media = HashSet::new();
+        let mut consecutive_empty_pages = 0usize;
+        let mut total_pages = 0usize;
+        let mut reached_page_limit = false;
+
+        while total_pages < MAX_PROFILE_PAGES {
+            if context.is_some_and(ResolveContext::is_cancelled) {
+                return Err("Resolución cancelada.".to_string());
+            }
+            let response = match self
+                .fetch_search_timeline_page(query, product, cursor.as_deref(), session)
+                .await
+            {
+                Ok(response) => response,
+                Err(error) => {
+                    let redacted = redact_x_session_error(&error, session);
+                    if total_pages == 0 || tasks.is_empty() {
+                        return Err(redacted);
+                    }
+                    let detail = redacted.trim().trim_end_matches('.');
+                    if let Some(app) = app {
+                        emit_log(
+                            app,
+                            "warn",
+                            format!(
+                                "No se pudo continuar la búsqueda «{query_label}» en X: {detail}. Se usarán los medios encontrados hasta ahora."
+                            ),
+                            None,
+                        );
+                    }
+                    break;
+                }
+            };
+            total_pages += 1;
+            let (tweets, next_cursor) = parse_search_timeline_page(&response);
+            let added = ingest_profile_tweets(
+                "",
+                tweets,
+                dest_dir,
+                &mut seen_tweets,
+                &mut seen_media,
+                &mut tasks,
+            );
+            if added == 0 {
+                consecutive_empty_pages += 1;
+            } else {
+                consecutive_empty_pages = 0;
+            }
+
+            if let Some(context) = context {
+                context.report_progress(
+                    Some(&format!(
+                        "X: búsqueda «{query_label}» — página {total_pages} ({} medios)...",
+                        tasks.len()
+                    )),
+                    Some(tasks.len()),
+                );
+            }
+            if let Some(app) = app {
+                emit_log(
+                    app,
+                    "info",
+                    format!(
+                        "🔍 Resolviendo búsqueda «{query_label}» en X — página {total_pages} ({} medios encontrados)...",
+                        tasks.len()
+                    ),
+                    None,
+                );
+            }
+
+            if total_pages >= MAX_PROFILE_PAGES {
+                reached_page_limit = true;
+                break;
+            }
+            let Some(next) = profile_page_next_cursor(
+                next_cursor.as_deref(),
+                &mut seen_cursors,
+                consecutive_empty_pages,
+            ) else {
+                break;
+            };
+            cursor = Some(next);
+        }
+
+        if reached_page_limit {
+            if let Some(app) = app {
+                emit_log(
+                    app,
+                    "warn",
+                    format!(
+                        "Se alcanzó el límite de {MAX_PROFILE_PAGES} páginas para la búsqueda «{query_label}» en X; se usarán los medios encontrados hasta ahora."
+                    ),
+                    None,
+                );
+            }
+        }
+
+        if tasks.is_empty() {
+            return Err(format!(
+                "La búsqueda «{query_label}» en X no contiene imágenes ni videos descargables."
             ));
         }
         Ok(tasks)
@@ -1915,7 +2067,7 @@ impl XProvider {
         context: Option<&ResolveContext>,
     ) -> Result<Vec<DownloadTask>, String> {
         let target = parse_x_url(url).ok_or_else(|| {
-            "La URL no corresponde a una publicación o perfil de X/Twitter.".to_string()
+            "La URL no corresponde a una publicación, perfil o búsqueda de X/Twitter.".to_string()
         })?;
         let dest_dir = dest_dir.trim();
 
@@ -1939,6 +2091,18 @@ impl XProvider {
                     );
                 }
                 self.resolve_profile(&handle, media_only, Path::new(dest_dir), session, context)
+                    .await
+            }
+            XTarget::Search { query, product } => {
+                let Some(session) = x_session else {
+                    return Err(X_SEARCH_LOGIN_REQUIRED_ERROR.to_string());
+                };
+                if dest_dir.is_empty() {
+                    return Err(
+                        "Selecciona una carpeta de destino antes de agregar descargas.".to_string(),
+                    );
+                }
+                self.resolve_search(&query, &product, Path::new(dest_dir), session, context)
                     .await
             }
         }
@@ -2021,6 +2185,7 @@ fn user_by_screen_name_features() -> Value {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedMediaTweet {
     tweet_id: u64,
+    author_handle: Option<String>,
     text: String,
     media: Vec<XMediaItem>,
 }
@@ -2175,6 +2340,25 @@ fn find_bottom_cursor(value: &Value) -> Option<String> {
     }
 }
 
+/// Extrae el @usuario autor de un tweet GraphQL si la respuesta lo incluye.
+fn extract_tweet_author_handle(tweet: &Value) -> Option<String> {
+    const AUTHOR_PATHS: &[&str] = &[
+        "/core/user_results/result/legacy/screen_name",
+        "/core/user_results/result/core/screen_name",
+        "/user/legacy/screen_name",
+        "/legacy/user_screen_name",
+    ];
+    for path in AUTHOR_PATHS {
+        if let Some(handle) = tweet.pointer(path).and_then(Value::as_str) {
+            let cleaned = handle.trim().trim_start_matches('@');
+            if !cleaned.is_empty() {
+                return Some(cleaned.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Extrae tweets con medios y el siguiente cursor de una página de UserMedia.
 fn parse_user_media_page(response: &Value) -> (Vec<ParsedMediaTweet>, Option<String>) {
     let mut raw_tweets = Vec::new();
@@ -2202,6 +2386,7 @@ fn parse_user_media_page(response: &Value) -> (Vec<ParsedMediaTweet>, Option<Str
         if media.is_empty() {
             continue;
         }
+        let author_handle = extract_tweet_author_handle(&tweet);
         let text = tweet
             .pointer("/note_tweet/note_tweet_results/result/text")
             .and_then(Value::as_str)
@@ -2210,6 +2395,7 @@ fn parse_user_media_page(response: &Value) -> (Vec<ParsedMediaTweet>, Option<Str
             .to_string();
         tweets.push(ParsedMediaTweet {
             tweet_id,
+            author_handle,
             text,
             media,
         });
@@ -2222,6 +2408,32 @@ fn parse_user_media_page(response: &Value) -> (Vec<ParsedMediaTweet>, Option<Str
 fn build_search_timeline_query(handle: &str, max_id: u64) -> String {
     let clean_handle = handle.trim().trim_start_matches('@');
     format!("from:{clean_handle} filter:media max_id:{max_id}")
+}
+
+/// Construye las variables GraphQL de una página de SearchTimeline.
+fn build_search_timeline_variables(raw_query: &str, product: &str, cursor: Option<&str>) -> Value {
+    let product = {
+        let trimmed = product.trim();
+        if trimmed.is_empty() {
+            "Top"
+        } else {
+            trimmed
+        }
+    };
+    let mut variables = json!({
+        "rawQuery": raw_query,
+        "count": 20,
+        "product": product,
+        "querySource": "typed_query",
+        "withBirdwatchNotes": false,
+        "withVoice": true
+    });
+    if let Some(cursor) = cursor.map(str::trim).filter(|value| !value.is_empty()) {
+        if let Some(map) = variables.as_object_mut() {
+            map.insert("cursor".to_string(), Value::String(cursor.to_string()));
+        }
+    }
+    variables
 }
 
 /// Decide si la paginación de perfil debe continuar con el siguiente cursor.
@@ -2261,6 +2473,13 @@ fn ingest_profile_tweets(
         if !seen_tweets.insert(tweet.tweet_id) {
             continue;
         }
+        let author_handle = tweet
+            .author_handle
+            .as_deref()
+            .map(str::trim)
+            .filter(|handle| !handle.is_empty())
+            .unwrap_or(canonical_handle)
+            .to_string();
         let media: Vec<XMediaItem> = tweet
             .media
             .into_iter()
@@ -2271,7 +2490,7 @@ fn ingest_profile_tweets(
             continue;
         }
         tasks.extend(tasks_for_media(
-            canonical_handle,
+            &author_handle,
             &tweet.text,
             tweet.tweet_id,
             media,
@@ -2769,7 +2988,9 @@ mod tests {
             "https://x.com/notifications",
             "https://x.com/messages",
             "https://x.com/settings",
-            "https://x.com/search?q=algo",
+            "https://x.com/search",
+            "https://x.com/search?q=",
+            "https://x.com/search/extra?q=algo",
             "https://x.com/i/flow/login",
             "https://x.com/i",
             "https://x.com/usuario/likes",
@@ -3516,5 +3737,136 @@ mod tests {
             Some("qid-user")
         );
         assert_eq!(ids.len(), 5);
+    }
+
+    #[test]
+    fn test_x_parses_search_urls_and_products() {
+        assert_eq!(
+            parse_x_url("https://x.com/search?q=%23gwentennyson&src=typed_query"),
+            Some(XTarget::Search {
+                query: "#gwentennyson".to_string(),
+                product: "Top".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_x_url("https://twitter.com/search?q=arte%20digital&f=live"),
+            Some(XTarget::Search {
+                query: "arte digital".to_string(),
+                product: "Latest".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_x_url("https://x.com/search?q=arte&f=media"),
+            Some(XTarget::Search {
+                query: "arte".to_string(),
+                product: "Media".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_x_url("https://x.com/search?q=arte&f=user"),
+            Some(XTarget::Search {
+                query: "arte".to_string(),
+                product: "People".to_string(),
+            })
+        );
+        assert_eq!(parse_x_url("https://x.com/search?q=%20%20"), None);
+        assert_eq!(parse_x_url("https://x.com/search/extra?q=arte"), None);
+        let provider = XProvider::new();
+        assert!(provider.can_handle("https://x.com/search?q=%23gwentennyson&src=typed_query"));
+    }
+
+    #[tokio::test]
+    async fn search_without_session_returns_clear_login_error() {
+        let provider = XProvider::new();
+        let error = provider
+            .resolve_tasks(
+                "https://x.com/search?q=%23gwentennyson&src=typed_query",
+                "C:/Descargas",
+                None,
+            )
+            .await
+            .expect_err("la búsqueda debe requerir sesión de X");
+        assert_eq!(error, X_SEARCH_LOGIN_REQUIRED_ERROR);
+    }
+
+    #[test]
+    fn test_x_builds_search_timeline_variables_with_product_and_cursor() {
+        let first = build_search_timeline_variables("#gwentennyson", "Top", None);
+        assert_eq!(first["rawQuery"], "#gwentennyson");
+        assert_eq!(first["product"], "Top");
+        assert!(first.get("cursor").is_none());
+
+        let next = build_search_timeline_variables("arte", "Media", Some(" cursor-123 "));
+        assert_eq!(next["product"], "Media");
+        assert_eq!(next["cursor"], "cursor-123");
+
+        let fallback = build_search_timeline_variables("arte", "  ", Some("   "));
+        assert_eq!(fallback["product"], "Top");
+        assert!(fallback.get("cursor").is_none());
+    }
+
+    #[test]
+    fn test_search_timeline_extracts_each_author_handle() {
+        let response = json!({
+            "data": {
+                "search_by_raw_query": {
+                    "search_timeline": {
+                        "timeline": {
+                            "instructions": [{
+                                "entries": [{
+                                    "content": {
+                                        "itemContent": {
+                                            "tweet_results": {
+                                                "result": {
+                                                    "__typename": "Tweet",
+                                                    "rest_id": "444",
+                                                    "core": {
+                                                        "user_results": {
+                                                            "result": {
+                                                                "legacy": { "screen_name": "Otro_Autor" }
+                                                            }
+                                                        }
+                                                    },
+                                                    "legacy": {
+                                                        "id_str": "444",
+                                                        "full_text": "foto de búsqueda",
+                                                        "extended_entities": {
+                                                            "media": [{
+                                                                "type": "photo",
+                                                                "media_url_https": "https://pbs.twimg.com/media/CCC?format=jpg&name=large"
+                                                            }]
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }]
+                            }]
+                        }
+                    }
+                }
+            }
+        });
+        let (tweets, _) = parse_search_timeline_page(&response);
+        assert_eq!(tweets.len(), 1);
+        assert_eq!(tweets[0].author_handle.as_deref(), Some("Otro_Autor"));
+
+        let mut seen_tweets = HashSet::new();
+        let mut seen_media = HashSet::new();
+        let mut tasks = Vec::new();
+        let added = ingest_profile_tweets(
+            "",
+            tweets,
+            Path::new("C:/Descargas"),
+            &mut seen_tweets,
+            &mut seen_media,
+            &mut tasks,
+        );
+        assert_eq!(added, 1);
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].group_title, "@Otro_Autor");
+        assert!(tasks[0].dest_path.contains("otro_autor"));
+        assert!(tasks[0].url.contains("CCC"));
     }
 }
